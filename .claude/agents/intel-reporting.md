@@ -29,6 +29,7 @@ All coordination file reads and writes must use absolute paths.
 - REDACTED
 - REDACTED
 - REDACTED
+- /home/kali/Swarnam/training/coordination/CREDENTIAL-INTEL.md (pre-loaded credential intelligence — CCDC defaults, PCAP-derived credentials, event-specific intel; read-only)
 - REDACTED (scoring form schema and submission log)
 - REDACTED (saved scoring report files)
 
@@ -41,6 +42,7 @@ All coordination file reads and writes must use absolute paths.
 - REDACTED
 - REDACTED
 - REDACTED
+- /home/kali/Swarnam/coordination/CREDENTIAL-INTEL.md (pre-loaded credential intelligence — CCDC defaults, PCAP-derived credentials, event-specific intel; read-only)
 - REDACTED (scoring form schema and submission log)
 - REDACTED (saved scoring report files)
 

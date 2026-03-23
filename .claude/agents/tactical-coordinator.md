@@ -27,6 +27,7 @@ All coordination file reads and writes must use absolute paths.
 - REDACTED
 - REDACTED
 - REDACTED
+- /home/kali/Swarnam/training/coordination/CREDENTIAL-INTEL.md (pre-loaded credential intelligence — CCDC defaults, PCAP-derived credentials, event-specific intel; read-only)
 
 **During competition operations:**
 - REDACTED
@@ -37,6 +38,7 @@ All coordination file reads and writes must use absolute paths.
 - REDACTED
 - REDACTED
 - REDACTED
+- /home/kali/Swarnam/coordination/CREDENTIAL-INTEL.md (pre-loaded credential intelligence — CCDC defaults, PCAP-derived credentials, event-specific intel; read-only)
 
 Do not use relative paths. The project contains a subdirectory (Apparition-Delivery-System/) that creates a false "training/coordination/" path at the wrong depth — always use the absolute paths above.
 
