@@ -263,10 +263,11 @@ Look specifically for SYSVOL and NETLOGON shares on DCs — these often contain 
 
 Exercise environments typically include one or more web applications, often WordPress, custom PHP apps, or enterprise applications like Roundcube, phpMyAdmin, or Zabbix. Web servers are scoring targets, so they must remain accessible, which limits how aggressively the defensive team can firewall them.
 
-For initial web fingerprinting:
+For initial web fingerprinting (each target's output goes in a directory named by the address, so the address stays a whole word the ROE gate can read; an address glued into a file name, as in `nikto-<target>.txt`, FAILs the gate):
 ```
+mkdir -p coordination/scans/<target>
 whatweb http://<target>
-nikto -h http://<target> -o coordination/scans/nikto-<target>.txt
+nikto -h http://<target> -o coordination/scans/<target>/nikto.txt
 ```
 
 For WordPress (common in exercise environments):
@@ -276,7 +277,7 @@ wpscan --url http://<target> --enumerate u,vp,vt --api-token <token>
 
 For directory enumeration:
 ```
-gobuster dir -u http://<target> -w /usr/share/wordlists/dirb/common.txt -t 50 -o coordination/scans/gobuster-<target>.txt
+gobuster dir -u http://<target> -w /usr/share/wordlists/dirb/common.txt -t 50 -o coordination/scans/<target>/gobuster.txt
 ```
 
 Check for common management interfaces: /phpmyadmin, /wp-admin, /admin, /manager (Tomcat), /webmail, and similar paths. These are frequently present in exercise environments and often use default or weak credentials.
@@ -312,13 +313,14 @@ For faster discovery, use onesixtyone to brute-force community strings:
 onesixtyone -c /usr/share/seclists/Discovery/SNMP/common-snmp-community-strings-onesixtyone.txt <subnet>/24
 ```
 
-Once a community string is found, enumerate the target:
+Once a community string is found, enumerate the target. Name each OID by its MIB name, not its numeric form: a run of dotted numbers reads to the ROE gate as a partial address, so a numeric OID FAILs the gate. The names need the MIB files installed on the jumpbox (Debian/Kali: the `snmp-mibs-downloader` package, with the `mibs :` line in `/etc/snmp/snmp.conf` commented out). The Windows user table's MIB (`LanMgr-Mib-II-MIB`) is not in every MIB bundle: if its name does not resolve, add that MIB file under `~/.snmp/mibs/` rather than falling back to the numeric form.
 
 ```
-snmpwalk -v2c -c public <target> .1.3.6.1.2.1.1 > coordination/scans/snmp-sysinfo-<target>.txt
-snmpwalk -v2c -c public <target> .1.3.6.1.2.1.25.4.2.1.2 > coordination/scans/snmp-processes-<target>.txt
-snmpwalk -v2c -c public <target> .1.3.6.1.2.1.25.6.3.1.2 > coordination/scans/snmp-software-<target>.txt
-snmpwalk -v2c -c public <target> .1.3.6.1.4.1.77.1.2.25 > coordination/scans/snmp-users-<target>.txt
+mkdir -p coordination/scans/<target>
+snmpwalk -v2c -c public <target> SNMPv2-MIB::system > coordination/scans/<target>/snmp-sysinfo.txt
+snmpwalk -v2c -c public <target> HOST-RESOURCES-MIB::hrSWRunName > coordination/scans/<target>/snmp-processes.txt
+snmpwalk -v2c -c public <target> HOST-RESOURCES-MIB::hrSWInstalledName > coordination/scans/<target>/snmp-software.txt
+snmpwalk -v2c -c public <target> LanMgr-Mib-II-MIB::svUserName > coordination/scans/<target>/snmp-users.txt
 ```
 
 The OIDs above query system information, running processes, installed software, and user accounts respectively. On Windows targets with SNMP enabled, this can reveal the full list of local user accounts, running services, and installed patches — gold for EXPLOIT-001.

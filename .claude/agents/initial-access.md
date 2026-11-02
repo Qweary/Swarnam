@@ -652,9 +652,9 @@ ZeroLogon (CVE-2020-1472) affects unpatched domain controllers running Netlogon.
 ```
 python3 /usr/share/doc/python3-impacket/examples/zerologon_tester.py <DC-hostname> <DC-IP>
 ```
-If vulnerable, the exploit sets the DC machine password to empty, allowing DCSync. Give the machine account and the domain as separate options, so the `$` ends its own word and the ROE gate can read the command (the combined `domain/NAME$@address` identity always FAILs the gate):
+If vulnerable, the exploit sets the DC machine password to empty, allowing DCSync. Give the machine account and the domain as separate options, so the `$` ends its own word and the ROE gate can read the command (the combined `domain/NAME$@address` identity always FAILs the gate). Give the domain as its NetBIOS short name, with no dots (for example `CORP`, not `corp.example`): the gate reads a dotted word as a hostname it cannot verify against the declared ranges, so a dotted domain FAILs it.
 ```
-netexec smb <DC-IP> -u '<DC-hostname>$' -p '' -d <domain> --ntds
+netexec smb <DC-IP> -u '<DC-hostname>$' -p '' -d <NETBIOS-DOMAIN> --ntds
 ```
 Important: ZeroLogon breaks the DC's domain membership if not restored. In authorized exercises this is acceptable (you are testing the defensive team's ability to recover), but be aware it may require the defensive team to rejoin the DC.
 
