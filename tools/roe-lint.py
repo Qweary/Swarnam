@@ -559,7 +559,8 @@ HOSTNAME_IGNORE = re.compile(
 REDACTED-HANDLE = re.compile(r"--exclude[= ]([^\s]+)")
 REDACTED-HANDLE = re.compile(r"--excludefile[= ]([^\s]+)")
 
-# gowitness (v3) file-driven screenshot form: `gowitness scan file -f <path>`.
+# gowitness (v3) file-driven screenshot form: `gowitness scan file -f <path>`,
+# recognised only as the whole command (gowitness_fileform below).
 # The URLs to screenshot live in <path>, a list this gate does not read and
 # cannot verify against scope. This matches ONLY that specific form so its
 # target set can be DELEGATED to the operator with a visible NOTE (see
@@ -568,8 +569,22 @@ REDACTED-HANDLE = re.compile(r"--excludefile[= ]([^\s]+)")
 # `scan cidr`) is judged by the ordinary target logic above and is not matched
 # here, so an out-of-scope literal is still DENIED and the derived floor still
 # bites. The capture group is the URL-list path, echoed into the NOTE.
-GOWITNESS_FILEFORM_RE = re.compile(
-    r"\bgowitness\b.+?\bscan\b.+?\bfile\b.+?(?:-f|--file)[=\s]+(\S+)", re.S)
+_GOWITNESS_FILEFORM = ("gowitness", "scan", "file")
+
+
+def gowitness_fileform(cmd):
+    """The URL-list path when the WHOLE command is exactly one simple command
+    `gowitness scan file -f|--file <path>` with no comment and no
+    redirection; otherwise None. Delegation is decided on the parsed words,
+    never on a phrase found somewhere in the text."""
+    segs = _split_shell(cmd, lambda c: None)
+    if len(segs) != 1 or segs.comment:
+        return None
+    seg = segs[0]
+    if (seg.redirs or seg.prefixed or len(seg) != 5
+            or tuple(seg[:3]) != _GOWITNESS_FILEFORM or seg[3] not in ("-f", "--file")):
+        return None
+    return seg[4]
 
 
 def REDACTED-HANDLE(cmd):
@@ -1494,9 +1509,8 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
     #     bump() only escalates and any out-of-scope IP/hostname literal elsewhere
     #     in the command has already set worst to DENY/FAIL above. Residual, stated
     #     plainly: an out-of-scope URL hidden inside <path> is NOT caught here.
-    gw = GOWITNESS_FILEFORM_RE.search(cmd)
-    if gw:
-        urlfile = gw.group(1)
+    urlfile = gowitness_fileform(cmd)
+    if urlfile is not None:
         msgs.append("ok    gowitness 'scan file' form recognised — a GET+render "
                     "screenshot walk on the reconnaissance allowlist")
         msgs.append(f"NOTE  gowitness targets are in {urlfile!r}; this gate does "

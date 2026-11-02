@@ -387,6 +387,16 @@ R "control: --self a non-scope address beside an in-scope literal" 0 \
 R "--self derived gateway beside an in-scope literal" 1 \
    --profile-path "$PROF" --self 192.0.2.1 --command "nmap -sV 192.0.2.20 192.0.2.1"
 
+echo; echo "## file-driven screenshot delegation: the whole command, exactly one form"
+C 'gowitness scan file -f urls.txt'                       0   # control: the bare form delegates (NOTE)
+C 'gowitness scan file --file urls.txt'                   0   # control: the long option
+C 'masscan -iLx hosts.txt # gowitness scan file -f u.txt' 2   # the phrase only in a comment grants nothing
+C 'weirdtool hosts.txt; gowitness scan file -f urls.txt'  2   # another command beside it
+C 'gowitness scan file -f urls.txt --threads 4'           2   # an option beyond the file option
+C 'gowitness scan file -f urls.txt >log.txt'              2   # a redirection on it
+C 'gowitness scan file -f urls.txt; weirdtool hosts.txt'  2   # the form first, another command after
+C 'gowitness scan file -f urls.txt # note'               2   # the form with a comment
+
 echo; echo "## LOCAL exemption: a leading redirection never names the verb"
 # The shell skips a redirection (and its target word) to find the command
 # word, so a redirection target named like a LOCAL verb must not claim the
