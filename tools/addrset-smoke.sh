@@ -226,18 +226,69 @@ C 'gowitness scan file -f $F'                      2   # gowitness file form, un
 
 echo; echo "## PASS controls for the expansion arms (same shapes, nothing left to expand)"
 C 'nmap -sV 192.0.2.21 192.0.2.20'                0   # literal in place of $T
-C 'nmap -sV 192.0.2.20 | awk '"'"'{print $1}'"'"   0   # single-quoted $ is literal locally
-C 'nmap -sV 192.0.2.20 --script-args pass=a\$b'   0   # escaped \$
-C 'nmap -sV "--script-args=pass=a\$b" 192.0.2.20' 0   # escaped \$ in double quotes
-C 'nmap -sV 192.0.2.20 -p 22,80 '"'"'{1,2}'"'"     0   # quoted braces, bare commas
+C 'nmap -sV 192.0.2.20 | grep '"'"'$1'"'"'  scan.out' 0   # single-quoted $ is literal locally (LOCAL verb)
+C 'nmap -sV 192.0.2.20 | grep a\$b'               0   # escaped \$ (LOCAL verb)
+C 'nmap -sV 192.0.2.20 | grep "a\$b"'             0   # escaped \$ in double quotes (LOCAL verb)
+C 'nmap -sV 192.0.2.20 -p 22,80 | grep '"'"'{1,2}'"'"  0   # quoted braces, bare commas (LOCAL verb)
 C 'nmap -sV 192.0.2.20 | tee scan.out'            0   # plain pipe, no substitution
 C 'nmap -sV 192.0.2.20 2>&1 | tee scan.out'       0   # redirection is not substitution
 C 'nmap -sV 192.0.2.20 # $T'                      0   # $ inside a comment
-C 'ssh jumpbox '"'"'nmap -sV 192.0.2.20 | awk "{print \$1}"'"'" 0  # escaped for the remote shell
-C 'ssh jumpbox '"'"'nmap -sV 192.0.2.20'"'"' | awk '"'"'{print $1}'"'" 0  # local quoted $, outside ssh
+C 'ssh jumpbox '"'"'nmap -sV 192.0.2.20 | grep "\$1"'"'" 0  # escaped for the remote shell, LOCAL verb there
+C 'ssh jumpbox '"'"'nmap -sV 192.0.2.20'"'"' | grep '"'"'$1'"'" 0  # local quoted $, outside ssh, LOCAL verb
 C 'eval '"'"'nmap -sV 192.0.2.20'"'"               0   # eval judged on literals (R-1)
 C 'bash -c '"'"'nmap -sV 192.0.2.20'"'"            0   # shell-in-shell judged on literals (R-1)
 C 'gowitness scan file -f urls.txt'                0   # gowitness file form, literal path
+
+echo; echo "## default-deny rescan of every non-LOCAL word -- over-flags owned"
+# These PASSed before round 4. The rescan cannot prove a non-LOCAL verb leaves
+# `$`, a brace list or program text alone, so each is FAIL now. Each has its
+# LOCAL-verb (grep) PASS control in the block above.
+C 'nmap -sV 192.0.2.20 | awk '"'"'{print $1}'"'"   2   # awk program text: OPAQUE, rescanned
+C 'nmap -sV 192.0.2.20 --script-args pass=a\$b'   2   # \$ handed to a non-LOCAL verb
+C 'nmap -sV "--script-args=pass=a\$b" 192.0.2.20' 2   # ... inside double quotes
+C 'nmap -sV 192.0.2.20 -p 22,80 '"'"'{1,2}'"'"     2   # quoted brace list handed to a non-LOCAL verb
+C 'ssh jumpbox '"'"'nmap -sV 192.0.2.20 | awk "{print \$1}"'"'" 2  # awk on the remote side
+C 'ssh jumpbox '"'"'nmap -sV 192.0.2.20'"'"' | awk '"'"'{print $1}'"'" 2  # awk on the local side
+C 'nmap -sV 192.0.2.20 | sudo grep '"'"'$1'"'"' scan.out' 2  # LOCAL exemption is first word only
+C 'nmap -sV 192.0.2.20 | /usr/bin/grep '"'"'$1'"'"' scan.out' 2  # ... and bare name only
+
+echo; echo "## zsh forms, continuation, unlisted re-evaluators (each with control)"
+# Every FAIL arm here PASSed at 684b01a (security review probe shapes,
+# rebuilt with documentation addresses). Controls: the same shape with
+# nothing left to expand, linted, PASS.
+NL=$'\n'
+C 'nmap -sV $=T 192.0.2.20'                        2   # zsh word-split flag
+C 'nmap -sV $~T 192.0.2.20'                        2   # zsh glob-subst flag
+C 'nmap -sV $^T 192.0.2.20'                        2   # zsh rc-expand flag
+C 'nmap -sV "$=T" 192.0.2.20'                      2   # ... inside double quotes
+C 'nmap -sV $+T 192.0.2.20'                        2   # unrecognised $ form: FAIL, not literal
+C 'nmap -sV 192.0.2.20 --script-args '"'"'a=$ b'"'"  0   # control: $ before whitespace
+C 'nmap -sV 192.0.2.20 x$'                         0   # control: $ ends its word
+C 'nmap -sV 192.0.2.20 "x$"'                       0   # control: $ ends a double-quoted word
+C "nmap -sV \$\\${NL}T 192.0.2.20"                 2   # backslash-newline splits \$ from the name
+C "nmap -sV \\${NL}192.0.2.20"                     0   # control: continuation, nothing to expand
+C "nmap -sV 192.0.2.20 # note \\${NL}nmap -sV \$T 192.0.2.20" 2  # a comment does not swallow the next line
+C "nmap -sV 192.0.2.20 # note \\${NL}nmap -sV 192.0.2.21" 0     # control
+C "nmap -sV 192.0.2.20 x\\\\${NL}\$T"             2   # escaped backslash is not a continuation
+C "nmap -sV 192.0.2.20 <\\${NL}(cat h)"            2   # continuation inside <( (bash: process substitution)
+C "nmap -sV 192.0.2.20 <\\${NL}hosts.txt"          0   # control: continuation before a plain redirect
+C "env -S 'nmap -sV \${T} 192.0.2.20'"             2   # env split-string re-evaluates
+C "env -S 'nmap -sV 192.0.2.20'"                   0   # control
+C "netexec smb 192.0.2.20 -u a -p b -x 'nmap \$T'" 2   # network tool's remote-execute option
+C "netexec smb 192.0.2.20 -u a -p b -x 'whoami'"   0   # control
+C "find . -name x -exec ssh jumpbox 'nmap -sV \$T 192.0.2.20' \;" 2  # ssh via the search verb's exec action
+C "find . -name x -exec ssh jumpbox 'nmap -sV 192.0.2.20' \;"     0  # control
+C "printf x | xargs ssh jumpbox 'nmap -sV \$T 192.0.2.20'" 2  # ssh via the argument-builder verb
+C "printf x | xargs ssh jumpbox 'nmap -sV 192.0.2.20'"     0  # control
+C "tmux new-session -d 'nmap -sV \$T 192.0.2.20'"  2   # multiplexer new-session command
+C "tmux new-session -d 'nmap -sV 192.0.2.20'"      0   # control
+C "script -c 'nmap -sV \$T 192.0.2.20' /dev/null"  2   # session recorder -c
+C "script -c 'nmap -sV 192.0.2.20' /dev/null"      0   # control
+C 'nmap -sV 192.0.2.20 =(cat hosts)'               2   # zsh =(...) process substitution
+C 'nmap -sV 192.0.2.20 --script-args=a=b'          0   # control: = with no (
+C '(nmap -sV 192.0.2.20)'                          0   # control: subshell paren at word start
+C "nmap -sV 192.0.2.20 scan(e:'reply=(h)':)"       2   # parenthesised suffix (glob qualifier)
+C 'nmap -sV 192.0.2.20 -oN scan.out'               0   # control: same word, no suffix
 
 echo; echo "## USAGE arms (exit 3, with a verdict line)"
 R "--addr-set - with --command"                3 --profile-path "$PROF" --addr-set - --command "nmap 192.0.2.20"

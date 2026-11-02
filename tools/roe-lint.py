@@ -680,30 +680,46 @@ def classify_recon(cmd):
 # sit beside it. This is the gate's own, independent copy of the
 # OPAQUE-UNREADABLE class in coordination/ROE-HOOK-SPEC.md §3; it does not rely
 # on the hook being built or armed.
-# Scope: POSIX/bash forms it recognises, and text re-evaluated by the listed
-# verbs only. zsh-only forms and unlisted re-evaluators are not detected
-# (security review round 3). A PASS is not evidence that the command has no
-# run-time-computed target.
+# Scope (default-deny): the scanner models the shell that
+# executes the agent's Bash tool text, measured as zsh 5.9 (non-interactive,
+# comments recognised), and bash where the two differ only in being narrower.
+# Three rules make it default-deny rather than an enumeration of forms:
+#   1. Backslash-newline pairs are removed (outside single quotes and
+#      comments) before anything else is read, as the shell does.
+#   2. In any expanding context (unquoted or inside double quotes) a `$` is
+#      FAIL unless the next character is whitespace or the end of the word.
+#      An unrecognised `$` form is therefore FAIL, not literal.
+#   3. EVERY quote-removed word of a segment that is not LOCAL (see
+#      _LOCAL_ANYARG_VERBS) is rescanned as shell text one level deeper, so
+#      text that any further program might hand to a shell is read. No list of
+#      re-evaluating verbs is consulted; _REEVAL_LABELS below only names a few
+#      for documentation.
+# zsh `=(...)` process substitution and any parenthesised suffix on a word
+# (a zsh glob qualifier, which can run code) are FAIL.
+# What a PASS still does NOT prove: a target computed by a program from data
+# the command text does not show (a file, an environment it reads itself, a
+# configuration file: ROE-HOOK-SPEC.md R-2/R-3), and expansion forms that
+# begin with no `$`, backtick, `<(`/`>(`/`=(`, brace list or parenthesised
+# suffix (tilde, globbing and zsh `=cmd` path expansion are left unflagged,
+# below). Measured coverage is the arm set in tools/addrset-smoke.sh, not a
+# claim that every form is read.
 #
 # The scanner follows POSIX quoting: single-quoted text is literal, a
 # backslash escapes the next character (inside double quotes only $ ` " \ and
-# newline), and `#` at the start of a word begins a comment. Text that a
-# further shell will EVALUATE is rescanned as shell text after this shell's
-# quote removal, so an expansion protected locally but live for the inner or
-# remote shell still counts (eval-family indirection):
-#   ssh [opts] host <args...>   -- the remote shell evaluates the joined args
-#   eval <args...>              -- the joined args
-#   watch <args...>             -- run through `sh -c`
-#   <shell> -c <script>         -- sh/bash/zsh/dash/ksh/mksh/ash/busybox, any position
-#   su|runuser ... -c <script>
+# newline), and `#` at the start of a word begins a comment. Rescanning a
+# word after this shell's quote removal means an expansion protected locally
+# but live for an inner or remote shell still counts. This over-flags program
+# text that uses `$` for its own purposes (awk, sed, inline interpreters):
+# those verbs are OPAQUE under ROE-HOOK-SPEC.md §3 anyway, and the friction is
+# owned there (use grep, which is LOCAL, to search saved output).
 # Per ROE-HOOK-SPEC.md R-1, eval / shell-in-shell / xargs are NOT failed for
 # being indirection as such; they are judged on their literals, and FAIL only
-# when the text they evaluate carries an expansion.
+# when the text they would evaluate carries an expansion.
 #
 # Deliberately not flagged (they cannot invent an address): tilde, globbing
-# (wildcard targets are policed above by WILDCARD_PATTERNS), `$` that the
-# shell itself leaves literal (before a space, quote or end of text), and `{}`
-# / `{x}` with no comma or `..`.
+# with no parenthesised qualifier (wildcard targets are policed above by
+# WILDCARD_PATTERNS), a `$` followed by whitespace or ending its word, and
+# `{}` / `{x}` with no comma or `..`.
 
 _EXP_VAR = "variable/parameter expansion"
 _EXP_CMDSUB = "command substitution $(...)"
@@ -714,26 +730,29 @@ _EXP_BRACE = "brace expansion"
 _EXP_DOLLARQ = "ANSI-C/locale $'...' quoting"
 _EXP_UNPARSEABLE = "unbalanced quoting or substitution (unparseable)"
 _EXP_DEPTH = "nested re-evaluation too deep to read"
+_EXP_DOLLAR = "`$` not provably literal (zsh parameter flag or unrecognised form)"
+_EXP_ZPROCSUB = "zsh =(...) process substitution"
+_EXP_QUALIFIER = "parenthesised word suffix (zsh glob qualifier)"
 _EXP_MAX_DEPTH = 6
 
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "busybox"}
-# Wrappers that run the NEXT word as the command. Values: options that consume
-# the following word as their argument (so the scan does not mistake it for
-# the command).
-_CMD_WRAPPERS = {
-    "sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T"},
-    "doas": {"-u", "-C"},
-    "env": {"-u", "-C", "-S"},
-    "time": {"-f", "-o"},
-    "timeout": {"-s", "-k", "--signal", "--kill-after"},
-    "nohup": set(), "nice": {"-n"}, "ionice": {"-c", "-n", "-p"},
-    "stdbuf": {"-i", "-o", "-e"}, "setsid": set(), "unbuffer": set(),
-    "proxychains": {"-f"}, "proxychains4": {"-f"}, "torsocks": set(),
-    "sshpass": {"-p", "-f", "-d", "-P"}, "command": set(), "exec": {"-a"},
-    "builtin": set(), "chronic": set(),
+# Documentation only, NOT a control: some verbs known to hand text to a
+# shell. Detection does not consult this set; every word of every non-LOCAL
+# segment is rescanned whatever its verb.
+_REEVAL_LABELS = {"ssh", "eval", "watch", "su", "runuser", "env -S", "xargs",
+                  "find -exec", "tmux", "script -c"} | _SHELLS
+# The ONLY exemption from the word rescan: a segment whose FIRST word is one of
+# these bare verbs. They are the "any arguments" rows of the LOCAL grammar
+# table in ROE-HOOK-SPEC.md §3 (verbs that never hand an argument to a shell).
+# This is an allowlist: a verb not named here, a path-qualified verb, or one
+# behind a wrapper or an assignment is rescanned. Adding a name WIDENS the
+# exemption, so it is an ROE decision, not a detection fix.
+_LOCAL_ANYARG_VERBS = {
+    "grep", "ls", "cat", "head", "tail", "wc", "uniq", "cut", "tr", "diff", "jq",
+    "base64", "xxd", "md5sum", "sha1sum", "sha224sum", "sha256sum",
+    "sha384sum", "sha512sum", "b2sum", "cksum", "sum",
+    "date", "pwd", "which", "whoami",
 }
-_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
-_SHELL_C_OPT_RE = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
 
 
 def _match_close(text, i, open_ch, close_ch):
@@ -761,9 +780,11 @@ def _match_close(text, i, open_ch, close_ch):
     return -1
 
 
-def _dollar(text, k, add):
+def _dollar(text, k, add, in_dq=False):
     """text[k] == '$' in an expanding context. Records a class via add() and
-    returns (new_index, literal_text_to_keep)."""
+    returns (new_index, literal_text_to_keep). Default-deny: the `$` is
+    literal ONLY when it ends its word (end of text, whitespace, or, inside
+    double quotes, the closing quote); every other form is FAIL."""
     n = len(text)
     nxt = text[k + 1] if k + 1 < n else ""
     if nxt == "(":
@@ -783,8 +804,11 @@ def _dollar(text, k, add):
     elif nxt.isdigit() or (nxt and nxt in "@*#?$!-"):
         add(_EXP_VAR)
         j = k + 2
+    elif nxt == "" or nxt in " \t\n" or (in_dq and nxt == '"'):
+        return k + 1, "$"           # ends its word: the shell leaves it literal
     else:
-        return k + 1, "$"           # the shell leaves this `$` literal
+        add(_EXP_DOLLAR)            # not provably literal: FAIL, never assume
+        return k + 1, "\0"
     if j < 0:
         add(_EXP_UNPARSEABLE)
         return n, "\0"
@@ -824,9 +848,47 @@ def _brace_expands(text, i):
     return False
 
 
+def _join_continuations(text):
+    """Remove backslash-newline pairs the way the shell does before it
+    tokenizes (rule 1): in unquoted and double-quoted text, not inside
+    single quotes and not inside a comment (measured, zsh 5.9 and bash: a
+    trailing backslash does not continue a comment). An escaped backslash is
+    kept as a pair, so `\\` before a newline does not join the lines."""
+    out, i, n, in_dq, word_start = [], 0, len(text), False, True
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            if i + 1 < n and text[i + 1] == "\n":
+                i += 2
+                continue
+            out.append(text[i:i + 2]); i += 2; word_start = False
+            continue
+        if in_dq:
+            if c == '"':
+                in_dq = False
+            out.append(c); i += 1
+            continue
+        if c == "'":
+            j = text.find("'", i + 1)
+            j = n if j < 0 else j + 1
+            out.append(text[i:j]); i = j; word_start = False
+            continue
+        if c == '"':
+            in_dq = True
+        if c == "#" and word_start:
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(text[i:j]); i = j
+            continue
+        word_start = c in " \t\n;&|()<>"
+        out.append(c); i += 1
+    return "".join(out)
+
+
 def _split_shell(text, add):
     """Tokenize shell text into segments of quote-removed word values,
     reporting every expansion this shell would perform via add()."""
+    text = _join_continuations(text)
     segments, words, cur = [], [], None
     i, n = 0, len(text)
 
@@ -858,6 +920,11 @@ def _split_shell(text, add):
             while i < n and text[i] in "<>&|":
                 i += 1
             continue
+        if ch == "(" and cur is not None:
+            # A `(` glued to a word: zsh `=(...)` process substitution, or a
+            # parenthesised suffix (a zsh glob qualifier can run code). Bash
+            # gives most of these a syntax error; neither is readable.
+            add(_EXP_ZPROCSUB if cur.endswith("=") else _EXP_QUALIFIER)
         if ch in "\n;&|()":
             end_seg(); i += 1; continue
         if ch == "#" and cur is None:
@@ -882,7 +949,7 @@ def _split_shell(text, add):
                         buf += text[k + 1]
                     k += 2
                 elif c == "$":
-                    k, lit = _dollar(text, k, add); buf += lit
+                    k, lit = _dollar(text, k, add, in_dq=True); buf += lit
                 elif c == "`":
                     k = _backtick(text, k, add); buf += "\0"
                 else:
@@ -911,57 +978,20 @@ def _split_shell(text, add):
     return segments
 
 
-def _base(word):
-    return word.rsplit("/", 1)[-1]
-
-
-def _command_index(words):
-    """Index of the word the shell runs, past assignments and wrappers."""
-    i, n = 0, len(words)
-    while i < n and _ASSIGN_RE.match(words[i]):
-        i += 1
-    while i < n and _base(words[i]) in _CMD_WRAPPERS:
-        takes = _CMD_WRAPPERS[_base(words[i])]
-        w = _base(words[i])
-        i += 1
-        while i < n and (words[i].startswith("-") or
-                         (w == "env" and _ASSIGN_RE.match(words[i]))):
-            i += 2 if words[i] in takes else 1
-        if w == "timeout" and i < n:
-            i += 1                          # the duration
-    return i
-
-
-def _reevaluated(words):
-    """Texts in this segment that a further shell evaluates (see above)."""
-    out, n = [], len(words)
-    ci = _command_index(words)
-    if ci < n:
-        verb = _base(words[ci])
-        if verb in ("ssh", "eval", "watch"):
-            out.append(" ".join(words[ci + 1:]))
-        elif verb in ("su", "runuser"):
-            for j in range(ci + 1, n - 1):
-                if words[j] in ("-c", "--command"):
-                    out.append(words[j + 1])
-    for j in range(n):
-        if _base(words[j]) not in _SHELLS:
-            continue
-        k, has_c = j + 1, False
-        if _base(words[j]) == "busybox" and k < n and _base(words[k]) in _SHELLS:
-            k += 1
-        while k < n and words[k].startswith("-") and words[k] != "--":
-            if _SHELL_C_OPT_RE.fullmatch(words[k]):
-                has_c = True
-            k += 1
-        if has_c and k < n:
-            out.append(words[k])
-    return out
+def _is_local_segment(words):
+    """The only rescan exemption: the segment's first word is a bare verb on
+    _LOCAL_ANYARG_VERBS (no wrapper, no assignment, no path)."""
+    return bool(words) and words[0] in _LOCAL_ANYARG_VERBS
 
 
 def unresolved_expansions(cmd, _depth=0):
     """Ordered list of the construct classes in `cmd` whose value the shell
-    (or a shell it hands text to) would compute at run time. Empty = none."""
+    (or a shell it hands text to) would compute at run time. Empty = none.
+
+    Every quote-removed word of every non-LOCAL segment is rescanned as shell
+    text one level deeper (rule 3). A word identical to the text being
+    scanned is a fixed point and is not rescanned again; every other word is
+    strictly shorter or has had an expansion replaced, so the recursion ends."""
     found = []
 
     def add(c):
@@ -973,8 +1003,12 @@ def unresolved_expansions(cmd, _depth=0):
         add(_EXP_DEPTH)
         return found
     for seg in _split_shell(cmd, add):
-        for inner in _reevaluated(seg):
-            for c in unresolved_expansions(inner, _depth + 1):
+        if _is_local_segment(seg):
+            continue
+        for word in seg:
+            if word == cmd:
+                continue
+            for c in unresolved_expansions(word, _depth + 1):
                 c = c if _depth == 0 or c.endswith("re-evaluated text") \
                     else f"{c} in re-evaluated text"
                 if c not in found:

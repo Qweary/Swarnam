@@ -127,19 +127,32 @@ so a verb-only rule would let such a segment carry a target past the gate.
 | **LOCAL** | A verb on the LOCAL grammar table below, used **only** with arguments its row allows, in a segment that carries **none** of the segment-level demotions below. Repo-local tool paths named exactly. | Allowed without linting, even when the text contains an address literal (searching a saved scan for an address is LOCAL). |
 | **TARGET** | Network-tool verbs (inventory taken from the network-capable entries of `settings.json`'s allow list), remote-shell and file-copy-over-network verbs, URL fetchers, the evidence wrappers (`tools/ev`, `tools/ev-shot`) when built, **and any segment that is not LOCAL and carries an IPv4 literal, a CIDR, a hostname or a URL.** | Linted by `roe-lint` (section 4). |
 | **OPAQUE** | Shell-in-shell (`bash -c`, `sh -c` and kin), `eval`, `xargs`, interpreters running inline code or any script not on the LOCAL list, a heredoc, a verb on the LOCAL table used with an argument its row demotes, a segment-level demotion below, and **any verb on no list at all** (an unknown verb may execute anything, so it is never LOCAL and never "TARGET without a literal"). Privilege/env/timing/proxy **wrappers** are unwrapped first and the inner text reclassified; if unwrapping fails the segment is OPAQUE. | **Treated as TARGET**: linted on the literals it shows (R-1, decided below). `roe-lint` FAILs text with no verifiable target, so an OPAQUE segment with no literal target blocks. |
-| **OPAQUE-UNREADABLE** | Command or process substitution anywhere in the segment; a variable or parameter expansion in **any** argument position; any segment the splitter cannot parse (unbalanced quoting, unknown construct). | **Blocked by the hook without consulting the gate**, whatever literals the segment also shows (R-1 condition 1). The gate now FAILs this class for the forms its scanner recognises (second layer, below), but it is not complete: zsh-only forms, re-evaluators off its list and split literals are measured gaps (security review round 3). The hook therefore enforces this class itself and never treats a gate PASS as clearing it. |
+| **OPAQUE-UNREADABLE** | Command or process substitution anywhere in the segment; a variable or parameter expansion in **any** argument position; any segment the splitter cannot parse (unbalanced quoting, unknown construct). | **Blocked by the hook without consulting the gate**, whatever literals the segment also shows (R-1 condition 1). The gate now FAILs this class default-deny within the scope stated in the second-layer paragraph below (round 4), but it is not complete: split address literals remain a measured gap, and forms outside that scope are not read. The hook therefore enforces this class itself and never treats a gate PASS as clearing it. |
 
 **Second layer, now in the gate itself (s4a).** `roe-lint --command` enforces
 OPAQUE-UNREADABLE independently of this hook: any segment carrying a variable
 or parameter expansion, command substitution (`$(...)` or backticks), process
 substitution, arithmetic or brace expansion, `$'...'` quoting, or unparseable
 quoting is FAIL (exit 2) whatever literals sit beside it, with the construct
-class named on the verdict line. Text handed to a further shell (`ssh host
-...`, `eval`, `watch`, `sh -c` and kin, `su -c`) is rescanned after local
-quote removal, so an expansion quoted locally but live remotely still FAILs.
+class named on the verdict line. Since round 4 the
+scanner is default-deny rather than a list of forms: backslash-newline pairs
+are removed first; in an expanding context a `$` FAILs unless it ends its
+word; zsh `=(...)` and a parenthesised word suffix (glob qualifier) FAIL; and
+**every** quote-removed word of a segment that is not LOCAL is rescanned as
+shell text one level deeper, whatever its verb, so text any further program
+might hand to a shell is read. The only rescan exemption is a segment whose
+first word is a bare verb from the "any arguments" rows of the LOCAL table
+below. This over-flags program text that uses `$` (awk, sed, inline
+interpreters) and `$` or brace lists handed to a network tool; those are FAIL,
+and the friction is owned here.
 Literal-only OPAQUE text is still judged on its literals (R-1). The hook must
 still block this class itself: the gate is a second layer, not a substitute.
-**Scope:** POSIX/bash forms it recognises, and text re-evaluated by the listed verbs only. zsh-only forms and unlisted re-evaluators are not detected (security review round 3). A PASS is not evidence that the command has no run-time-computed target.
+**Scope:** the forms exercised by the arms in `tools/addrset-smoke.sh`, in the
+executing shell (zsh 5.9) and bash. Not covered: a target a program computes
+from data the text does not show (R-2, R-3), and expansion forms that begin
+with none of `$`, a backtick, `<(`, `>(`, `=(`, a brace list or a
+parenthesised suffix (tilde, plain globbing, zsh `=cmd`). A PASS is not
+evidence that the command has no run-time-computed target.
 
 **Segment-level demotions (any verb, LOCAL ones included).**
 The splitter models the shell that actually executes the Bash tool's text (measured: zsh 5.9 on this machine), not POSIX sh. zsh's `=(...)` is process substitution. Parameter-expansion flags and glob qualifiers that run code are OPAQUE-UNREADABLE. Any `$` the splitter cannot prove literal is OPAQUE-UNREADABLE. The section 9 measurement records the executing shell for each cell.
