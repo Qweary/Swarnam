@@ -895,6 +895,30 @@ def t_cli_kinds():
           ok3[0] == 0 and ok3[1].startswith("OK"), str(forged))
 
 
+def t_batch_id_writer_only():
+    """extension: batch_id is assigned only by append(batch=True). The gate groups binds,
+    and finding-pack expands B... refs, by it, so a caller-supplied one forges membership."""
+    d = newdir()
+    first = evlog.append([act(), act(team=2)], evdir=d, batch=True)
+    other = first.batch_id
+    forged = evlog.append([act(batch_id=other)], evdir=d)
+    p = subprocess.run([sys.executable, "-I", EVLOG, "--dir", d, "append"],
+                       input=json.dumps({"kind": "void", "refs": [first.ids[0]], "reason": "fixture",
+                                         "ts": evlog.utc_now(), "batch_id": other}).encode(), stdout=subprocess.PIPE)
+    members = [r for r in ledger(d) if r.get("batch_id") == other]
+    plain = evlog.append([act()], evdir=d)
+    check("a caller record carrying another batch's batch_id is refused (caller-set-chain-field), in process "
+          "and through the CLI; the batch keeps its 2 members (control: the same record without it -> ledger)",
+          forged.status == "spill" and "caller-set-chain-field:batch_id" in (spill(d)[-2].get("invalid_reason") or "")
+          and p.returncode != 0 and len(members) == 2,
+          plain.status == "ledger" and other and BATCH_ID_RE_OK(other) and "batch_id" not in ledger(d)[-1],
+          "%s %s %s" % (forged, p.stdout, [x.get("invalid_reason") for x in spill(d)]))
+
+
+def BATCH_ID_RE_OK(b):
+    return bool(evlog.BATCH_ID_RE.match(b or ""))
+
+
 def t_attest():
     d = newdir()
     rc, o, e = run_ev(d, ["-a", "access_check", "-t", "1", "-c", "root_access"], "printf 'line1\\nline2\\n'")
@@ -1223,7 +1247,7 @@ EXPECTED_CHECKS = {
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
     "t_outward_default_deny": 9, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
-    "t_cli_kinds": 3, "t_attest": 2, "t_evshot": 8, "t_phash": 6, "t_gitignore": 1,
+    "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_attest": 2, "t_evshot": 8, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
     # consumer side (test_gate.run_all)
     "t_rule0": 14, "t_attest_conditions": 1, "t_images": 5, "t_change_and_render": 3, "t_bundle": 10,
@@ -1291,6 +1315,7 @@ def main():
         guarded(t_forged_line)
         guarded(t_parsers)
         guarded(t_cli_kinds)
+        guarded(t_batch_id_writer_only)
         guarded(t_attest)
         guarded(t_evshot)
         guarded(t_phash)

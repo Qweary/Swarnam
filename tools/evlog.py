@@ -106,6 +106,10 @@ C2_TASK_FIELDS = ("adapter", "server_task_id", "quest_id", "session_id",
 CHAIN_FIELDS = frozenset(["seq", "prev", "event_id", "unchained",
                           "provisional_id", "invalid", "invalid_reason",
                           "spill_reason", "reconciled_ts"])
+# batch_id is assigned only by append(batch=True); a caller record carrying one is refused
+# like a chain field. The exception is the two adapter kinds whose own schema REQUIRES a
+# batch_id: theirs names the adapter's batch, not a ledger batch, and nothing groups by it.
+_CALLER_BATCH_KINDS = frozenset(["c2_intent", "c2_submit"])
 
 UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$")
 _CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -381,6 +385,8 @@ def validate(rec, allow_chain_fields=False):
         return ["not-an-object"]
     if not allow_chain_fields:
         bad = sorted(CHAIN_FIELDS.intersection(rec))
+        if "batch_id" in rec and rec.get("kind") not in _CALLER_BATCH_KINDS:
+            bad.append("batch_id")
         if bad:
             errs.append("caller-set-chain-field:%s" % ",".join(bad))
     if rec.get("schema", SCHEMA) != SCHEMA:

@@ -2,7 +2,7 @@
  "$schema": "https://json-schema.org/draft/2020-12/schema",
  "$id": "ev-v1",
  "title": "ev-v1 evidence ledger record (one JSON object per line of EVIDENCE-LOG.jsonl)",
- "$comment": "Tracked. The operative validator is tools/evlog.py validate(); this file must agree with it (tools/tests/evidence checks the kind and enum sets match). Consumers: import SCHEMA from evlog, reject any record whose schema is not 'ev-v1', IGNORE (never count) a record whose kind they do not know -- kind matching is exact. The writer itself accepts only the kinds listed here. Chain fields (seq, prev, event_id, unchained, provisional_id, invalid*, spill_reason, reconciled_ts) are set by evlog.py only; a caller record carrying any of them is rejected. Max serialized size 4096 bytes. Content by reference only: paths + digests, never bulk output or secrets.",
+ "$comment": "Tracked. The operative validator is tools/evlog.py validate(); this file must agree with it (tools/tests/evidence checks the kind and enum sets match). Consumers: import SCHEMA from evlog, reject any record whose schema is not 'ev-v1', IGNORE (never count) a record whose kind they do not know -- kind matching is exact. The writer itself accepts only the kinds listed here. Chain fields (seq, prev, event_id, unchained, provisional_id, invalid*, spill_reason, reconciled_ts) are set by evlog.py only; a caller record carrying any of them is rejected. batch_id is likewise assigned only by evlog.py's batch append, except on c2_intent and c2_submit, whose schema requires the adapter's own batch id. Max serialized size 4096 bytes. Content by reference only: paths + digests, never bulk output or secrets.",
  "type": "object",
  "required": ["schema", "kind"],
  "properties": {
