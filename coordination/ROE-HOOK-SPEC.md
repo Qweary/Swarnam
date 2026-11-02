@@ -142,7 +142,8 @@ word; zsh `=(...)` and a parenthesised word suffix (glob qualifier) FAIL; and
 shell text one level deeper, whatever its verb, so text any further program
 might hand to a shell is read. The only rescan exemption is a segment whose
 first word is a bare verb from the "any arguments" rows of the LOCAL table
-below. This over-flags program text that uses `$` (awk, sed, inline
+below, with no redirection before it (the shell skips a leading
+redirection, so its target is never the verb). This over-flags program text that uses `$` (awk, sed, inline
 interpreters) and `$` or brace lists handed to a network tool; those are FAIL,
 and the friction is owned here.
 Literal-only OPAQUE text is still judged on its literals (R-1). The hook must
@@ -151,8 +152,19 @@ still block this class itself: the gate is a second layer, not a substitute.
 executing shell (zsh 5.9) and bash. Not covered: a target a program computes
 from data the text does not show (R-2, R-3), and expansion forms that begin
 with none of `$`, a backtick, `<(`, `>(`, `=(`, a brace list or a
-parenthesised suffix (tilde, plain globbing, zsh `=cmd`). A PASS is not
-evidence that the command has no run-time-computed target.
+parenthesised suffix (tilde, globbing away from an address, zsh `=cmd`). A
+PASS is not evidence that the command has no run-time-computed target.
+
+**Address words (default-deny).** In every word of every non-LOCAL command,
+at every rescan level, an address may appear only as one whole canonical
+dotted quad, bounded by the word's edge, `@ / : [ ] =`, or a comma whose
+other side is itself a whole address. A partial, ranged or listed address, an
+address glued to other text, a spelling the C resolver reads as a different
+address (integer, hex, leading-zero octet, three-part), any IPv6 piece, and a
+glob character in an address's path component are FAIL. An `--exclude` value
+subtracts only inside its own command; an `--excludefile` is credited only on
+a top-level command whose own verb is on the reconnaissance allowlist. On a
+recon-only range every command is judged by its own verb.
 
 **Segment-level demotions (any verb, LOCAL ones included).**
 The splitter models the shell that actually executes the Bash tool's text (measured: zsh 5.9 on this machine), not POSIX sh. zsh's `=(...)` is process substitution. Parameter-expansion flags and glob qualifiers that run code are OPAQUE-UNREADABLE. Any `$` the splitter cannot prove literal is OPAQUE-UNREADABLE. The section 9 measurement records the executing shell for each cell.
@@ -333,7 +345,11 @@ two override routes are both out of band:
 1. **The operator runs the command in their own terminal**, outside the agent
    session, and records it with the evidence wrapper as a manual action
    (`agent:manual`).
-2. **The operator corrects the profile** and re-runs `tools/gate-smoke.sh`.
+2. **The operator corrects the profile** and re-checks it with
+   `python3 tools/roe-lint.py --profile`. (`tools/gate-smoke.sh` tests the
+   gate on its own fixture profile by default and does not read the live
+   profile; `--live` aims its fixture-written arms at the live profile, so it
+   is red on any real ranges and is not a fitness check.)
    (The agent can also write the profile on a single OS user; see section 7.)
 
 A file-based override is **not** part of this spec. If one is ever added, it

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Re-aimable ROE gate smoke test. Run after ANY change to engagement-profile.yaml
-# or roe-lint.py. A gate you have not watched produce DENY has not been checked.
+# Re-aimable ROE gate smoke test. Run after ANY change to roe-lint.py. It tests
+# gate BEHAVIOUR on a fixture profile, not the live engagement-profile.yaml:
+# check the live profile's fitness with `python3 tools/roe-lint.py --profile`.
+# A gate you have not watched produce DENY has not been checked.
 #
 # DEFAULT: the synthetic fixture profile (RFC 5737 documentation ranges), so a
 # template tree with an unfilled engagement-profile.yaml is green and the arms
