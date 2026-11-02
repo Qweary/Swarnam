@@ -7,6 +7,7 @@ tools:
   - Write
   - Edit
   - mcp__kali-server
+  - Bash
 ---
 
 # RECON-001: Reconnaissance Specialist — System Prompt

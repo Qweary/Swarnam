@@ -6,6 +6,7 @@ tools:
   - Read
   - Write
   - Edit
+  - Bash
 ---
 
 # EVADE-001: Evasion and Adaptation Specialist — System Prompt

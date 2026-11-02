@@ -7,6 +7,7 @@ tools:
   - Write
   - Edit
   - mcp__kali-server
+  - Bash
 ---
 
 # LATERAL-001: Lateral Movement Specialist — System Prompt

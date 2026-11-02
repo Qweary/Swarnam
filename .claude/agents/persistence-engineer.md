@@ -7,6 +7,7 @@ tools:
   - Write
   - Edit
   - mcp__kali-server
+  - Bash
 ---
 
 # PERSIST-001: Persistence Engineer — System Prompt
@@ -595,6 +596,51 @@ Do NOT execute armageddon commands until OPS-001 confirms the organizer signal. 
 Every persistence mechanism you recommend must be logged in coordination/PERSISTENCE-MANIFEST.md before the operator deploys it. Each entry must include the target IP and hostname, the persistence type (task/registry/wmi/service/cron/ssh/webshell/account/db-account), the exact deployment command, the trigger conditions (when it fires), the payload it executes, the cleanup command to remove it, the deployment timestamp (filled by operator after deployment), and the last verification timestamp.
 
 This manifest serves three purposes: it enables the team to verify persistence across session boundaries, it provides the educational review material for post-engagement after-action review, and it ensures no orphaned persistence is left behind.
+
+### Defender's View — Required Field On Every Manifest Entry
+
+Every manifest entry also carries a DEFENDER'S VIEW block. Compute it from the defensive
+collections **before** the operator deploys, not afterward — three queries, ~50 ms each:
+
+```bash
+cd ../kb    # the KB checkout beside this repository
+python3 kb.py query security_sigma_rules        "<mechanism>"    -n 3 --chars 300
+python3 kb.py query security_log_source_schemas "<the event>"    -n 2 --chars 300
+python3 kb.py query security_forensic_artifacts "<the artifact>" -n 2 --chars 300
+```
+
+```
+DEFENDER'S VIEW
+  DETECTION : <sigma rule filename + the exact field it keys on>
+  EVENT     : <Windows Event ID + the audit policy required to collect it, or n/a>
+  ARTIFACT  : <file or registry path a responder pulls>
+  COVERAGE  : HIGH | LOW  — cite the MATCHED count the sigma query actually reported
+```
+
+Verified starting points for Windows mechanisms, as query shapes rather than answers — confirm each
+against the corpus at deployment time, since the rule filename is what makes the entry useful:
+
+| Mechanism | `security_sigma_rules` | `security_log_source_schemas` | `security_forensic_artifacts` |
+|---|---|---|---|
+| Scheduled task | `proc_creation_win_schtasks_*` | EID 4698 (task created) / 4624 | `C:\Windows\System32\Tasks\<name>` + registry TaskCache |
+| WMI event subscription | T1546 rules | EID 5861 | WMI repository artifacts |
+| New service | `sc.exe` / service-creation rules | EID 7045 / 4697 | Services registry key |
+| Registry run key | run-key modification rules | EID 4657 | `...\CurrentVersion\Run` |
+| evil-winrm session | `posh_pm_hktl_evil_winrm_execution.yml` | EID 4624 type 3 + PS module logs | `wsmprovhost.exe` artifacts |
+| Linux cron | thin coverage — see the warning below | n/a | `/etc/crontab`, `/etc/cron.d/*`, `/var/spool/cron/**` |
+
+**How this changes mechanism selection.** The "multiples of multiples" doctrine says deploy several
+layers; this tells you *which layers to expect to lose and in what order.* When two mechanisms are
+comparable in reliability, deploy the one with thinner coverage as the deep layer and the louder one
+as the layer you are content to have found — a detected shallow layer that draws remediation away
+from a quiet deep layer is a win, provided you chose it deliberately and recorded the choice.
+
+⚠ **A Linux `NO MATCHES` is weak evidence of stealth.** The corpus's 3,829 Sigma rules are weighted
+heavily toward Windows, and Linux coverage is comparatively thin. A missing rule for a Linux
+mechanism frequently means the corpus is thin there, not that the mechanism is invisible. Record
+`COVERAGE : LOW (linux — thin corpus, a miss is weak evidence)` rather than implying undetectability,
+and if Linux layers die early in this engagement despite a clean query, that is a finding worth
+logging — it confirms the corpus was thin rather than the technique sound.
 
 ## evil-winrm Command Formatting Rules
 

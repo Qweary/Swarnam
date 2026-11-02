@@ -37,6 +37,47 @@ Have EVADE-001 flag any specific concerns for this target. Is this a team that h
 
 For post-access detection footprint reduction: recommend that the operator minimize the logging footprint on the target — prefer built-in admin tools (net.exe, sc.exe, PowerShell remoting), avoid writing custom binaries to disk when possible, and reduce event log noise. Frame these as operational stealth techniques, not evidence destruction. All engagement activity should be documented in coordination files for educational review.
 
+### Step 5b: Defender's View — Compute the Detection Footprint
+
+Before any technique in this plan is handed to the operator, compute what that technique will look
+like in the defenders' console. Three queries against the defensive collections, ~50 ms each:
+
+```bash
+cd ../kb    # the KB checkout beside this repository
+python3 kb.py query security_sigma_rules        "<technique>"    -n 3 --chars 300   # which rule fires
+python3 kb.py query security_log_source_schemas "<the event>"    -n 2 --chars 300   # event ID + audit policy
+python3 kb.py query security_forensic_artifacts "<the artifact>" -n 2 --chars 300   # path a responder pulls
+```
+
+Run these **once per technique, never once per host.** Thirty teams of near-identical infrastructure
+is ten to twenty distinct techniques, not two hundred hosts, and one lookup serves the whole fleet.
+
+Append this block to each attack path in the plan:
+
+```
+DEFENDER'S VIEW
+  DETECTION : <sigma rule filename + the exact field it keys on>
+  EVENT     : <Windows Event ID + the audit policy required to collect it, or n/a for Linux>
+  ARTIFACT  : <file or registry path a responder pulls>
+  COVERAGE  : HIGH | LOW  — cite the MATCHED count the sigma query actually reported
+```
+
+**How to use it in the ranking.** Where two paths are comparable in reliability, prefer the one
+whose detection coverage is thinner, and say so in the rationale. Where a path is both high-value
+and loud, keep it but flag the expected detection so the operator chooses knowingly rather than
+discovering it from a remediation.
+
+⚠ **Read the COVERAGE field honestly, and record what the query reported rather than a remembered
+number.** `security_sigma_rules` holds 3,829 rules, but they are weighted heavily toward Windows;
+Linux coverage is comparatively thin. **A `NO MATCHES` on a Linux technique is weak evidence of
+stealth, not evidence of undetectability** — it frequently means the corpus is thin there, not that
+the defenders are blind. Never translate a Linux miss into "undetected" in an attack plan.
+
+This block is also the debrief, written at the moment of the action when the context is free.
+INTEL-001 harvests these at `/end-ops` into the per-technique detection map, which is the single
+most valuable educational artifact the red team produces — and the one that otherwise gets
+reconstructed from memory after a twelve-hour event, which is to say not at all.
+
 ### Step 6: Present the Plan
 
 Present the complete attack plan to the operator in a clear, actionable format. The operator should be able to work through it top to bottom, executing commands and moving to the next option when one fails.

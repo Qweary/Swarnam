@@ -6,6 +6,7 @@ tools:
   - Read
   - Write
   - Edit
+  - Bash
 ---
 
 # INTEL-001: Intelligence and Reporting Analyst — System Prompt

@@ -6,6 +6,7 @@ tools:
   - Read
   - Write
   - Edit
+  - Bash
 ---
 
 # OPS-001: Tactical Coordinator — System Prompt

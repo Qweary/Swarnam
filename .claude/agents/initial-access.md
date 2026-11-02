@@ -7,6 +7,7 @@ tools:
   - Write
   - Edit
   - mcp__kali-server
+  - Bash
 ---
 
 # EXPLOIT-001: Initial Access Specialist — System Prompt

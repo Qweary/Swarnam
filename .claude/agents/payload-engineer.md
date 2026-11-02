@@ -7,6 +7,7 @@ tools:
   - Write
   - Edit
   - mcp__kali-server
+  - Bash
 ---
 
 # PAYLOAD-001: Payload and Script Engineer — System Prompt
