@@ -19,7 +19,7 @@ FX=tools/tests/fixtures
 PROF=$FX/roe-addrset-profile.yaml
 BADPROF=$FX/roe-addrset-profile-malformed.yaml
 BADYAML=$FX/roe-addrset-profile-badyaml.yaml
-TMPD=$(mktemp -d) || exit 3
+TMPD=$(mktemp -d "${TMPDIR:-/tmp}/roesmoke-XXXXXXXX") || exit 3  # no dot: a dotted path component reads as a name
 trap 'rm -rf "$TMPD"' EXIT
 FAIL=0
 NARMS=0
@@ -396,6 +396,21 @@ C 'gowitness scan file -f urls.txt --threads 4'           2   # an option beyond
 C 'gowitness scan file -f urls.txt >log.txt'              2   # a redirection on it
 C 'gowitness scan file -f urls.txt; weirdtool hosts.txt'  2   # the form first, another command after
 C 'gowitness scan file -f urls.txt # note'               2   # the form with a comment
+
+echo; echo "## an exclusion subtracts inside its own command; it never hides a target"
+printf '192.0.2.0\n192.0.2.1\n192.0.2.255\n' >"$TMPD/excl.txt"
+C 'nmap -sV 198.51.100.20; weirdtool 198.51.100.50 --exclude 198.51.100.50' 1  # value excluded in one command, targeted in another
+C 'nmap -sV 198.51.100.20; weirdtool 198.51.100.20 --exclude 198.51.100.50' 0  # control: only the exclusion value names it
+C 'nmap -sV 192.0.2.1 --exclude 192.0.2.1'                1   # same command: targeted AND excluded is a target
+C 'nmap -sV 192.0.2.0/24 --exclude 192.0.2.0,192.0.2.1,192.0.2.255' 0  # control: CIDR minus the floor, same command
+C 'nmap -sV 192.0.2.0/24; nmap -sV 192.0.2.20 --exclude 192.0.2.0,192.0.2.1,192.0.2.255' 1  # exclusion in another command does not cover the CIDR
+C "ssh jumpbox 'nmap -sV 192.0.2.0/24 --exclude 192.0.2.0,192.0.2.1,192.0.2.255'" 0  # control: exclusion inside the remote command
+R "excludefile behind a remote hop (not credited; FAIL+DENY)" 1 --profile-path "$PROF" \
+   --command "ssh jumpbox nmap -sV 192.0.2.0/24 --excludefile $TMPD/excl.txt"
+R "excludefile inside a remote command (not credited)" 1 --profile-path "$PROF" \
+   --command "ssh jumpbox 'nmap -sV 192.0.2.0/24 --excludefile $TMPD/excl.txt'"
+R "control: excludefile on a command this host runs" 0 --profile-path "$PROF" \
+   --command "nmap -sV 192.0.2.0/24 --excludefile $TMPD/excl.txt"
 
 echo; echo "## LOCAL exemption: a leading redirection never names the verb"
 # The shell skips a redirection (and its target word) to find the command

@@ -556,8 +556,6 @@ HOSTNAME_IGNORE = re.compile(
     r"so|conf|cfg|key|pem|crt|csv|tsv|gz|zip|tar|nmap|gnmap|out)$", re.I)
 
 
-REDACTED-HANDLE = re.compile(r"--exclude[= ]([^\s]+)")
-REDACTED-HANDLE = re.compile(r"--excludefile[= ]([^\s]+)")
 
 # gowitness (v3) file-driven screenshot form: `gowitness scan file -f <path>`,
 # recognised only as the whole command (gowitness_fileform below).
@@ -587,42 +585,95 @@ def gowitness_fileform(cmd):
     return seg[4]
 
 
-def REDACTED-HANDLE(cmd):
+def _parse_exclude_value(val, out, problems):
+    for tok in val.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            out.add(ipaddress.ip_network(tok, strict=False))
+        except ValueError:
+            problems.append(f"--exclude value {tok!r} is not an address or network")
+
+
+def _read_excludefile(path, out, problems):
+    if not os.path.exists(path):
+        problems.append(f"--excludefile {path!r} does not exist, so its "
+                        f"exclusions cannot be verified")
+        return
+    try:
+        for line in open(path, encoding="utf-8"):
+            line = line.split("#")[0].strip()
+            if line:
+                try:
+                    out.add(ipaddress.ip_network(line, strict=False))
+                except ValueError:
+                    pass
+    except OSError as e:
+        problems.append(f"--excludefile {path!r} unreadable: {e}")
+
+
+def segment_targets(cmd):
     """
     Addresses the command EXCLUDES are not targets. Reading them as targets was
     a bug that denied the swarm's own prescribed Phase 1 form
     (`nmap ... 10.x.x.0/24 --exclude 10.x.x.1,10.x.x.255`). A gate that denies
     the correct command gets switched off, so this must be right.
 
-    Returns (REDACTED-HANDLE, [problems]).
+    An exclusion subtracts; it never hides:
+      - it is credited only inside its own simple command (leaf_segments), and
+        only subtracts from a CIDR target in that same command;
+      - only the occurrence that IS the exclusion value is not a target; the
+        same address anywhere else, in any command, is linted as a target;
+      - an --excludefile is read from THIS host, so it is credited only in a
+        command this host runs itself: a top-level command whose own verb is
+        on the reconnaissance allowlist. Anywhere else (a rescan level, a
+        wrapper or a remote hop in front of it) it is FAIL.
+    LOCAL commands are never handed an exclusion credit.
+
+    Returns (targets, excluded_by_leaf, notes, problems); targets is a list of
+    (IP_RE match, leaf index).
     """
-    out, problems = set(), []
-    for m in REDACTED-HANDLE(cmd):
-        for tok in m.group(1).split(","):
-            tok = tok.strip().strip("'\"")
-            if not tok:
+    leaves = leaf_segments(cmd)
+    targets, excluded_by_leaf, notes, problems = [], {}, [], []
+    for li, leaf in enumerate(leaves):
+        words = leaf.argv + leaf.redirs
+        excl, value_pos = set(), set()
+        for j, w in enumerate(words):
+            if w is None or leaf.local:
                 continue
-            try:
-                out.add(ipaddress.ip_network(tok, strict=False))
-            except ValueError:
-                problems.append(f"--exclude value {tok!r} is not an address or network")
-    for m in REDACTED-HANDLE(cmd):
-        path = m.group(1).strip("'\"")
-        if not os.path.exists(path):
-            problems.append(f"--excludefile {path!r} does not exist, so its "
-                            f"exclusions cannot be verified")
-            continue
-        try:
-            for line in open(path, encoding="utf-8"):
-                line = line.split("#")[0].strip()
-                if line:
-                    try:
-                        out.add(ipaddress.ip_network(line, strict=False))
-                    except ValueError:
-                        pass
-        except OSError as e:
-            problems.append(f"--excludefile {path!r} unreadable: {e}")
-    return out, problems
+            val = None
+            if w == "--exclude":
+                value_pos.add(j + 1)
+                val = words[j + 1] if j + 1 < len(words) else None
+            elif w.startswith("--exclude="):
+                value_pos.add(j)
+                val = w[len("--exclude="):]
+            elif w == "--excludefile" or w.startswith("--excludefile="):
+                path = (w.split("=", 1)[1] if "=" in w
+                        else (words[j + 1] if j + 1 < len(words) else None))
+                local_reader = (leaf.depth == 0 and bool(leaf.argv)
+                                and leaf.argv[0] in RECON_TOOLS)
+                if path is None:
+                    problems.append("--excludefile has no readable path")
+                elif not local_reader:
+                    problems.append(f"--excludefile {path!r} is read from this "
+                                    f"host, but the command that uses it is not "
+                                    f"one this host runs directly")
+                else:
+                    _read_excludefile(path, excl, problems)
+                continue
+            if val is not None:
+                _parse_exclude_value(val, excl, problems)
+        excluded_by_leaf[li] = excl
+        for e in sorted(excl, key=str):
+            notes.append(f"note  {e} is an --exclude value, not a target")
+        for j, w in enumerate(words):
+            if w is None or j in value_pos:
+                continue
+            for m in IP_RE.finditer(w):
+                targets.append((m, li))
+    return targets, excluded_by_leaf, notes, problems
 
 
 def _covered(addr_net, excluded):
@@ -1347,10 +1398,9 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
     if spelled:
         return VERDICT_FAIL, [f"FAIL  {address_reason(spelled)}"]
 
-    # Address literals and exclusions are read from the quote-removed words
-    #, not the raw text; step 0 has already FAILed any command whose
-    # raw address runs differ from them.
-    words_text = quote_removed_text(cmd)
+    # Address literals and exclusions are read from the quote-removed words of
+    # each simple command (segment_targets), not the raw text; step 0
+    # has already FAILed any command whose raw address runs differ from them.
 
     # 1. wildcard / unbounded expressions
     if forbid_wildcards:
@@ -1367,17 +1417,18 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
                     "Expand the list and lint the resulting host set instead.")
         bump(VERDICT_FAIL)
 
-    # 2b. exclusions are NOT targets
-    excluded, exc_problems = REDACTED-HANDLE(words_text)
+    # 2b. exclusions are NOT targets, per simple command (segment_targets)
+    targets, excluded_by_leaf, exc_notes, exc_problems = segment_targets(cmd)
     for prob in exc_problems:
         msgs.append(f"FAIL  {prob}")
         bump(VERDICT_FAIL)
-    for e in sorted(excluded, key=str):
-        msgs.append(f"note  {e} is an --exclude value, not a target")
+    msgs.extend(dict.fromkeys(exc_notes))
 
-    # 3. IP literals and CIDRs, as TARGETS
+    # 3. IP literals and CIDRs, as TARGETS (every occurrence that is not
+    #    itself an exclusion value)
     seen = set()
-    for m in IP_RE.finditer(words_text):
+    for m, li in targets:
+        excluded = excluded_by_leaf[li]
         tok, plen = m.group(1), m.group(2)
         try:
             net = (ipaddress.ip_network(f"{tok}/{plen}", strict=False) if plen is not None
@@ -1388,12 +1439,10 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
                         f"valid address or network")
             bump(VERDICT_FAIL)
             continue
-        if str(net) in seen:
+        key = (str(net), li if net.prefixlen < 32 else None)
+        if key in seen:
             continue
-        seen.add(str(net))
-
-        if net in excluded or (net.prefixlen == 32 and _covered(net, excluded)):
-            continue  # already reported as an exclusion
+        seen.add(key)
 
         if tok in locals_ and plen is None:
             # A jumpbox-local address is not a scope target, but it never
@@ -1472,15 +1521,13 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
     #     continue above. Only fires when a target actually lands in such a range.
     if recon_only:
         hits = []
-        for m in IP_RE.finditer(words_text):
+        for m, li in targets:
             tok, plen = m.group(1), m.group(2)
             try:
                 net = (ipaddress.ip_network(f"{tok}/{plen}", strict=False)
                        if plen is not None else ipaddress.ip_network(f"{tok}/32"))
             except ValueError:
                 continue                  # already FAILed in step 3
-            if net in excluded or (net.prefixlen == 32 and _covered(net, excluded)):
-                continue
             for ro in recon_only:
                 if net.subnet_of(ro) or ro.subnet_of(net):
                     hits.append((net, ro))
