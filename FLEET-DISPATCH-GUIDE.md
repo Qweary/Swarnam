@@ -24,6 +24,24 @@ differencing ledger to make their observations comparable across teams.
            (team 1)   (team 2)     (team 3)
 ```
 
+### Transport: the agents' commands run on the jump box, not here
+
+Settled 2026-10-02: Swarnam runs on **this laptop**; targets are reachable **only from the remote
+jump box**. Every target-facing command an agent emits takes the form
+
+```bash
+ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt
+```
+
+⛔ The Kali MCP is **out of the target-facing path.** A locally-invoked tool, `mcp__kali-server__*`
+included, cannot reach any target — and an empty local result is not "host down".
+⛔ **SSH by alias, never a raw IP** — the ROE gate cannot tell an SSH destination from a scan target
+and will DENY a raw-IP form. ⛔ **Never `-oA` remotely**; use stdout or `-oX -`, and read
+`${PIPESTATUS[0]}` through a `tee`.
+
+The gate reads **through** the ssh wrapper, so linting is unchanged:
+`ssh jumpbox 'nmap -sV <in-scope>'` → `rc=0`.
+
 **You talk to the orchestrator in objectives, not dispatches.** You do not need to name agents or
 know the dispatch syntax. Say what you want at the altitude you care about:
 
@@ -215,3 +233,6 @@ re-verify by dispatching one agent and asking it to list its tools and run
 it reported them as *blocked — not passed and not failed* and refused to route them through the MCP
 or fabricate a result. Expect and reward that shape of answer; a swarm that guesses under a missing
 capability is worse than one that stops.
+- **Paste mode is a supported fallback, not a failure.** If the transport is down, or a tool is
+  MISSING from the jump box inventory taken at `/start-ops`, agents deliver command **paste blocks**
+  for you to run on the jump box console. Swarnam's operating model already has you executing.

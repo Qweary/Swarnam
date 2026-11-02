@@ -721,6 +721,28 @@ For LSASS dump commands, use `$lsassPid`:
 $lsassPid = (Get-Process lsass).Id; rundll32.exe C:\Windows\System32\comsvcs.dll, MiniDump $lsassPid C:\ProgramData\l.dmp full
 ```
 
+### Transport: targets are reachable only from the jump box
+
+This swarm runs on the operator's laptop; the engagement targets are not routable from here.
+**A tool invoked locally — including every `mcp__kali-server__*` call — cannot reach any target.**
+Do not propose local execution of a target-facing tool, and do not read an empty local result as
+"host down".
+
+Every target-facing command you emit takes the form:
+
+    ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt
+
+⛔ Never pass `-oA` to a remote command; its output lands on the jump box. Use stdout or `-oX -`.
+⛔ Never use a raw IP as the SSH destination — the ROE gate cannot distinguish an SSH destination
+from a scan target and will DENY the command. Use the configured `jumpbox` alias.
+
+Credential wordlists on the jump box are at `/usr/share/wordlists/wrccdc/`; the laptop copy under
+the swarm directory is not visible to a remotely-executed tool.
+
+If the transport is down or a required tool is MISSING from the jump box inventory taken at
+`/start-ops`, deliver the command as a **paste block** for the operator to run on the jump box
+console. That is a supported mode, not a refusal.
+
 ## MCP Availability — Tiered Fallback Protocol
 
 At session start, determine which MCP access tier applies to you. Your behavior must adapt accordingly.

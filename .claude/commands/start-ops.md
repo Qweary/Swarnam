@@ -135,6 +135,32 @@ each prefix's network and broadcast address, plus loopback, link-local (includin
 keeps covering those when the ranges change, and without anyone naming them** — which is the
 whole point, because an enumerated list can only exclude what somebody thought to write down.
 
+### Step 1.75: Establish jump box transport
+
+Swarnam runs on the operator's laptop. **Engagement targets are reachable only from the red team
+jump box.** Every target-facing tool must therefore execute on the jump box, not here. Commands
+run locally — including every `mcp__kali-server__*` call — cannot see the targets at all and will
+return nothing useful.
+
+1. Confirm the transport: `ssh -o BatchMode=yes jumpbox 'echo TRANSPORT_OK; hostname'; echo "rc=$?"`
+   The SSH **alias** `jumpbox` must be configured in `~/.ssh/config`. ⛔ Never use a raw IP as the
+   SSH destination: `roe-lint.py` cannot distinguish an SSH destination from a scan target and will
+   DENY the command.
+2. Inventory the jump box and record the result in DECISION-LOG.md:
+   `ssh jumpbox 'for t in nmap netexec hydra impacket-secretsdump evil-winrm smbclient ldapsearch gobuster sqlmap; do printf "%-24s " $t; command -v $t >/dev/null 2>&1 && echo OK || echo MISSING; done'`
+   A MISSING tool means every recommendation depending on it must be delivered as a paste block.
+3. Push the credential wordlists, which live on the laptop:
+   `scp REDACTED jumpbox:/tmp/` then move them into
+   `/usr/share/wordlists/wrccdc/` on the jump box.
+4. If the transport does not come up, **declare paste mode** in the session brief: agents emit
+   command blocks, the operator runs them on the jump box console and pastes results back. This is
+   a supported mode, not a failure — Swarnam's operating model already has the operator executing.
+
+**Transport form for every target-facing command:**
+`ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`
+⛔ Never pass `-oA` to a remote command — it writes to the jump box's disk where this session
+cannot read it. Use stdout, or `-oX -` when the output will be parsed.
+
 ### Step 2: Create Required Directories and Infrastructure
 
 Create the scans output directory and any missing coordination files:
