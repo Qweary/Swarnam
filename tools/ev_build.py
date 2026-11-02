@@ -106,10 +106,20 @@ class MaskResult(object):
         self.text = ""
 
 
+class _Minted(str):
+    """A pointer this masker minted. Only a _Minted argument is emitted unquoted; any
+    other text, however it is spelled, goes through shlex.quote."""
+
+
 def _ref(key, value):
     if key is None:
-        return "<CRED:?>"
-    return "<CRED:h:%s>" % evlog.keyed_digest(key, value)[:8]
+        return _Minted("<CRED:?>")
+    return _Minted("<CRED:h:%s>" % evlog.keyed_digest(key, value)[:8])
+
+
+# The masker's pointer spelling. Typed into a command, it would be indistinguishable from a
+# pointer the masker minted, so a command whose text already holds it is cmd_masked:false.
+POINTER_PREFIX = "<CRED:"
 
 
 def _tokenize(text):
@@ -132,6 +142,9 @@ def mask_command(text, key, jump_hosts=("jumpbox",), depth=0):
     .segments = unwrapped simple commands (argv lists) for target
     extraction, .compound = pipelines/lists/redirections present."""
     mr = MaskResult()
+    if POINTER_PREFIX in (text or ""):
+        mr.masked = False
+        mr.reasons.append("pointer-spelling-in-input")
     if depth > 3:
         mr.masked = False
         mr.reasons.append("nesting-too-deep")
@@ -153,7 +166,7 @@ def mask_command(text, key, jump_hosts=("jumpbox",), depth=0):
         nonlocal seg, redir, nseg
         if seg:
             nseg += 1
-            pieces.append(" ".join(a if a.startswith("<CRED:") else shlex.quote(a)
+            pieces.append(" ".join(a if isinstance(a, _Minted) else shlex.quote(a)
                                    for a in _mask_argv(seg, key, mr, jump_hosts, depth)))
         pieces.extend(redir)
         seg, redir = [], []
@@ -511,7 +524,9 @@ CRED_KV_RE = re.compile(
     rb"(?i)(?<![A-Za-z0-9])(passw(?:or)?d|pass|pwd|secret|token|api[_-]?key|auth(?:orization)?"
     rb"|credentials?|cookie|session[_-]?id|bearer)\s*[=:]")
 FORCE_SECRETS = frozenset(["cred_recovery", "data_recovery"])
-_POINTER_AFTER = re.compile(rb"[ \t]*(<CRED:|<MASKED>)")
+# A value is suppressed only when it IS a whole pointer or placeholder (the token ends there);
+# a value that merely starts with one is a hit.
+_POINTER_AFTER = re.compile(rb"[ \t]*(?:<CRED:(?:h:[0-9a-f]{8}|\?)>|<MASKED>)(?![^\s'\"])")
 
 
 def secret_hits(data):
@@ -543,7 +558,9 @@ def contains_secrets(action_class, raw):
 # ─────────────────────────────── outward command rendering ─────────
 
 OUT_MASK = "<MASKED>"
-CRED_TOKEN_RE = re.compile(r"<CRED:[^<>\s]*>")
+# Only the masker's exact pointer grammar survives; any other <CRED: text is an ordinary
+# word (masked). Provenance: mask_command refuses input that already holds the spelling.
+CRED_TOKEN_RE = re.compile(r"<CRED:(?:h:[0-9a-f]{8}|\?)>")
 _OUT_WORD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$")
 _OUT_PROTO = frozenset(["smb", "ssh", "winrm", "ldap", "ldaps", "mssql", "rdp", "wmi", "ftp", "vnc",
                         "http", "https", "nfs", "mysql", "postgres", "redis", "snmp", "telnet"])

@@ -85,7 +85,7 @@ SUBMIT_BEGIN = "<!-- ev-fields:begin -->"
 SUBMIT_END = "<!-- ev-fields:end -->"
 SUBMIT_KEYS = frozenset(["finding", "bind_batch", "affected_teams"]) | evlog.CLAIMS
 REL_RE = re.compile(r"^(out|img)/([^/\x00]+)$")
-CRED_REF_RE = re.compile(r"<CRED:[^<>\s]*>")
+CRED_REF_RE = ev_build.CRED_TOKEN_RE        # the masker's exact pointer grammar
 PROFILE_PATH = os.environ.get("EV_PROFILE") or os.path.join(HERE, os.pardir, "engagement-profile.yaml")
 
 # Positive-list output masker. Only these whole tokens survive in a

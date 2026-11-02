@@ -625,6 +625,29 @@ def t_outward_fd_digit():
           good[0].endswith("2 >& 1") and "2 > <MASKED>" in good[1], "%s | %s" % (bad, good))
 
 
+def t_outward_pointer_provenance():
+    """Only a pointer the masker minted, in its exact grammar, survives outward; text typed in
+    the pointer spelling is not a pointer, and the detector no longer suppresses a value that
+    merely starts with one."""
+    key = b"k" * 32
+    typed = "sometool --opt <CRED:%s> %s" % (SECRET, IP)
+    mt = ev_build.mask_command(typed, key)
+    outs = [ev_build.render_outward(mt.text), ev_build.render_outward(typed),
+            ev_build.render_outward("sometool <CRED:h:%s> %s" % (SECRET, IP))]
+    hits = [ev_build.secret_hits("x password=<CRED:%s> y" % SECRET), ev_build.secret_hits("token=<MASKED>%s" % SECRET)]
+    mg = ev_build.mask_command("nxc smb %s -u fixture-user -p %s" % (IP, SECRET), key)
+    og = ev_build.render_outward(mg.text)
+    ptr = re.search(r"<CRED:h:[0-9a-f]{8}>", og)
+    check("outward pointer provenance: a value typed inside a pointer-shaped wrapper -> cmd_masked:false, 0 "
+          "occurrences outward, and a detector hit on key=<prefix>value (control: a masked credential flag -> "
+          "its 8-hex pointer survives; key=<whole pointer> is not a hit)",
+          mt.masked is False and "pointer-spelling-in-input" in mt.reasons
+          and all(SECRET not in o for o in outs) and all(hits),
+          mg.masked is True and bool(ptr) and SECRET not in og and og.endswith(ptr.group(0))
+          and not ev_build.secret_hits("x password=%s y" % ptr.group(0)),
+          "%s | %s | %s | %s" % (mt.reasons, outs, hits, og))
+
+
 # ───────────────────────────── team hint ─────────────────────────────
 
 def _commit_inproc(d, cmd, output, team_hint, claim="root_access"):
@@ -1302,7 +1325,7 @@ EXPECTED_CHECKS = {
     "t_append_verify_and_tamper": 4, "t_chain_fields_and_claim_null": 4, "t_tail_invalid": 1,
     "t_symlink": 2, "t_lock_timeout": 1, "t_reconcile": 3, "t_single_impl": 2, "t_concurrency": 2,
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
-    "t_outward_default_deny": 9, "t_outward_fd_digit": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1,
+    "t_outward_default_deny": 9, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
     "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_closed_schema": 1, "t_closed_schema_static": 1, "t_attest": 2, "t_evshot": 8, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
@@ -1365,6 +1388,7 @@ def main():
         guarded(t_outward_shapes)
         guarded(t_outward_default_deny)
         guarded(t_outward_fd_digit)
+        guarded(t_outward_pointer_provenance)
         guarded(t_team_and_secrets)
         guarded(t_team_hint)
         guarded(t_header_injection)
