@@ -234,6 +234,15 @@ HEADER_GRAMMAR = {
 }   # the command line has no value grammar: outward_header re-renders it (render_outward)
 
 
+_HDR_END_EXACT = ev_build.HEADER_END_LINE.encode("ascii")
+
+
+def header_value_ok(k, v):
+    """True when `v` is, as a whole, in key `k`'s grammar (no trailing newline)."""
+    g = HEADER_GRAMMAR.get(k)
+    return g is not None and g.fullmatch(v) is not None
+
+
 def outward_header(header):
     """the ev header as it may leave the laptop, rendered line by
     line from HEADER_GRAMMAR (same line count, so attest line numbers still
@@ -245,8 +254,13 @@ def outward_header(header):
     out = []
     seen_cmd = False
     for line in header.split(b"\n"):
-        if line == b"" or line == _HDR_FIRST or line.startswith(HEADER_END):
+        if line == b"" or line == _HDR_FIRST or line == _HDR_END_EXACT:
             out.append(line)
+            continue
+        if line.startswith(HEADER_END):
+            # the end marker is kept only as the writer's exact line; any
+            # other text in that position never leaves
+            out.append(b"# <MASKED>")
             continue
         k, sep, v = line[2:].decode("ascii", "replace").partition(": ") if line.startswith(b"# ") else ("", "", "")
         if sep and k == "cmd":
@@ -259,7 +273,7 @@ def outward_header(header):
             line = b"# cmd: " + json.dumps(ev_build.render_outward(cmd)).encode("ascii")
             seen_cmd = True
         elif sep and HEADER_GRAMMAR.get(k) is not None:
-            if not HEADER_GRAMMAR[k].match(v):
+            if not header_value_ok(k, v):
                 line = ("# %s: <MASKED>" % k).encode("ascii")
         else:
             line = b"# <MASKED>: <MASKED>"

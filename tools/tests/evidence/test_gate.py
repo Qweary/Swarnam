@@ -204,7 +204,8 @@ def bundle_of(d, refs, verbatim=()):
     return files
 
 
-def manual_pack(d, F, claims, teams, refs, files=(), auto_out=False, verbatim=(), verbatim_second=None):
+def manual_pack(d, F, claims, teams, refs, files=(), auto_out=False, verbatim=(), verbatim_second=None,
+                second_digest=None):
     """Bind + submit.md + bundle without finding-pack (for gate-only fixtures).
     auto_out=True adds the outward copies of the referenced actions' out/
     files (the gate requires the relied-on records' files)."""
@@ -222,7 +223,10 @@ def manual_pack(d, F, claims, teams, refs, files=(), auto_out=False, verbatim=()
 
     def finalize(assign, recs):         # as finding-pack does: the binds record submit.md's digest
         sub["text"] = "# fixture\n\n" + g.render_submit_fields(F, assign["batch_id"], teams, claims)
-        return [{"submit_sha256": hashlib.sha256(sub["text"].encode()).hexdigest()} for _ in recs]
+        dg = [{"submit_sha256": hashlib.sha256(sub["text"].encode()).hexdigest()} for _ in recs]
+        if second_digest is not None and len(dg) > 1:   # one bind records a different digest
+            dg[-1] = {"submit_sha256": second_digest}
+        return dg
     res = evlog.append(binds, evdir=d, batch=True, finalize=finalize)
     assert res.status == "ledger", res
     bdir = os.path.join(d, "bundles")
@@ -1042,6 +1046,32 @@ def t_capture_url_grammar():
        rejected(bad, "outside the accepted grammar"), passed(good), bad[1] + good[1])
 
 
+def t_final_url_grammar():
+    r = {}
+    for fu in ("http://fixture-user@%s/admin/" % A1, "http://%s/admin/" % A1):
+        d = T.newdir()
+        a = attested(d)
+        cap = mk_capture(d, a["event_id"], url="http://%s/admin/" % A1, final_url=fu)
+        r[fu] = pack(d, "F01", ["root_access"], [a["event_id"], cap["event_id"]])
+    bad, good = r["http://fixture-user@%s/admin/" % A1], r["http://%s/admin/" % A1]
+    ck("rule 2: a capture whose final_url alone carries userinfo (clean url, same host) -> REJECT "
+       "(control: both clean -> PASS)",
+       rejected(bad, "outside the accepted grammar"), passed(good), bad[1] + good[1])
+
+
+def t_submit_two_digests():
+    r = {}
+    for second in ("0" * 64, None):
+        d = T.newdir()
+        a = attested(d, output="status ok\nplain words\n", contains_secrets=False)
+        manual_pack(d, "F01", ["root_access"], [1], [a["event_id"]], auto_out=True, verbatim=[a["event_id"]],
+                    verbatim_second=[a["event_id"]], second_digest=second)
+        r[second] = gate(d)
+    ck("submit.md digest: two binds of one batch record different digests, one of them matching -> REJECT "
+       "(control: both binds record the matching digest -> PASS)",
+       rejected(r["0" * 64], "no single submit.md digest"), passed(r[None]), r["0" * 64][1] + r[None][1])
+
+
 def t_submit_digest():
     d = T.newdir()
     a = attested(d)
@@ -1245,6 +1275,8 @@ def run_all(test_module, guarded=None):
     g(t_verbatim_bind_arms)
     g(t_capture_url_grammar)
     g(t_submit_digest)
+    g(t_final_url_grammar)
+    g(t_submit_two_digests)
     g(t_pack_no_abbrev)
     g(t_alias_and_errors)
     g(t_mutation)

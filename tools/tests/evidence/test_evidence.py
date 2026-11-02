@@ -839,6 +839,67 @@ def t_header_grammar():
           [k for k in planted_keys if k != "cmd" and k not in g.HEADER_GRAMMAR] == ["planted"], str(keys))
 
 
+def t_pointer_and_anchors():
+    """Quote-removed words are tested for the pointer spelling at every depth; the end-of-header
+    line leaves only as the writer's exact line; the label, token, parser, URL and header grammars
+    accept no trailing newline; the outward `targets` value is held to its grammar."""
+    key = b"k" * 32
+    split = "'<CR'ED:h:0123abcd'>'"
+    arms = ["sometool --opt %s %s" % (split, IP),
+            "ssh jumpbox \"sometool --opt %s %s\"" % (split, IP),
+            "bash -c \"sometool %s %s\"" % (split, IP)]
+    ms = [ev_build.mask_command(c, key) for c in arms]
+    d = newdir()
+    rc, _, _ = run_ev(d, ["-a", "verify"], "echo %s fixture" % split)
+    rec = ledger(d)[-1]
+    mg = ev_build.mask_command("nxc smb %s -u fixture-user -p %s" % (IP, SECRET), key)
+    check("pointer spelling split across a quote boundary -> cmd_masked:false at depth 0, behind ssh and "
+          "inside a shell -c string, and the ev record is cmd_masked:false (control: a declared credential "
+          "flag -> a minted pointer, cmd_masked:true)",
+          all(m.masked is False and "pointer-spelling-in-input" in m.reasons for m in ms)
+          and rc == 0 and rec["out"]["cmd_masked"] is False,
+          mg.masked is True and bool(re.search(r"<CRED:h:[0-9a-f]{8}>", mg.text)) and SECRET not in mg.text,
+          "%s %s" % ([m.reasons for m in ms], rec.get("out")))
+    sys.path.insert(0, TESTS)
+    import test_gate as G
+    g = G._load_gate()
+    meta = {"ts_start": evlog.utc_now(), "ts_end": evlog.utc_now(), "operator": "op", "agent": "manual",
+            "action_class": "verify", "target_desc": ["t1.10=t1"], "interrupted": False, "rc": 0,
+            "parser": None, "cmd_masked": True, "cmd_text": "echo %s" % IP, "faults": []}
+    assign = {"batch_id": "B000001-20260101T000000Z", "ids": ["E000001-20260101T000000Z"], "seqs": [1]}
+    hdr = ev_build._header(assign, meta)
+    end = ev_build.HEADER_END_LINE.encode()
+    planted = hdr.replace(end, end + b" " + SECRET.encode())
+    oh, ok_oh = g.outward_header(planted), g.outward_header(hdr)
+    check("end-of-header line with text after the marker -> `# <MASKED>`, the text 0 times outward, line count "
+          "kept (control: the writer's exact line is kept)",
+          planted != hdr and oh is not None and SECRET.encode() not in oh and b"\n# <MASKED>\n" in oh
+          and oh.count(b"\n") == planted.count(b"\n"),
+          ok_oh is not None and (b"\n" + end + b"\n") in ok_oh, repr(oh))
+    url = "http://%s/admin/" % IP
+    img_ok = evlog._IMG_KEYS["url"]
+    preds = [lambda v: bool(evlog.LABEL_RE.match(v)), lambda v: bool(evlog._TOKEN_RE.match(v)),
+             lambda v: bool(evlog._PARSER_ID_RE.match(v)), lambda v: bool(ev_build.AUTH_URL_RE.match(v)),
+             img_ok, evlog._IMG_KEYS["final_url"], lambda v: g.header_value_ok("operator", v),
+             lambda v: g.header_value_ok("batch_id", v)]
+    vals = ["fixture-op", "bad-fault", "nxc-auth@1", url, url, url, "fixture-op", "B000001-20260101T000000Z"]
+    nl = [p(v + "\n") for p, v in zip(preds, vals)]
+    plain = [p(v) for p, v in zip(preds, vals)]
+    e = newdir()
+    bad = evlog.append([act(agent="fixture-agent\n")], evdir=e)
+    good = evlog.append([act(agent="fixture-agent")], evdir=e)
+    check("trailing newline: label, fault token, parser id, capture URL, img url/final_url and header grammars "
+          "each refuse value+newline, and a record whose agent ends in a newline is record-invalid (control: "
+          "each plain value is accepted and the plain record chains)",
+          not any(nl) and bad.status == "spill" and "agent" in (spill(e)[-1].get("invalid_reason") or ""),
+          all(plain) and good.status == "ledger", "%s %s" % (nl, plain))
+    tbad = g.outward_header(ev_build._header(assign, dict(meta, target_desc=["t1.10=t1", "fixture-%s" % SECRET])))
+    check("outward targets: a value outside the targets grammar -> `# targets: <MASKED>`, the value 0 times "
+          "(control: an in-grammar targets value survives)",
+          tbad is not None and b"# targets: <MASKED>\n" in tbad and SECRET.encode() not in tbad,
+          b"# targets: t1.10=t1\n" in ok_oh, repr(tbad))
+
+
 # ───────────────────────────── UTC ─────────────────────────────
 
 def t_utc_and_clock():
@@ -1465,18 +1526,18 @@ EXPECTED_CHECKS = {
     "t_append_verify_and_tamper": 4, "t_chain_fields_and_claim_null": 4, "t_tail_invalid": 1,
     "t_symlink": 2, "t_lock_timeout": 1, "t_reconcile": 3, "t_single_impl": 2, "t_concurrency": 2,
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
-    "t_outward_default_deny": 9, "t_outward_shell_options": 1, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_mask_shell_model": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_target_unreadable": 1, "t_header_injection": 1, "t_header_grammar": 3,
+    "t_outward_default_deny": 9, "t_outward_shell_options": 1, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_pointer_and_anchors": 4, "t_mask_shell_model": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_target_unreadable": 1, "t_header_injection": 1, "t_header_grammar": 3,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
     "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_closed_schema": 1, "t_closed_schema_static": 1, "t_attest": 2, "t_evshot": 9, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
     # consumer side (test_gate.run_all)
     "t_rule0": 14, "t_attest_conditions": 1, "t_images": 5, "t_change_and_render": 3, "t_bundle": 10,
     "t_pack_secrets": 7, "t_s4_consumer": 10, "t_n31_e2e": 1, "t_n32_default_masked": 8,
-    "t_n37_hint_note": 1, "t_verbatim_bind_arms": 2, "t_capture_url_grammar": 1, "t_submit_digest": 1, "t_pack_no_abbrev": 1, "t_alias_and_errors": 5, "t_mutation": 1, "t_outward_writers_static": 1, "t_parity_and_static": 2,
+    "t_n37_hint_note": 1, "t_verbatim_bind_arms": 2, "t_capture_url_grammar": 1, "t_submit_digest": 1, "t_final_url_grammar": 1, "t_submit_two_digests": 1, "t_pack_no_abbrev": 1, "t_alias_and_errors": 5, "t_mutation": 1, "t_outward_writers_static": 1, "t_parity_and_static": 2,
 }
 GATE_FUNCS = ("t_rule0", "t_attest_conditions", "t_images", "t_change_and_render", "t_bundle",
               "t_pack_secrets", "t_s4_consumer", "t_n31_e2e", "t_n32_default_masked",
-              "t_n37_hint_note", "t_verbatim_bind_arms", "t_capture_url_grammar", "t_submit_digest", "t_pack_no_abbrev", "t_alias_and_errors", "t_mutation", "t_outward_writers_static", "t_parity_and_static")
+              "t_n37_hint_note", "t_verbatim_bind_arms", "t_capture_url_grammar", "t_submit_digest", "t_final_url_grammar", "t_submit_two_digests", "t_pack_no_abbrev", "t_alias_and_errors", "t_mutation", "t_outward_writers_static", "t_parity_and_static")
 _ran = {}       # function name -> checks it produced (or was charged)
 
 
@@ -1537,6 +1598,7 @@ def main():
         guarded(t_target_unreadable)
         guarded(t_header_injection)
         guarded(t_header_grammar)
+        guarded(t_pointer_and_anchors)
         guarded(t_utc_and_clock)
         guarded(t_append_result_dedupe)
         guarded(t_forged_line)

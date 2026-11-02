@@ -347,9 +347,9 @@ _is_str_or_null = lambda v: v is None or isinstance(v, str)
 _is_hex_or_null = lambda v: v is None or (isinstance(v, str) and bool(HEX64_RE.match(v)))
 
 # Closed-schema grammars (every key of every kind has one; an undeclared key is invalid).
-LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")          # agent / operator / host / source labels
-_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_:.-]{0,63}$")    # fault and reason tokens the code mints
-_PARSER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}@[0-9]{1,4}$")
+LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}\Z")          # agent / operator / host / source labels
+_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_:.-]{0,63}\Z")    # fault and reason tokens the code mints
+_PARSER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}@[0-9]{1,4}\Z")
 _TEXT_RE = re.compile(r"^[^\x00-\x1f\x7f-\x9f\u2028\u2029]*$")
 _is_label = lambda v: isinstance(v, str) and bool(LABEL_RE.match(v))
 _is_label_or_null = lambda v: v is None or _is_label(v)
@@ -414,8 +414,8 @@ _IMG_KEYS = {
     "phash": lambda v: v is None or (isinstance(v, str) and bool(re.match(r"^[0-9a-f]{16}$", v))),
     "mode": lambda v: v in IMG_MODES, "shows": lambda v: v in IMG_SHOWS,
     "session_ref": lambda v: v is None or is_ref_id(v),
-    "url": lambda v: v is None or (isinstance(v, str) and len(v) <= 512 and bool(re.match(r"^\S+$", v))),
-    "final_url": lambda v: v is None or (isinstance(v, str) and len(v) <= 512 and bool(re.match(r"^\S+$", v))),
+    "url": lambda v: v is None or (isinstance(v, str) and len(v) <= 512 and bool(re.match(r"^\S+\Z", v))),
+    "final_url": lambda v: v is None or (isinstance(v, str) and len(v) <= 512 and bool(re.match(r"^\S+\Z", v))),
     "http_status": lambda v: v is None or _is_int(v), "title": _is_text(256),
     "source_mtime_utc": _is_utc_or_null, "render": _is_bool,
     "render_of": lambda v: v is None or is_ref_id(v),

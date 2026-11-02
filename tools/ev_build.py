@@ -187,6 +187,15 @@ def mask_command(text, key, jump_hosts=("jumpbox",), depth=0):
         mr.reasons.append("tokenize-failed")
         mr.text = text
         return mr
+    # The raw-text test above cannot see a pointer spelled across a quote
+    # boundary: the shell removes the quotes and the word it passes holds the
+    # spelling. So every quote-removed word at this depth is tested too (a
+    # nested command is tokenized and tested again at its own depth). No word
+    # here was minted by this masker yet, so any word holding the spelling is
+    # operator-typed and the masking is not proven.
+    if any(POINTER_PREFIX in t for t in toks) and "pointer-spelling-in-input" not in mr.reasons:
+        mr.masked = False
+        mr.reasons.append("pointer-spelling-in-input")
     pieces = []          # rendered output, in order
     seg = []             # current simple command argv
     redir = []           # rendered redirections of the current segment
@@ -448,7 +457,7 @@ def _mask_argv(argv, key, mr, jump_hosts, depth):
 # bare host[:port] (no userinfo), then an optional path/query of ordinary URL characters.
 # A backslash or an '@' anywhere fails it, so a URL a browser and a parser could read as
 # two different hosts never binds. ev-shot applies it at capture; the gate re-applies it.
-AUTH_URL_RE = re.compile(r"^https?://[A-Za-z0-9.-]+(?::\d{1,5})?(?:[/?#][A-Za-z0-9._~!$&'()*+,;=:/?#%-]*)?$")
+AUTH_URL_RE = re.compile(r"^https?://[A-Za-z0-9.-]+(?::\d{1,5})?(?:[/?#][A-Za-z0-9._~!$&'()*+,;=:/?#%-]*)?\Z")
 
 
 # ─────────────────────────────── targets ──────────────────────────────────
@@ -946,6 +955,11 @@ def _hdr_value(k, v):
     return v if k == "cmd" else v[:HDR_VALUE_CAP]
 
 
+# The writer's end-of-header line. The outward renderer keeps a line in this
+# position only when it is exactly this text.
+HEADER_END_LINE = "# --- output begins (raw, as captured; stdout+stderr) ---"
+
+
 def _header(assign, meta):
     seqs = assign.get("seqs")
     rng = ("%d-%d" % (seqs[0], seqs[-1])) if seqs else "provisional (spilled; seq at reconcile)"
@@ -967,7 +981,7 @@ def _header(assign, meta):
         ("log_faults", ",".join(meta["faults"]) or "-"),
     ]
     lines = ["# ev-v1 out header"] + ["# %s: %s" % (k, _hdr_value(k, v)) for k, v in rows]
-    lines.append("# --- output begins (raw, as captured; stdout+stderr) ---")
+    lines.append(HEADER_END_LINE)
     return ("\n".join(lines) + "\n").encode("ascii", "replace")
 
 
