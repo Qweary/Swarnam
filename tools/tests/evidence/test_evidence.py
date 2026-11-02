@@ -610,6 +610,18 @@ def t_outward_default_deny():
           all(W not in o for o in one), "'tool <MASKED>'" in one[0], str(one))
 
 
+def t_outward_shell_options():
+    """Only the argument right after a shell's own -c is a command-string position; after any
+    other shell option (-x, a -lc cluster) the quoted string is a value and is masked whole."""
+    key = b"k" * 32
+    bad = [ev_build.render_outward(ev_build.mask_command("%s %s '%s second'" % (sh, opt, W), key).text)
+           for sh, opt in (("bash", "-x"), ("bash", "-lc"), ("sh", "-e"))]
+    good = ev_build.render_outward(ev_build.mask_command("sh -c '%s second'" % W, key).text)
+    check("outward shell options: a quoted string after a shell option other than -c -> value count 0 "
+          "(control: sh -c keeps its command word)",
+          all(W not in o and "<MASKED>" in o for o in bad), good == "sh -c '%s <MASKED>'" % W, "%s | %s" % (bad, good))
+
+
 def t_outward_fd_digit():
     """An fd number survives only as one digit; a digit run before a redirect is a value."""
     key = b"k" * 32
@@ -1412,7 +1424,7 @@ EXPECTED_CHECKS = {
     "t_append_verify_and_tamper": 4, "t_chain_fields_and_claim_null": 4, "t_tail_invalid": 1,
     "t_symlink": 2, "t_lock_timeout": 1, "t_reconcile": 3, "t_single_impl": 2, "t_concurrency": 2,
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
-    "t_outward_default_deny": 9, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1, "t_header_grammar": 3,
+    "t_outward_default_deny": 9, "t_outward_shell_options": 1, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1, "t_header_grammar": 3,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
     "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_closed_schema": 1, "t_closed_schema_static": 1, "t_attest": 2, "t_evshot": 8, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
@@ -1474,6 +1486,7 @@ def main():
         guarded(t_masking_and_hmac)
         guarded(t_outward_shapes)
         guarded(t_outward_default_deny)
+        guarded(t_outward_shell_options)
         guarded(t_outward_fd_digit)
         guarded(t_outward_pointer_provenance)
         guarded(t_outward_address_runs)
