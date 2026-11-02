@@ -177,7 +177,9 @@ without a TTY, refuses a ref that is not an unknown, unvoided, reconciled `actio
 a claim that differs from the ref's non-null claim, and re-hashes the `out/` file. It then
 renders the cited lines inside a data frame and asks you to type a displayed nonce. The
 record carries `via: "tty"` and an `excerpt_hmac` of the exact cited bytes. The generic
-`evlog.py append` CLI refuses `attest` and every `c2_*` kind.
+`evlog.py append` CLI accepts only kinds that have no dedicated writer (today: `void`). It
+refuses `attest`, `action`, `capture`, `bind`, `clock`, `observation`, every `c2_*` kind, an
+unknown kind and an unparseable line.
 
 ## The ledger discipline (what every writer gets from `tools/evlog.py`)
 
@@ -262,8 +264,7 @@ python3 -I tools/evidence-check.py F30          # exit non-zero = do not submit
   computes it. An image recorded `phash: null` REJECTs on such a finding.
 - The gate REJECTs an empty bundle, and a bundle that lacks the `out/` file of any record
   rule 0 relied on. It accepts success from a parser only if that parser is marked
-  verified; `evlog.py append` refuses an action whose `result` is not `unknown` or
-  that carries `parser`, `indicator` or `out`.
+  verified; `evlog.py append` refuses every `action` record (only `ev` writes them).
 - Re-packing appends a new bind batch; the gate reads only the newest one for the finding.
 
 ## Residuals (stated, not hidden)

@@ -1047,16 +1047,20 @@ def attest_preflight(evdir, ref, claim, lines, require_tty=True):
 
 # ─────────────────────────────── CLI ──────────────────────────────────────
 
-_CLI_APPEND_FORBIDDEN_KINDS = frozenset(["attest"]) | C2_KINDS
-_CLI_ACTION_WRITER_FIELDS = ("parser", "indicator", "out")
+# the kinds this CLI may append, as a POSITIVE list: only kinds that have no
+# dedicated writer. Every other kind has one and is refused here, whatever its fields:
+# action (ev / ev-commit), capture (ev-shot), bind (finding-pack), attest (the attest
+# subcommand), clock (the clock subcommand), observation (reserved, no writer yet) and
+# every c2_* kind (the adapter). An unknown or unparseable line is refused as well.
+_CLI_APPEND_KINDS = frozenset(["void"])
 
 
 def _cli_append(args):
     """Read JSON lines on stdin; append as one batch. Prints one status line:
     'OK <ids...>' | 'FAIL <reason> <ids...>' | 'FAIL NO-RECORD <reason>'.
-    Refuses attest and c2_* kinds and action_class c2_task (they have their
-    own writers; a speed bump), and any action record whose result
-    is not `unknown` or that carries parser/indicator/out."""
+    Accepts only the kinds in _CLI_APPEND_KINDS. A kind with its own writer
+    (speed bump) is refused with
+    `kind-not-writable-via-cli`, and nothing from the batch is appended."""
     recs = []
     data = sys.stdin.buffer.read(1 << 22)
     for raw in data.splitlines():
@@ -1065,17 +1069,9 @@ def _cli_append(args):
         try:
             r = json.loads(raw.decode("utf-8"))
         except Exception:
-            r = {"kind": "__unparseable__"}
-        if isinstance(r, dict) and (r.get("kind") in _CLI_APPEND_FORBIDDEN_KINDS
-                                    or r.get("action_class") == "c2_task"):
+            r = None
+        if not isinstance(r, dict) or r.get("kind") not in _CLI_APPEND_KINDS:
             print("FAIL kind-not-writable-via-cli -")
-            return 4
-        if isinstance(r, dict) and r.get("kind") == "action" and (
-                r.get("result", "unknown") != "unknown"
-                or any(r.get(f) is not None for f in _CLI_ACTION_WRITER_FIELDS)):
-            # only `ev-commit` (which runs the command and the parser) sets
-            # these; a hand-made success record is the cheapest forgery.
-            print("FAIL action-result-not-writable-via-cli -")
             return 4
         recs.append(r)
     if not recs:

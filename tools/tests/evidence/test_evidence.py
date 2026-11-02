@@ -277,7 +277,7 @@ while [ "$i" -lt "$k" ]; do
   if [ $((i % 5)) -eq 0 ] && [ $((i + 3)) -le "$k" ]; then n=3; b=--batch; else n=1; b=; fi
   j=0
   while [ "$j" -lt "$n" ]; do
-    printf '{"kind":"action","action_class":"verify","ts_start":"2026-01-01T00:00:00Z","ts_end":"2026-01-01T00:00:00Z","target":{"team":2},"result":"unknown","claim":null,"rc":0,"tags":["%s-%d"]}\n' "$tag" $((i + j))
+    printf '{"kind":"void","refs":["E000001-20260101T000000Z"],"ts":"2026-01-01T00:00:00Z","reason":"%s-%d"}\n' "$tag" $((i + j))
     j=$((j + 1))
   done | python3 -I "$tools/evlog.py" --dir "$d" append $b >/dev/null
   i=$((i + n))
@@ -314,7 +314,8 @@ def _conc_once(tools_dir, P, K):
     evlog.reconcile(d)
     after = ledger(d)
     pids = [r["provisional_id"] for r in after if r.get("provisional_id")]
-    tags = sorted(t for r in after for t in r.get("tags", []))
+    # the CLI writer appends voids (the one kind it accepts); their unique tag is the reason
+    tags = sorted(t for r in after for t in (r.get("tags", []) + ([r["reason"]] if r.get("kind") == "void" else [])))
     ok2, _, _ = evlog.verify(d)
     real = (ok and main_n + spill_n == P * K and not interleaved and ok2 and len(after) == P * K
             and len(pids) == len(set(pids)) and len(set(tags)) == P * K)
@@ -848,27 +849,50 @@ def t_parsers():
 def t_cli_kinds():
     d = newdir()
     def cli(rec):
-        p = subprocess.run([sys.executable, "-I", EVLOG, "--dir", d, "append"], input=json.dumps(rec).encode(),
+        body = rec if isinstance(rec, bytes) else json.dumps(rec).encode()
+        p = subprocess.run([sys.executable, "-I", EVLOG, "--dir", d, "append"], input=body,
                            stdout=subprocess.PIPE)
         return p.returncode, p.stdout.decode()
+    def void():
+        return cli({"kind": "void", "refs": ["E000001-20260101T000000Z"], "reason": "fixture", "ts": evlog.utc_now()})
     a = cli({"kind": "attest", "ref": "E000001-20260101T000000Z", "result": "success", "claim": "root_access",
              "operator": "x", "ts": evlog.utc_now(), "basis": {"out": "out/x", "lines": "1-1", "excerpt_hmac": "0" * 64}})
     c = cli({"kind": "c2_arm", "operator": "x", "ts": evlog.utc_now(), "expires": evlog.utc_now(), "adapter": "x", "mode": "task"})
-    ok = cli(act())
-    check("evlog CLI append refuses attest and c2_* kinds (control: action accepted)",
-          a[0] != 0 and c[0] != 0 and not [r for r in ledger(d) if r["kind"] != "action"], ok[0] == 0 and ok[1].startswith("OK"))
+    ok = void()
+    check("evlog CLI append refuses attest and c2_* kinds (control: a void is accepted)",
+          a[0] != 0 and c[0] != 0 and not [r for r in ledger(d) if r["kind"] not in ("void",)],
+          ok[0] == 0 and ok[1].startswith("OK"))
     n0 = len(ledger(d))
     hand = [cli(act(result="success", parser="nxc-auth@1", claim="root_access")),
             cli(act(result="fail")),
             cli(act(parser="nxc-auth@1")),
             cli(act(indicator="admin-session")),
-            cli(act(out={"path": "out/x.txt", "sha256": None}))]
+            cli(act(out={"path": "out/x.txt", "sha256": None})),
+            cli(act())]
     n1 = len(ledger(d))
-    ok2 = cli(act(parser=None, indicator=None, out=None))
-    check("evlog CLI append refuses an action whose result is not unknown, or that carries parser/indicator/out "
-          "(control: plain unknown action, null fields -> OK)",
-          all(h[0] != 0 and "action-result-not-writable-via-cli" in h[1] for h in hand) and n1 == n0,
+    ok2 = void()
+    check("evlog CLI append refuses every action record, a plain unknown one included: ev is its writer "
+          "(control: a void -> OK)",
+          all(h[0] != 0 and "kind-not-writable-via-cli" in h[1] for h in hand) and n1 == n0,
           ok2[0] == 0 and ok2[1].startswith("OK"), str(hand))
+    # a kind with a dedicated writer is refused whatever it carries. Before the cure a
+    # capture claiming an authenticated view and a bind carrying a verbatim flag were accepted.
+    n2 = len(ledger(d))
+    forged = [cli({"kind": "capture", "parent": None, "ts": evlog.utc_now(), "team": 1, "host": "ALPHA",
+                   "img": {"path": "img/x.png", "sha256": None, "mode": "authenticated",
+                           "shows": "authenticated_view", "url": "http://192.0.2.10/", "title": "fixture"}}),
+              cli({"kind": "bind", "finding": "F01", "refs": ["E000001-20260101T000000Z"], "ts": evlog.utc_now(),
+                   "claim": "root_access", "verbatim": ["E000001-20260101T000000Z"], "operator": "fixture-op"}),
+              cli({"kind": "clock", "ts": evlog.utc_now(), "remote_utc": None}),
+              cli({"kind": "observation", "ts": evlog.utc_now()}),
+              cli({"kind": "no-such-kind"}),
+              cli(b"not json\n")]
+    n3 = len(ledger(d))
+    ok3 = void()
+    check("evlog CLI append accepts only kinds with no dedicated writer: capture, bind, clock, observation, "
+          "an unknown kind and an unparseable line are refused (control: a void -> OK)",
+          all(f[0] == 4 and "kind-not-writable-via-cli" in f[1] for f in forged) and n3 == n2 and not spill(d),
+          ok3[0] == 0 and ok3[1].startswith("OK"), str(forged))
 
 
 def t_attest():
@@ -1199,7 +1223,7 @@ EXPECTED_CHECKS = {
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
     "t_outward_default_deny": 9, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
-    "t_cli_kinds": 2, "t_attest": 2, "t_evshot": 8, "t_phash": 6, "t_gitignore": 1,
+    "t_cli_kinds": 3, "t_attest": 2, "t_evshot": 8, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
     # consumer side (test_gate.run_all)
     "t_rule0": 14, "t_attest_conditions": 1, "t_images": 5, "t_change_and_render": 3, "t_bundle": 10,
