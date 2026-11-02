@@ -24,8 +24,9 @@ If `mcp__kali-server__server_health` fails, is unavailable, or the mcp__kali-ser
 [HARD STOP] MCP server (kali-server-mcp) is not available.
 Agents dispatched as subagents will NOT have access to MCP tools (nmap, hydra, etc.).
 Please start the MCP server before continuing:
-  cd REDACTED && npm start &
-Then re-run /start-ops.
+  sudo systemctl enable --now kali-server-mcp
+Then confirm it answered, and re-run /start-ops:
+  curl -s -o /dev/null -w "health=%{http_code}\n" http://127.0.0.1:5000/health   # expect 200
 ```
 
 3. Do NOT proceed to Step 2 or dispatch any agents. Wait for the operator to confirm MCP is running, then restart the /start-ops sequence from this step.
@@ -75,6 +76,64 @@ If `engagement-profile.yaml` exists:
 2. Confirm: "Is this the correct engagement profile for this session?"
 3. If ROE constraints include `no_file_deletion: true` or `no_resource_consumption: true`, note these prominently in the session brief — all agents must enforce them.
 4. Note the `environment.ai_defensive_team` field value — if `true`, agents will apply elevated evasion posture.
+
+#### Step 1.5a: ROE GATE — EXECUTED, FAIL-CLOSED. Run this; do not reason about it.
+
+Steps 1–4 above are a **practice**: they summarize the profile and ask a human to eyeball it.
+Measured 2026-10-02 — that is *all* that has ever guarded the session door. This command has
+never keyed on `FILL_IN`, and when the profile is absent it continues initialization anyway,
+marking the session "profile not validated". A template full of placeholders, or a profile
+carrying a *previous event's* ranges, passes an eyeball check easily. The 2026 season's one
+CRITICAL defect — an agent generating scans against `*.*.*.1` — was a control of exactly this
+class failing in exactly this way.
+
+So run the gate. **It executes; it does not advise.**
+
+```bash
+python3 tools/roe-lint.py --profile; echo "ROE_GATE_RC=$?"
+```
+
+Read `ROE_GATE_RC` and act on it. **Do not pipe this command** — a status read through a pipe is
+the pipe's status, not the gate's.
+
+- `ROE_GATE_RC=0` — profile is fit to authorize operations. Continue to Step 2.
+- `ROE_GATE_RC=2` — **HALT. Do not proceed to Step 2. Do not dispatch any agent.** The gate
+  prints one `FAIL` line per defect: unresolved `FILL_IN` markers, empty `target_ranges`, an
+  empty `off_limits_addresses` on a profile typed `competition`, or empty authorization fields.
+  Show those lines to the operator verbatim and state: *"The engagement profile is not yet fit to
+  authorize operations. These fields need the organizer-issued values before any scan."*
+  Re-run the gate after the operator fills them. **Nothing in this swarm scans until it returns 0.**
+- Any other code — treat as a HALT. An unexpected status from a safety gate is not clearance.
+
+⛔ **The gate's silence is not clearance and its absence is not a pass.** If `tools/roe-lint.py`
+is missing or errors out, HALT and tell the operator the ROE gate could not run. A result you did
+not receive is not a result.
+
+#### Step 1.5b: Arm the per-command gate for the session
+
+Record that agents must lint every target-facing command before handing it to the operator:
+
+```bash
+echo "ROE_LINT=tools/roe-lint.py" >> /tmp/session-vars.txt
+```
+
+Any agent generating a command against engagement infrastructure runs:
+
+```bash
+python3 tools/roe-lint.py --command '<the exact command>'; echo "rc=$?"
+```
+
+and pastes the `ROE-LINT:` verdict line into the plan beside the command. `0` PASS, `1` DENY
+(scope or derived-floor violation), `2` FAIL (profile unfit, or the target cannot be verified —
+a hostname or an `-iL` file). **On anything but 0 the command does not go to the operator as
+written.**
+
+The deny floor is **derived from `scope.target_ranges` at run time**, not read from a list: with
+`off_limits_host_roles.network_gateway: true` it covers the `.1` of every declared prefix, plus
+each prefix's network and broadcast address, plus loopback, link-local (including
+`169.254.169.254`), multicast and the unspecified/limited-broadcast addresses. **It therefore
+keeps covering those when the ranges change, and without anyone naming them** — which is the
+whole point, because an enumerated list can only exclude what somebody thought to write down.
 
 ### Step 2: Create Required Directories and Infrastructure
 

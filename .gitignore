@@ -1,0 +1,18 @@
+# ─── ENGAGEMENT-SENSITIVE — never publish ───────────────────────────────
+# engagement-profile.yaml is TRACKED UPSTREAM as a template. Once filled it holds the
+# authorization chain (real names), target ranges, and access architecture.
+# It is held with `git update-index --skip-worktree` so local fills cannot be staged.
+# To restore template behaviour:  git update-index --no-skip-worktree engagement-profile.yaml
+
+# Live engagement artifacts — targets, credentials, loot, captures
+coordination/scans/
+coordination/loot/
+coordination/captures/
+*.pcap
+*.pcapng
+ENGAGEMENT-AUTHORIZATION.md
+
+# Local tooling
+.venv/
+__pycache__/
+*.pyc

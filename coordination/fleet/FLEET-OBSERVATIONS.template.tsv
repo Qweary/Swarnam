@@ -1,0 +1,58 @@
+# FLEET-OBSERVATIONS — cross-team probe ledger.  TAB-SEPARATED. APPEND ONLY.
+#
+# WHY THIS FILE EXISTS
+#   Every one of the 2026 season's best teaching findings was a DIFFERENCING
+#   finding — "0 of 32 teams detected in 5.5 hours", "1 of 32 after 12 min" —
+#   and every one was reconstructed retroactively from PCAP after the event.
+#   The swarm already generates those observations; it then dissolves them into
+#   prose and they are lost. This file stops them dissolving.
+#
+# HOW TO USE IT
+#   Copy to FLEET-OBSERVATIONS.tsv (which is gitignored) and append one line
+#   per probe per team. Prose logging continues as normal in OPERATION-LOG.md —
+#   prose is the narrative, this is the measurement. Never edit a past line.
+#
+#   Read it with:   python3 tools/fleet-diff.py
+#
+# THE JOIN KEY IS probe_id AND IT IS THE ONE THING THAT CAN DEFEAT THIS FILE.
+#   If RECON-001 writes "smb-null" and EXPLOIT-001 writes "smb-null-session",
+#   the grouping splits and the finding evaporates. USE A probe_id FROM THE
+#   CANONICAL LIST BELOW. If you need a new one, add it here first so the next
+#   agent uses the same string. fleet-diff.py flags any probe_id seen on fewer
+#   than 3 teams as SUSPECT-ID, because at a 30-team event a probe that appears
+#   twice is almost always a typo, not a finding.
+#
+# CANONICAL probe_id LIST  (one probe = one thing you can do identically to
+# every team; this is the "per service class, not per host" rule made concrete)
+#   credential / access
+#     smb-null-session           smb-admin-cred-reuse      winrm-admin-cred-reuse
+#     ssh-root-password-reuse    ssh-user-password-spray   ftp-anonymous
+#     mysql-no-password          postgres-default-creds    redis-unauth-access
+#     snmp-write-access          webapp-admin-default-creds
+#   named scored services seen in 2026
+#     tomcat-mgr-default-creds   keycloak-admin-spray      gitea-default-creds
+#     splunk-admin-default       graylog-admin-default     wazuh-admin-default
+#   active directory
+#     kerberoast-spn             asrep-roast               zerologon-check
+#     printnightmare-check
+#   persistence (result = did it SURVIVE, checked later)
+#     ssh-key-persist            cron-persist              scheduled-task-persist
+#     dns-c2-preplant            webshell-persist
+#
+# CANONICAL result VOCABULARY — use exactly these, nothing else:
+#   SUCCESS     the probe worked
+#   DENIED      reached the service, was refused (wrong creds, 401, ACCESS_DENIED)
+#   FILTERED    could not reach the service (firewalled, dropped)
+#   NOTPRESENT  the service is not running on this team's host
+#   REMEDIATED  worked earlier, now refused — the team fixed it
+#   ERROR       the probe itself failed; not a statement about the team
+#
+# COLUMNS
+#   timestamp  ISO-8601, local  e.g. 2026-10-03T09:14:22
+#   team       short stable tag e.g. t07   (NOT a hostname)
+#   host       the address probed
+#   probe_id   from the canonical list above
+#   result     from the vocabulary above
+#   detail     free text, no tabs. Evidence, not narrative.
+#
+timestamp	team	host	probe_id	result	detail

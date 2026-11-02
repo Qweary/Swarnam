@@ -36,6 +36,9 @@
       "Bash(curl:*)",
       "Bash(wget:*)",
       "Bash(python3:*)",
+      "Bash(sqlite3:*)",
+      "Bash(kb.py:*)",
+      "Bash(../kb/kb.py:*)",
       "Bash(pwsh:*)",
       "Bash(base64:*)",
       "Bash(xxd:*)",
@@ -120,7 +123,7 @@
       "Bash(xclip:*)",
       "Bash(jq:*)",
       "Bash(xmllint:*)",
-      "mcp__kali-server*"
+      "mcp__kali-server__*"
     ],
     "deny": [
       "Bash(rm -rf /)",

@@ -1,0 +1,13 @@
+# Engagement data does not leave the jumpbox. The SCHEMA travels; the
+# OBSERVATIONS do not. FLEET-OBSERVATIONS.tsv holds live target addresses and
+# per-team response fingerprints, so it is engagement-sensitive in the same
+# class as coordination/scans/ and coordination/captures/.
+#
+# This directory ignores its own contents and allowlists only the artifacts
+# that must survive a fresh clone. No change to the swarm's root .gitignore is
+# required; adding one would have been a composed edit on a file with another
+# owner.
+*
+!.gitignore
+!README.md
+!FLEET-OBSERVATIONS.template.tsv

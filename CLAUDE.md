@@ -100,6 +100,67 @@ INTEL-001 (Intelligence and Reporting Analyst, sonnet) aggregates operational da
 
 PAYLOAD-001 (Payload and Script Engineer, sonnet) generates attack scripts, one-liners, reverse shells, web shells, and credential harvesters for operator review and execution.
 
+## Knowledge Base — `kb.py`
+
+You have a local, offline reference corpus: **226,999 documents across 98
+collections**, including MITRE ATT&CK, Atomic Red Team atomics, Sigma detection
+rules, SIEM detection queries, CVE and exploit inventories, threat-actor
+profiles, OWASP guidance, and ~70k documents of bug-bounty practitioner
+tradecraft. **Query it before guessing or recalling a technique from memory.**
+
+The KB is expected in a `kb/` checkout beside this repository (`../kb/` from the
+repository root); the commands below assume the repository root is the
+working directory.
+
+```bash
+# one lookup
+python3 ../kb/kb.py query <collection> "<terms>" -n 5
+
+# 3-5 related lookups in ONE process -- 3x faster, prefer this
+python3 ../kb/kb.py query-many <collection> \
+  -q "<terms>" -q "<terms>" -q "<terms>" -n 5
+
+# find a collection
+python3 ../kb/kb.py collections --filter security
+```
+
+Stdlib Python against a local sqlite file. No server, no model, no network,
+nothing to start and nothing that can be down mid-engagement. It is keyword
+search by deliberate choice, not a limitation of effort: the corpus' vector
+indexes were measured 2026-10-02 as 10.6% intact and absent from exactly the
+collections that matter (`ctbb_techniques`: 15 vectors for 18,243 documents), so
+a semantic query would have silently searched a fraction of each collection. See
+KB-README.md. A single lookup is
+~0.26 s; five batched are ~0.40 s. Do not activate `kb/venv/` — `kb.py` does not
+use it.
+
+**This is keyword search, not semantic search.** Phrase queries as technical
+nouns (`kerberoast SPN ticket`), not as questions. Terms under 3 characters are
+dropped, so write `active directory`, never `AD`. Double quotes force an exact
+phrase: `"pass the hash"`.
+
+**Judging a hit:** each result is marked `ALL-TERMS` (contains every term —
+trustworthy) or `SOME-TERMS` (partial — may be incidental). Measured calibration:
+a real on-topic hit scores **~31-33**; a word matching by accident scores
+**~7-8**. Above ~20 with `ALL-TERMS` is solid; below ~10 with `SOME-TERMS` is
+probably noise. `NO MATCHES` is **not** an error — it means nothing matched, so
+broaden the terms. Real failures print `kb.py: ERROR:` on stderr and exit
+non-zero (2 = corpus missing, 3 = unknown collection, 4 = unusable query).
+
+Two high-value uses that are easy to forget: `security_sigma_rules` and
+`security_siem_query_reference` tell you **what the defensive team will detect**,
+so you can check an action's detection footprint before recommending it; and
+`security_adversary_procedures` holds Atomic Red Team atomics, which are
+concrete runnable commands per ATT&CK technique.
+
+Full usage reference, the collection list, and the measured latency and
+relevance numbers: `../kb/KB-README.md`
+
+**Per-agent collection and query mapping (which collections YOUR role should
+query, with worked queries) may exist as a local query guide beside the KB —
+read it if present locally; if it does not, use `kb.py collections --filter <topic>` and the
+table in KB-README.md to pick a collection yourself.**
+
 ## Multi-Operator Coordination
 
 Multiple red team members may share this swarm simultaneously. To prevent duplication of effort and conflicting operations, follow these conventions.
