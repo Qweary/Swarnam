@@ -256,6 +256,18 @@ HOSTNAME_IGNORE = re.compile(
 REDACTED-HANDLE = re.compile(r"--exclude[= ]([^\s]+)")
 REDACTED-HANDLE = re.compile(r"--excludefile[= ]([^\s]+)")
 
+# gowitness (v3) file-driven screenshot form: `gowitness scan file -f <path>`.
+# The URLs to screenshot live in <path>, a list this gate does not read and
+# cannot verify against scope. This matches ONLY that specific form so its
+# target set can be DELEGATED to the operator with a visible NOTE (see
+# lint_command 3f) — never a silent clearance. Any OTHER gowitness form that
+# carries a URL/IP literal in the command text (e.g. `scan single --url`,
+# `scan cidr`) is judged by the ordinary target logic above and is not matched
+# here, so an out-of-scope literal is still DENIED and the derived floor still
+# bites. The capture group is the URL-list path, echoed into the NOTE.
+GOWITNESS_FILEFORM_RE = re.compile(
+    r"\bgowitness\b.+?\bscan\b.+?\bfile\b.+?(?:-f|--file)[=\s]+(\S+)", re.S)
+
 
 def REDACTED-HANDLE(cmd):
     """
@@ -327,6 +339,14 @@ RECON_TOOLS = {
     "dig", "host", "nslookup", "dnsrecon", "dnsenum", "whois",
     # web walks (read-only content discovery)
     "whatweb", "gobuster", "feroxbuster", "dirb", "dirsearch", "httpx",
+    # headless-browser screenshotting (GET + render only; an operator-approved
+    # addition). Recognised as recon so an IP-bearing
+    # gowitness form is scope-checked like any other target above (an out-of-scope
+    # URL literal is still DENIED, the derived .1 floor still bites). Its file-driven
+    # `scan file -f <path>` form carries NO target in the command text and is handled
+    # separately in lint_command() with an explicit operator-delegation NOTE — it is
+    # NOT given a silent pass here.
+    "gowitness",
     # transport / crypto inspection
     "sslscan", "sslyze", "testssl.sh", "testssl", "ssh-audit", "openssl",
     # unauthenticated service enumeration
@@ -546,6 +566,27 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
                             "attacks, payload delivery and persistence are not "
                             "permitted there. This is an operator ROE ruling.")
                 bump(VERDICT_DENY)
+
+    # 3f. gowitness file-driven screenshot form (`scan file -f <path>`). The URL
+    #     set lives in <path>, which this gate does not read, so there is no
+    #     target to verify in the command text and the command would otherwise
+    #     FAIL "no verifiable target". Rather than clear it silently, DELEGATE the
+    #     target set to the operator with a loud NOTE. This only SUPPLIES the
+    #     operator-delegated clearance; it never clears a real violation, because
+    #     bump() only escalates and any out-of-scope IP/hostname literal elsewhere
+    #     in the command has already set worst to DENY/FAIL above. Residual, stated
+    #     plainly: an out-of-scope URL hidden inside <path> is NOT caught here.
+    gw = GOWITNESS_FILEFORM_RE.search(cmd)
+    if gw:
+        urlfile = gw.group(1)
+        msgs.append("ok    gowitness 'scan file' form recognised — a GET+render "
+                    "screenshot walk on the reconnaissance allowlist")
+        msgs.append(f"NOTE  gowitness targets are in {urlfile!r}; this gate does "
+                    f"NOT read that file and CANNOT verify its URLs against scope. "
+                    f"Operator must confirm {urlfile} was built only from in-scope "
+                    f"recon output before running. An out-of-scope URL inside the "
+                    f"file would NOT be denied here — this clearance is delegated, "
+                    f"not verified.")
 
     # 4. hostnames cannot be proven in-scope without resolving them
     for m in HOSTNAME_RE.finditer(cmd):
