@@ -4,7 +4,7 @@
 # then a pinned-total line, then rc. The run FAILS if the total differs from
 # EXPECTED_TOTAL, so a crash or a dropped check cannot shrink the count silently.
 # Adding or removing a check: update EXPECTED_TOTAL here and EXPECTED_CHECKS in test_evidence.py.
-EXPECTED_TOTAL=172
+EXPECTED_TOTAL=173
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 OUT="$(mktemp)"
 python3 -I "$HERE/test_evidence.py" | tee "$OUT"

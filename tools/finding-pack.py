@@ -400,7 +400,9 @@ class _Parser(argparse.ArgumentParser):
 
 
 def main(argv=None):
-    p = _Parser(prog="finding-pack.py", description="records -> submit.md + bundle + bind, then the gate")
+    # no option-name abbreviations, so a rule keyed on the literal `--verbatim` sees every use
+    p = _Parser(prog="finding-pack.py", description="records -> submit.md + bundle + bind, then the gate",
+                allow_abbrev=False)
     p.add_argument("finding")
     p.add_argument("--claim", action="append")
     p.add_argument("--refs", action="append")

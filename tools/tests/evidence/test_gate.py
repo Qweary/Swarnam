@@ -1066,6 +1066,21 @@ def t_submit_digest():
        passed(fresh) and passed(ok), edited[1] + nodigest[1])
 
 
+def t_pack_no_abbrev():
+    r = {}
+    for flag in ("--verb", "--verbatim"):
+        d = T.newdir()
+        a = attested(d, output="status ok\nplain words\n", contains_secrets=False)
+        p = subprocess.run([sys.executable, "-I", PACK, "F01", "--dir", d, "--refs", a["event_id"], "--operator",
+                            "fixture-op", "--claim", "root_access", flag, a["event_id"]],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        r[flag] = (p.returncode, p.stdout.decode())
+    ck("finding-pack: an abbreviated option (a prefix of --verbatim) -> usage refusal, nothing written "
+       "(control: the full flag is accepted and the gate passes)",
+       r["--verb"][0] != 0 and "REFUSED usage" in r["--verb"][1],
+       r["--verbatim"][0] == 0 and "FINDING-PACK: VERBATIM" in r["--verbatim"][1], str(r))
+
+
 def t_n37_hint_note():
     """an attested record with no address whose team came from the hint
     is printed as not re-derivable."""
@@ -1230,6 +1245,7 @@ def run_all(test_module, guarded=None):
     g(t_verbatim_bind_arms)
     g(t_capture_url_grammar)
     g(t_submit_digest)
+    g(t_pack_no_abbrev)
     g(t_alias_and_errors)
     g(t_mutation)
     g(t_outward_writers_static)
