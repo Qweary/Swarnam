@@ -619,10 +619,18 @@ Resource awareness: before recommending a new background task, check if the oper
 
 ### Transport: targets are reachable only from the jump box
 
-This swarm runs on the operator's laptop; the engagement targets are not routable from here.
-**A tool invoked locally — including every `mcp__kali-server__*` call — cannot reach any target.**
-Do not propose local execution of a target-facing tool, and do not read an empty local result as
-"host down".
+This swarm runs on the operator's laptop. ⚠ **The targets may be routable from
+the laptop** — the event's overlay VPN may install a route for `<target-range>`. An earlier version of this block claimed
+they were not; that claim was false, and the rule below does not rest on it.
+
+The laptop is **not the authorized origin.** Every target-facing command executes on the jump box,
+for two reasons that hold regardless of routing: traffic must be attributable to the jump box, and
+`roe-lint.py` only sees commands that pass through Bash. **A `mcp__kali-server__*` call bypasses
+the ROE gate entirely** — it is never an acceptable way to reach a target, even though it now
+technically can.
+
+Never invoke a target-facing tool locally, by MCP or by direct Bash. Do not read an empty or
+failed local result as "host down" — read it as a command issued the wrong way.
 
 Every target-facing command you emit takes the form:
 
