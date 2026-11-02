@@ -733,6 +733,8 @@ _EXP_DEPTH = "nested re-evaluation too deep to read"
 _EXP_DOLLAR = "`$` not provably literal (zsh parameter flag or unrecognised form)"
 _EXP_ZPROCSUB = "zsh =(...) process substitution"
 _EXP_QUALIFIER = "parenthesised word suffix (zsh glob qualifier)"
+_EXP_SPLITADDR = ("address literal split by quoting, escaping or continuation "
+                  "(the text shows a different address than the shell runs)")
 _EXP_MAX_DEPTH = 6
 
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "busybox"}
@@ -978,6 +980,26 @@ def _split_shell(text, add):
     return segments
 
 
+def _addr_runs(text):
+    """Multiset of address-shaped runs (with any /prefix) in `text`."""
+    runs = {}
+    for m in IP_RE.finditer(text):
+        runs[m.group(0)] = runs.get(m.group(0), 0) + 1
+    return runs
+
+
+def _segments_text(segments):
+    """Quote-removed text of split segments: words joined by a space,
+    segments by a newline, so no address can form across a boundary."""
+    return "\n".join(" ".join(seg) for seg in segments)
+
+
+def quote_removed_text(cmd):
+    """The words this shell actually passes, as one text. Address
+    literals are read from THIS, never from the raw command text."""
+    return _segments_text(_split_shell(cmd, lambda c: None))
+
+
 def _is_local_segment(words):
     """The only rescan exemption: the segment's first word is a bare verb on
     _LOCAL_ANYARG_VERBS (no wrapper, no assignment, no path)."""
@@ -1002,7 +1024,18 @@ def unresolved_expansions(cmd, _depth=0):
     if _depth > _EXP_MAX_DEPTH:
         add(_EXP_DEPTH)
         return found
-    for seg in _split_shell(cmd, add):
+    segments = _split_shell(cmd, add)
+    # every address-shaped run in the raw text (continuations joined,
+    # as the shell reads it; comments KEPT, so an address in a comment is a
+    # difference too and FAILs rather than being silently dropped) must be
+    # exactly an address the quote-removed words carry, and vice versa. A literal split by an empty
+    # quote, an escape or a quote boundary reads as one address in the text
+    # and runs as another, so any difference is FAIL. Checked at every
+    # rescan level, so a split meant for an inner or remote shell is caught.
+    if _addr_runs(_join_continuations(cmd)) != \
+            _addr_runs(_segments_text(segments)):
+        add(_EXP_SPLITADDR)
+    for seg in segments:
         if _is_local_segment(seg):
             continue
         for word in seg:
@@ -1044,6 +1077,11 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
     if opaque:
         return VERDICT_FAIL, [f"FAIL  {unresolved_reason(opaque)}"]
 
+    # Address literals and exclusions are read from the quote-removed words
+    #, not the raw text; step 0 has already FAILed any command whose
+    # raw address runs differ from them.
+    words_text = quote_removed_text(cmd)
+
     # 1. wildcard / unbounded expressions
     if forbid_wildcards:
         for pat, why in WILDCARD_PATTERNS:
@@ -1060,7 +1098,7 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
         bump(VERDICT_FAIL)
 
     # 2b. exclusions are NOT targets
-    excluded, exc_problems = REDACTED-HANDLE(cmd)
+    excluded, exc_problems = REDACTED-HANDLE(words_text)
     for prob in exc_problems:
         msgs.append(f"FAIL  {prob}")
         bump(VERDICT_FAIL)
@@ -1069,7 +1107,7 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
 
     # 3. IP literals and CIDRs, as TARGETS
     seen = set()
-    for m in IP_RE.finditer(cmd):
+    for m in IP_RE.finditer(words_text):
         tok, plen = m.group(1), m.group(2)
         try:
             net = (ipaddress.ip_network(f"{tok}/{plen}", strict=False) if plen is not None
@@ -1148,7 +1186,7 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
     #     continue above. Only fires when a target actually lands in such a range.
     if recon_only:
         hits = []
-        for m in IP_RE.finditer(cmd):
+        for m in IP_RE.finditer(words_text):
             tok, plen = m.group(1), m.group(2)
             try:
                 net = (ipaddress.ip_network(f"{tok}/{plen}", strict=False)

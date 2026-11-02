@@ -290,6 +290,27 @@ C '(nmap -sV 192.0.2.20)'                          0   # control: subshell paren
 C "nmap -sV 192.0.2.20 scan(e:'reply=(h)':)"       2   # parenthesised suffix (glob qualifier)
 C 'nmap -sV 192.0.2.20 -oN scan.out'               0   # control: same word, no suffix
 
+echo; echo "## address literals are read from quote-removed words"
+# Every split arm PASSed at 684b01a: the raw-text prefix read as an in-scope
+# address while the shell ran the off-limits one. Controls: the unsplit
+# literal DENYs, and the same quoting around a whole address PASSes.
+C 'nmap -sV 198.51.100.50'                         1   # control: unsplit off-limits literal
+C "nmap -sV 198.51.100.5''0"                       2   # empty-quote split
+C 'nmap -sV 198.51.100.5""0'                       2   # empty double-quote split
+C 'nmap -sV 198.51.100.5\0'                        2   # escape split
+C "nmap -sV 198.51.100.'50'"                       2   # quote boundary inside the last octet's word
+C "ssh jumpbox 'nmap -sV 198.51.100.5\"\"0'"       2   # split meant for the remote shell
+C "ssh jumpbox 'nmap -sV 198.51.100.50'"           1   # control: unsplit, remote
+C "nmap -sV 192.0.2.2''0"                          2   # split in-scope literal: still unreadable
+C "nmap -sV '192.0.2.20'"                          0   # control: whole address quoted
+C 'nmap -sV "192.0.2.20"'                          0   # control: whole address double-quoted
+C "nmap -sV 198.51.100.5\\${NL}0"                  1   # continuation inside an address: read as joined
+C "nmap -sV 192.0.2.2\\${NL}0"                     0   # control: same, in scope
+C 'nmap -sV 192.0.2.20 # was 198.51.100.50'        2   # address in a comment differs from the words
+C 'nmap -sV 192.0.2.20 # rescan'                   0   # control: comment without an address
+C "nmap -sV 198.51.100.0/24 --exclude '198.51.100.0,198.51.100.1,198.51.100.50,198.51.100.255'" 0  # quoted exclusions are read
+C "nmap -sV 198.51.100.0/24 --exclude '198.51.100.0,198.51.100.1,198.51.100.255'" 1  # control: off-limits not excluded
+
 echo; echo "## USAGE arms (exit 3, with a verdict line)"
 R "--addr-set - with --command"                3 --profile-path "$PROF" --addr-set - --command "nmap 192.0.2.20"
 R "--addr-set with --profile"                  3 --profile-path "$PROF" --addr-set - --profile
