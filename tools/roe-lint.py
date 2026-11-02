@@ -1032,7 +1032,9 @@ def unresolved_expansions(cmd, _depth=0):
     # quote, an escape or a quote boundary reads as one address in the text
     # and runs as another, so any difference is FAIL. Checked at every
     # rescan level, so a split meant for an inner or remote shell is caught.
-    if _addr_runs(_join_continuations(cmd)) != \
+    # Skipped when this level already carries a class (it FAILs anyway, and an
+    # address inside a substitution would otherwise be mislabelled "split").
+    if not found and _addr_runs(_join_continuations(cmd)) != \
             _addr_runs(_segments_text(segments)):
         add(_EXP_SPLITADDR)
     for seg in segments:
