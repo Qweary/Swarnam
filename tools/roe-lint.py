@@ -318,12 +318,57 @@ def _parse_v4_networks(raw, field, required_list=False):
     return nets, problems
 
 
+# Closed schema for the two profile maps the gate depends on. A key not
+# listed here, or a listed key of the wrong type, is a problem in every mode:
+# a misspelled restricting key would otherwise be silently absent and its
+# restriction would vanish. The keys are the ones this code reads plus the
+# descriptive keys the repository's profile template declares; null means
+# "absent" and is judged by the code that reads the key.
+_PROFILE_SCHEMA = {
+    "scope": {
+        "target_ranges": list, "roe_constraints": dict,
+        "description": str, "in_scope_systems": str, "out_of_scope": list,
+    },
+    "scope.roe_constraints": {
+        "off_limits_addresses": list, "recon_only_ranges": list,
+        "off_limits_host_roles": dict, "forbid_wildcard_targets": bool,
+        "no_resource_consumption": bool, "no_file_deletion": bool,
+    },
+    "scope.roe_constraints.off_limits_host_roles": {
+        "network_gateway": bool, "broadcast": bool,
+    },
+}
+
+
+def schema_problems(data):
+    """Unknown keys and wrong types under the closed maps (class)."""
+    problems = []
+    for path, keys in _PROFILE_SCHEMA.items():
+        cur = data
+        for part in path.split("."):
+            cur = cur.get(part) if isinstance(cur, dict) else None
+        if cur is None:
+            continue
+        if not isinstance(cur, dict):
+            problems.append(f"{path} is not a mapping")
+            continue
+        for k, v in cur.items():
+            want = keys.get(k)
+            if want is None:
+                problems.append(f"{path}.{str(k)[:60]!r} is not a known key "
+                                f"(a misspelled key would drop its rule)")
+            elif v is not None and not isinstance(v, want):
+                problems.append(f"{path}.{k} must be a {want.__name__}, "
+                                f"got {type(v).__name__}")
+    return problems
+
+
 def build_policy(data):
     """The single place a profile becomes an evaluable policy.
 
     Returns (policy_dict, problems). Any problem means the caller must FAIL;
     the policy is still returned so --profile can report everything at once."""
-    problems = []
+    problems = schema_problems(data)
     scope = data.get("scope") or {}
     if not isinstance(scope, dict):
         return None, ["scope is not a mapping"]

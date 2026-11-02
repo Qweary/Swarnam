@@ -146,6 +146,29 @@ R "--profile, malformed off_limits entry"      2 --profile-path "$BADPROF" --pro
 R "control: --profile, clean profile"          0 --profile-path "$PROF"    --profile
 R "missing profile"                            2 --profile-path "$TMPD/none.yaml" --addr-set "$TMPD/good"
 
+echo; echo "## FAIL arms: closed profile schema (a misspelled key must not drop its rule)"
+sed 's/^    recon_only_ranges:/    recon_only_rangs:/' "$PROF" >"$TMPD/misspelled.yaml"
+sed 's/^    forbid_wildcard_targets: true/    forbid_wildcard_targets: "yes"/' "$PROF" >"$TMPD/wrongtype.yaml"
+NARMS=$((NARMS+1)); printf '%-66s ' "precondition: misspelled fixture differs from the fixture"
+if cmp -s "$PROF" "$TMPD/misspelled.yaml" || cmp -s "$PROF" "$TMPD/wrongtype.yaml"; then echo "***FIXTURE NOT CHANGED***"; FAIL=$((FAIL+1)); else echo "PASS"; fi
+R "--profile, recon-only key misspelled"        2 --profile-path "$TMPD/misspelled.yaml" --profile
+R "--command, recon-only key misspelled"        2 --profile-path "$TMPD/misspelled.yaml" --command "weirdtool 203.0.113.12"
+R "--addr-set, recon-only key misspelled"       2 --profile-path "$TMPD/misspelled.yaml" --addr-set "$TMPD/good"
+R "--profile, known key of the wrong type"      2 --profile-path "$TMPD/wrongtype.yaml" --profile
+R "control: --profile, the fixture"             0 --profile-path "$PROF" --profile
+R "control: --command, the fixture DENYs the unlisted verb" 1 --profile-path "$PROF" --command "weirdtool 203.0.113.12"
+NARMS=$((NARMS+1)); printf '%-66s ' "static: every profile key the code reads is in the schema"
+python3 - "$GATE" <<'PY' >/dev/null 2>&1
+import importlib.util, re, sys
+src = open(sys.argv[1]).read()
+spec = importlib.util.spec_from_file_location("roe_lint", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+known = set().union(*[set(v) for v in m._PROFILE_SCHEMA.values()])
+read = set(re.findall(r'(?:scope|roe|roles)\.get\("([a-z_]+)"', src))
+sys.exit(0 if read and read <= known else 1)
+PY
+if [ $? = 0 ]; then echo "PASS"; else echo "***KEY READ WITHOUT SCHEMA***"; FAIL=$((FAIL+1)); fi
+
 echo; echo "## FAIL arms: multi-line parser error still ends on the verdict line"
 # The arm is only meaningful if the fixture really produces a multi-line
 # detail; the first record proves that (it fails if the detail collapses to
