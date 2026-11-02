@@ -1190,6 +1190,11 @@ class Gate(object):
             except Exception:
                 shown = ["<basis unreadable>"]
             self.out.append(evlog.data_frame("attest %s basis, %d line(s)" % (aid, len(shown)), shown))
+            tgt = rec.get("target") or {}
+            if rec.get("team_source") == "hint" and not isinstance(tgt.get("addr"), str):
+                # no address, so neither the gate nor a box map can re-derive this team
+                self.out.append("  NOTE attest %s: ref %s team %s from hint, not re-derivable (no address)"
+                                % (aid, rec.get("event_id"), tgt.get("team")))
         self.out.append("  attests=%d" % len(relied))
 
 

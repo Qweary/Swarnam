@@ -988,6 +988,23 @@ def t_n32_default_masked():
        rejected(rn, "does not reference"), passed(gate(e)), rn[1])
 
 
+def t_n37_hint_note():
+    """an attested record with no address whose team came from the hint
+    is printed as not re-derivable."""
+    res = {}
+    for hint in (True, False):
+        d = T.newdir()
+        extra = {"team_source": "hint"} if hint else {}
+        a = attested(d, addr=None, cmd="echo fixture", **extra)
+        manual_pack(d, "F01", ["root_access"], [1], [a["event_id"]], auto_out=True)
+        res[hint] = gate(d)
+    ck("attested addressless record with a hint team -> gate prints 'from hint, not re-derivable' "
+       "(control: same record without team_source hint -> no such line)",
+       "from hint, not re-derivable" in res[True][1] and "ATTEST" in res[True][1],
+       "from hint, not re-derivable" not in res[False][1] and "ATTEST" in res[False][1],
+       res[True][1][-600:] + res[False][1][-300:])
+
+
 def t_alias_and_errors():
     # provisional-id alias: spilled action, attest via provisional id after reconcile
     d = T.newdir()
@@ -1131,6 +1148,7 @@ def run_all(test_module, guarded=None):
     g(t_s4_consumer)
     g(t_n31_e2e)
     g(t_n32_default_masked)
+    g(t_n37_hint_note)
     g(t_alias_and_errors)
     g(t_mutation)
     g(t_outward_writers_static)

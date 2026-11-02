@@ -998,6 +998,16 @@ def t_evshot():
           "phash null + WARN)",
           rc8 == 0 and re.match(r"^[0-9a-f]{16}$", c8.get("phash") or "") is not None,
           b["phash"] is None and "WARN phash not computed" in o2, o8)
+    # --auth URLs must match a positive grammar (no userinfo, no backslash, no '@')
+    n_before = len([r for r in ledger(d) if r["kind"] == "capture"])
+    bad = [shot(["--auth", parent, u], STUB_MODE="full")
+           for u in ("http://192.0.2.10\\@198.51.100.10/", "http://fixture-user@192.0.2.10/admin/",
+                     "http://192.0.2.10/admin/@x")]
+    n_after = len([r for r in ledger(d) if r["kind"] == "capture"])
+    check("ev-shot --auth refuses backslash / userinfo / '@' URLs, nothing recorded "
+          "(control: the parent's own plain URL -> recorded)",
+          all(rc != 0 and "outside the accepted grammar" in o for rc, o, _ in bad) and n_after == n_before,
+          rc2 == 0, str([o for _, o, _ in bad]))
     # --desktop
     shots = os.path.join(SCRATCH, "shots")
     os.makedirs(shots, exist_ok=True)
@@ -1105,6 +1115,29 @@ def t_phash():
         check("phash: stdlib PNG reader and the Pillow path agree on a synthetic image (<= 2 bits) "
               "(control: a different scene differs by > 10)", ap is not None and hd(a, ap) <= 2, hd(a, c) > 10,
               "%s %s" % (a, ap))
+    else:   # keep this function's check count independent of the environment
+        check("phash stdlib/Pillow agreement: SKIPPED, Pillow not installed (labelled skip, not a result)",
+              True)
+    # above PHASH_PREFER_PIL_PIXELS a PNG goes to Pillow when it is present (header dims only)
+    calls = []
+    orig_pil, orig_present = m._pil_gray, m._pil_present
+    m._pil_gray = lambda data: calls.append("pil") or (_ for _ in ()).throw(m.PhashError("probe stop"))
+    try:
+        big = synth_png(1, ihdr_dims=(1200, 1000))
+        m._pil_present = lambda: True
+        m.compute_phash(big)
+        routed = list(calls)
+        del calls[:]
+        m.compute_phash(synth_png(1))           # small image: stdlib even with Pillow present
+        small_calls = list(calls)
+        m._pil_present = lambda: False
+        m.compute_phash(big)                    # no Pillow: stdlib path, as before
+        nopil_calls = list(calls)
+    finally:
+        m._pil_gray, m._pil_present = orig_pil, orig_present
+    check("a 1.2 Mpx PNG header routes to Pillow when present (control: small image, and the same image "
+          "without Pillow, stay on the stdlib path)", routed == ["pil"], not small_calls and not nopil_calls,
+          "%s %s %s" % (routed, small_calls, nopil_calls))
     # pixel cap from the header, before any decompression
     huge, why_h = m.compute_phash(synth_png(1, ihdr_dims=(20000, 20000)))
     check("caps: header dimensions over the pixel cap -> phash null, refused before decode "
@@ -1166,16 +1199,16 @@ EXPECTED_CHECKS = {
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
     "t_outward_default_deny": 9, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
-    "t_cli_kinds": 2, "t_attest": 2, "t_evshot": 7, "t_phash": 5, "t_gitignore": 1,
+    "t_cli_kinds": 2, "t_attest": 2, "t_evshot": 8, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
     # consumer side (test_gate.run_all)
     "t_rule0": 14, "t_attest_conditions": 1, "t_images": 5, "t_change_and_render": 3, "t_bundle": 10,
     "t_pack_secrets": 7, "t_s4_consumer": 10, "t_n31_e2e": 1, "t_n32_default_masked": 8,
-    "t_alias_and_errors": 5, "t_mutation": 1, "t_outward_writers_static": 1, "t_parity_and_static": 2,
+    "t_n37_hint_note": 1, "t_alias_and_errors": 5, "t_mutation": 1, "t_outward_writers_static": 1, "t_parity_and_static": 2,
 }
 GATE_FUNCS = ("t_rule0", "t_attest_conditions", "t_images", "t_change_and_render", "t_bundle",
               "t_pack_secrets", "t_s4_consumer", "t_n31_e2e", "t_n32_default_masked",
-              "t_alias_and_errors", "t_mutation", "t_outward_writers_static", "t_parity_and_static")
+              "t_n37_hint_note", "t_alias_and_errors", "t_mutation", "t_outward_writers_static", "t_parity_and_static")
 _ran = {}       # function name -> checks it produced (or was charged)
 
 

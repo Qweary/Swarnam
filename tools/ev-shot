@@ -20,6 +20,9 @@ The backend is exec'd as an argv list (never a shell) with
 It must write the image to --out and print ONE JSON line on stdout with
 final_url, http_status, title (any it cannot report -> omit; recorded null,
 which the gate treats as a failure for an access claim).
+BACKEND CONTRACT: final_url is the URL the browser itself ended on, as
+the browser reports it; never an echo of the requested --url. The gate's
+final_url check depends on this. Verifying it is a dry-run item, not done here.
 STATUS: the authenticated-capture backend is UNVERIFIED pending the dry run
 on the training range (evidence design debrief §3.4 open question; not published).
 
@@ -61,10 +64,16 @@ import ev_build       # noqa: E402
 
 IMG_CAP = 50 * 1024 * 1024
 URL_RE = re.compile(r"^https?://[^\s/?#]+[^\s]*$")
+# an --auth URL must match this POSITIVE grammar: scheme, an authority that is a
+# bare host[:port] (no userinfo), then an optional path/query of ordinary URL characters.
+# A backslash or an '@' anywhere fails it, so a URL a browser and a parser could read as
+# two different hosts never binds to a session.
+AUTH_URL_RE = re.compile(r"^https?://[A-Za-z0-9.-]+(?::\d{1,5})?(?:[/?#][A-Za-z0-9._~!$&'()*+,;=:/?#%-]*)?$")
 
 # ─────────────────────────── perceptual hash (caps) ────────────
 PHASH_MAX_PIXELS = 40 * 1000 * 1000      # any decoder: refuse above this (header check first)
 PHASH_MAX_PIXELS_STDLIB = 5 * 1000 * 1000  # the pure-Python PNG path is slow; refuse above this
+PHASH_PREFER_PIL_PIXELS = 1 * 1000 * 1000  # above this, use Pillow when it is installed
 PHASH_MAX_SIDE = 20000
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
@@ -213,6 +222,14 @@ def phash_gray(w, h, rows):
     return "%016x" % bits
 
 
+def _pil_present():
+    try:
+        import PIL  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 def compute_phash(data, use_pil=None):
     """-> (16-hex phash, None) or (None, reason). Never raises. `data` is the
     image bytes (already under IMG_CAP). PNG within the stdlib pixel cap is
@@ -225,7 +242,8 @@ def compute_phash(data, use_pil=None):
             if w == 0 or h == 0 or w > PHASH_MAX_SIDE or h > PHASH_MAX_SIDE or w * h > PHASH_MAX_PIXELS:
                 return None, "dimensions over the pixel cap"
             if use_pil is None:
-                use_pil = w * h > PHASH_MAX_PIXELS_STDLIB
+                # the pure-Python path costs seconds near its cap; prefer Pillow when present
+                use_pil = w * h > PHASH_MAX_PIXELS_STDLIB or (w * h > PHASH_PREFER_PIL_PIXELS and _pil_present())
         elif use_pil is None:
             use_pil = True
         if use_pil:
@@ -412,6 +430,10 @@ def main(argv=None):
         tgt = rec.get("target") or {}
         team, host = tgt.get("team"), tgt.get("host")
         mode = "authenticated"
+        # the URL must match the positive --auth grammar before its host is read
+        if not AUTH_URL_RE.match(url or ""):
+            _die("--auth url is outside the accepted grammar (scheme://host[:port]/path; no userinfo, "
+                 "no backslash, no '@'); an authenticated page needs an unambiguous host")
         # the page must be served by the session record's own target
         uh = (_url_host(url) or "").lower()
         if not tgt.get("addr") or uh != str(tgt.get("addr")).lower():
