@@ -1155,13 +1155,54 @@ def t_docs():
           % readme.count(sentence), readme.count(sentence) >= 1, schema.count(sentence) == 0)
 
 
+# the number of checks each test function owns. A crash counts as that many
+# checks (the CRASH line plus one NOT-RUN FAIL per check it did not reach), and a function
+# that is skipped counts the same way, so a crash can never shrink the total. main() prints
+# the expected and actual total and fails on a mismatch; run.sh pins the same total.
+# Adding or removing a check means updating this table AND run.sh's EXPECTED_TOTAL.
+EXPECTED_CHECKS = {
+    "t_append_verify_and_tamper": 4, "t_chain_fields_and_claim_null": 4, "t_tail_invalid": 1,
+    "t_symlink": 2, "t_lock_timeout": 1, "t_reconcile": 3, "t_single_impl": 2, "t_concurrency": 2,
+    "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
+    "t_outward_default_deny": 9, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1,
+    "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
+    "t_cli_kinds": 2, "t_attest": 2, "t_evshot": 7, "t_phash": 5, "t_gitignore": 1,
+    "t_schema_consistency": 1, "t_docs": 1,
+    # consumer side (test_gate.run_all)
+    "t_rule0": 14, "t_attest_conditions": 1, "t_images": 5, "t_change_and_render": 3, "t_bundle": 10,
+    "t_pack_secrets": 7, "t_s4_consumer": 10, "t_n31_e2e": 1, "t_n32_default_masked": 8,
+    "t_alias_and_errors": 5, "t_mutation": 1, "t_parity_and_static": 2,
+}
+GATE_FUNCS = ("t_rule0", "t_attest_conditions", "t_images", "t_change_and_render", "t_bundle",
+              "t_pack_secrets", "t_s4_consumer", "t_n31_e2e", "t_n32_default_masked",
+              "t_alias_and_errors", "t_mutation", "t_parity_and_static")
+_ran = {}       # function name -> checks it produced (or was charged)
+
+
+def _charge_not_run(name, produced):
+    """Pad a crashed or skipped function up to the checks it owns."""
+    owned = EXPECTED_CHECKS.get(name, 1)
+    for k in range(produced + 1, owned + 1):
+        check("NOT RUN: %s check %d of %d (crash or skip upstream)" % (name, k, owned), False, True)
+    _ran[name] = max(owned, produced)
+
+
+def skipped(name):
+    _charge_not_run(name, 0)
+
+
 def guarded(fn, *a):
     """run one test function; an exception is counted as a FAIL and the
-    run continues, so the final count line is always printed."""
+    run continues, so the final count line is always printed. A crash
+    is charged the checks the function owns, so the total cannot shrink."""
+    before = len(results)
     try:
-        return fn(*a)
+        r = fn(*a)
+        _ran[fn.__name__] = len(results) - before
+        return r
     except BaseException as e:      # KeyboardInterrupt included: still a FAIL, still a count line
         check("CRASH in %s: %s %s" % (fn.__name__, type(e).__name__, str(e)[:160]), False, True)
+        _charge_not_run(fn.__name__, len(results) - before)
         if isinstance(e, KeyboardInterrupt):
             raise
         return None
@@ -1176,6 +1217,8 @@ def main():
         d = guarded(t_lock_timeout)
         if d is not None:
             guarded(t_reconcile, d)
+        else:
+            skipped("t_reconcile")
         guarded(t_single_impl)
         guarded(t_concurrency)
         guarded(t_ev_passthrough)
@@ -1205,12 +1248,20 @@ def main():
             check("CRASH importing/running test_gate: %s %s" % (type(e).__name__, str(e)[:160]), False, True)
             if isinstance(e, KeyboardInterrupt):
                 raise
+        for name in GATE_FUNCS:         # functions an import crash never reached
+            if name not in _ran:
+                skipped(name)
     finally:
+        expected = sum(EXPECTED_CHECKS.values())
+        drift = sorted(n for n in EXPECTED_CHECKS if _ran.get(n) != EXPECTED_CHECKS[n])
+        total_ok = len(results) == expected and not drift
+        print("EVIDENCE-TOTAL: expected=%d actual=%d %s%s" % (expected, len(results), "OK" if total_ok else "MISMATCH",
+                                                            (" functions=" + ",".join(drift)) if drift else ""))
         passed = sum(1 for _, ok in results if ok)
         print("EVIDENCE-TESTS: %d passed, %d failed, %d total" % (passed, len(results) - passed, len(results)))
         sys.stdout.flush()
         shutil.rmtree(SCRATCH, ignore_errors=True)
-    return 0 if passed == len(results) else 1
+    return 0 if passed == len(results) and total_ok else 1
 
 
 if __name__ == "__main__":
