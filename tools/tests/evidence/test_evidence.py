@@ -1235,6 +1235,15 @@ def t_evshot():
           "(control: the parent's own plain URL -> recorded)",
           all(rc != 0 and "outside the accepted grammar" in o for rc, o, _ in bad) and n_after == n_before,
           rc2 == 0, str([o for _, o, _ in bad]))
+    # --public: the host is read for team attribution, so the same positive URL grammar applies
+    n_pb = len([r for r in ledger(d) if r["kind"] == "capture"])
+    pbad = shot(["--public", "http://fixture-user@192.0.2.10/"], STUB_MODE="full")
+    n_pa = len([r for r in ledger(d) if r["kind"] == "capture"])
+    pgood = shot(["--public", "http://192.0.2.10/"], STUB_MODE="full")
+    pcap = [r for r in ledger(d) if r["kind"] == "capture"][-1]
+    check("ev-shot --public refuses a userinfo URL, nothing recorded (control: a bare-host URL -> recorded, team 1)",
+          pbad[0] != 0 and "outside the accepted grammar" in pbad[1] and n_pa == n_pb,
+          pgood[0] == 0 and pcap["img"]["mode"] == "public_state" and pcap["team"] == 1, pbad[1] + pgood[1] + pgood[2])
     # --desktop
     shots = os.path.join(SCRATCH, "shots")
     os.makedirs(shots, exist_ok=True)
@@ -1426,7 +1435,7 @@ EXPECTED_CHECKS = {
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
     "t_outward_default_deny": 9, "t_outward_shell_options": 1, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1, "t_header_grammar": 3,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
-    "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_closed_schema": 1, "t_closed_schema_static": 1, "t_attest": 2, "t_evshot": 8, "t_phash": 6, "t_gitignore": 1,
+    "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_closed_schema": 1, "t_closed_schema_static": 1, "t_attest": 2, "t_evshot": 9, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
     # consumer side (test_gate.run_all)
     "t_rule0": 14, "t_attest_conditions": 1, "t_images": 5, "t_change_and_render": 3, "t_bundle": 10,

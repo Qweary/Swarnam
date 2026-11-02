@@ -439,6 +439,10 @@ def main(argv=None):
     elif a.public:
         url = a.public
         mode = "public_state"
+        # the host of a public capture is read for team attribution: the same positive grammar
+        if not AUTH_URL_RE.match(url or ""):
+            _die("--public url is outside the accepted grammar (scheme://host[:port]/path; no userinfo, "
+                 "no backslash, no '@')")
         if a.parent:
             rec, _ = _resolve_parent(evdir, a.parent)
             parent = a.parent
