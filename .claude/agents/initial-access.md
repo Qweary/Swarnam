@@ -686,10 +686,15 @@ The crackmapexec output shows the DC's time. Compare against the jumpbox UTC tim
 ```
 sudo ntpdate <DC-IP>
 ```
-Or manually set:
+Or manually set, in two steps. First read the DC time (this is the target-facing command; lint it with `roe-lint --command` like any other):
 ```
-sudo date -s "$(crackmapexec smb <DC-IP> -u '' -p '' 2>&1 | grep -oP '\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}')"
+crackmapexec smb <DC-IP> -u '' -p '' 2>&1 | grep -oP '\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}'
 ```
+Then set the jumpbox clock to the literal value it printed. This step is local-only: it names no target and is not linted.
+```
+sudo date -s '<YYYY-MM-DD HH:MM:SS from the step above>'
+```
+Do not recombine these into one `date -s "$(...)"` command: `roe-lint` FAILs any command substitution, because the target set inside it cannot be read.
 
 **Common exercise pitfall:** Exercise infrastructure may run in UTC while the jumpbox is in a different timezone (PDT/PST, UTC-7/UTC-8). A clock that "looks right" in local time can be hours off in UTC, causing every Kerberos operation to fail. Always compare in UTC.
 
