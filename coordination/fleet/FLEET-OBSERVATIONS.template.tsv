@@ -32,6 +32,10 @@
 #   named scored services seen in 2026
 #     tomcat-mgr-default-creds   keycloak-admin-spray      gitea-default-creds
 #     splunk-admin-default       graylog-admin-default     wazuh-admin-default
+#     portainer-init-takeover    minio-default-creds       graylog-web-default-creds
+#     (portainer-init-takeover: SUCCESS = /api/users/admin/check returned 404
+#       (hijackable setup window). DENIED = 204 (admin already initialized —
+#       baked-image creds may still match). FILTERED/NOTPRESENT as usual.)
 #   active directory
 #     kerberoast-spn             asrep-roast               zerologon-check
 #     printnightmare-check
