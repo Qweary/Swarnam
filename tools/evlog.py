@@ -447,7 +447,7 @@ _KIND_KEYS = {
              "ts": _is_utc, "claim": _is_claim_or_null,
              "verbatim": lambda v: isinstance(v, list) and all(isinstance(x, str) and is_ref_id(x) for x in v),
              "affected_teams": lambda v: isinstance(v, list) and all(_is_int(x) for x in v),
-             "operator": _is_label_or_null},
+             "operator": _is_label_or_null, "submit_sha256": _is_hex_or_null},
     "attest": {"ref": lambda v: is_ref_id(v), "result": lambda v: v == "success",
                "claim": lambda v: v in CLAIMS, "operator": _is_label, "via": lambda v: v == "tty",
                "ts": _is_utc, "basis": lambda v: isinstance(v, dict) and _closed(v, _BASIS_KEYS)},

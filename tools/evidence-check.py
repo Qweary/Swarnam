@@ -675,6 +675,7 @@ class Gate(object):
         binds = [r for r in self.c.led.records if r.get("kind") == "bind"
                  and r.get("schema") == evlog.SCHEMA and r.get("finding") == F]
         self.claims = frozenset()
+        self.submit_digests = set()
         self.bind_teams = None
         self.bind_batch = None
         self.refs = []
@@ -717,6 +718,8 @@ class Gate(object):
                 if r not in self.refs:
                     self.refs.append(r)
         self.claims = frozenset(claims)
+        # the submit.md digest every bind of the batch recorded (finding-pack, at pack time)
+        self.submit_digests = {b.get("submit_sha256") for b in group}
         self.verbatim = verb or frozenset()
         for vid in sorted(self.verbatim):
             if vid not in self.refs:
@@ -752,6 +755,14 @@ class Gate(object):
         except UnicodeDecodeError:
             raise InputError("%s is not UTF-8" % p)
         self.submit_raw = raw
+        # submit.md is bound like the bundle files: the bind batch records its sha256 and the
+        # bytes must match, so nothing can be added outside the field block after packing
+        dg = getattr(self, "submit_digests", set())
+        if len(dg) != 1 or None in dg:
+            self.reject("submit", "the bind batch records no single submit.md digest; re-pack")
+        elif _sha(raw) not in dg:
+            self.reject("submit", "submit.md differs from the digest its bind recorded (edited after packing); "
+                                  "re-pack")
         s = parse_submit(text)
         self.teams = s["teams"]
         if s["finding"] != F:

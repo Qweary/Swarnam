@@ -217,9 +217,14 @@ def manual_pack(d, F, claims, teams, refs, files=(), auto_out=False, verbatim=()
                   **({"verbatim": sorted(verbatim)} if verbatim else {})) for c in sorted(claims)]
     if verbatim_second is not None:     # a second bind for the same claim, with its own flag
         binds.append(dict(binds[0], verbatim=sorted(verbatim_second)))
-    res = evlog.append(binds, evdir=d, batch=True)
-    assert res.status == "ledger", res
     g = _load_gate()
+    sub = {}
+
+    def finalize(assign, recs):         # as finding-pack does: the binds record submit.md's digest
+        sub["text"] = "# fixture\n\n" + g.render_submit_fields(F, assign["batch_id"], teams, claims)
+        return [{"submit_sha256": hashlib.sha256(sub["text"].encode()).hexdigest()} for _ in recs]
+    res = evlog.append(binds, evdir=d, batch=True, finalize=finalize)
+    assert res.status == "ledger", res
     bdir = os.path.join(d, "bundles")
     os.makedirs(bdir, mode=0o700, exist_ok=True)
     fdir = os.path.join(bdir, F)
@@ -230,7 +235,7 @@ def manual_pack(d, F, claims, teams, refs, files=(), auto_out=False, verbatim=()
         with open(os.path.join(fdir, name), "wb") as f:
             f.write(data)
     with open(os.path.join(bdir, F + ".submit.md"), "w") as f:
-        f.write("# fixture\n\n" + g.render_submit_fields(F, res.batch_id, teams, claims))
+        f.write(sub["text"])
     return res.batch_id
 
 
@@ -1037,6 +1042,30 @@ def t_capture_url_grammar():
        rejected(bad, "outside the accepted grammar"), passed(good), bad[1] + good[1])
 
 
+def t_submit_digest():
+    d = T.newdir()
+    a = attested(d)
+    fresh = pack(d, "F01", ["root_access"], [a["event_id"]])
+    sp = os.path.join(d, "bundles", "F01.submit.md")
+    with open(sp, "a") as f:
+        f.write("plain added words after packing\n")
+    edited = gate(d)
+    e = T.newdir()
+    ea = attested(e)
+    manual_pack(e, "F01", ["root_access"], [1], [ea["event_id"]], auto_out=True)
+    ok = gate(e)
+    forge = forge_append(e, dict({k: v for k, v in T.ledger(e)[-1].items()
+                                  if k not in ("seq", "event_id", "prev", "schema", "submit_sha256")},
+                                 batch_id="B%06d-20260101T000000Z" % (len(T.ledger(e)) + 1)))
+    with open(os.path.join(e, "bundles", "F01.submit.md"), "w") as f:
+        f.write("# fixture\n\n" + _load_gate().render_submit_fields("F01", forge["batch_id"], [1], ["root_access"]))
+    nodigest = gate(e)
+    ck("submit.md is bound by digest: one appended non-detector line -> REJECT, and a bind batch with no digest "
+       "-> REJECT (control: a freshly packed or fixture-bound submit.md -> PASS)",
+       rejected(edited, "differs from the digest") and rejected(nodigest, "no single submit.md digest"),
+       passed(fresh) and passed(ok), edited[1] + nodigest[1])
+
+
 def t_n37_hint_note():
     """an attested record with no address whose team came from the hint
     is printed as not re-derivable."""
@@ -1200,6 +1229,7 @@ def run_all(test_module, guarded=None):
     g(t_n37_hint_note)
     g(t_verbatim_bind_arms)
     g(t_capture_url_grammar)
+    g(t_submit_digest)
     g(t_alias_and_errors)
     g(t_mutation)
     g(t_outward_writers_static)
