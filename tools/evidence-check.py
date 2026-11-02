@@ -271,8 +271,16 @@ def mask_output(data):
         lines = lines[:-1]
     for l in lines:
         toks = l.split()
-        out.append(b" ".join(t if MASK_ALLOW.match(t) else b"<MASKED>" for t in toks) + b"\n")
+        out.append(b" ".join(t if _mask_keep(t) else b"<MASKED>" for t in toks) + b"\n")
     return b"".join(out)
+
+
+def _mask_keep(tok):
+    """A whole output token survives if MASK_ALLOW matches it and, when it is
+    address-shaped, it is spelled canonically (no leading zeros, octets <= 255)."""
+    if not MASK_ALLOW.match(tok):
+        return False
+    return not tok[:1].isdigit() or ev_build._out_addr_canonical(tok.decode("ascii"))
 
 
 def phash_bits(v):

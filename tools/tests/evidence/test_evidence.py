@@ -648,6 +648,34 @@ def t_outward_pointer_provenance():
           "%s | %s | %s | %s" % (mt.reasons, outs, hits, og))
 
 
+def t_outward_address_runs():
+    """An address run survives outward only as a whole token, host:port, or URL authority, spelled
+    canonically; one inside an undeclared value is masked (command text and output derivative)."""
+    sys.path.insert(0, TOOLS)
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("evidence_check_ar", os.path.join(TOOLS, "evidence-check.py"))
+    g = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g)
+    run = "REDACTED-ADDR"
+    cmds = ["sometool --opt pre%spost %s" % (run, IP), "sometool --opt=%s! %s" % (run, IP),
+            "sometool x:%s %s" % (run, IP), "sometool %s,%s %s" % (run, run, IP)]
+    outs = [ev_build.render_outward(c) for c in cmds]
+    hdr = ev_build._header({"batch_id": "B000001-20260101T000000Z", "ids": ["E000001-20260101T000000Z"],
+                            "seqs": [1]}, {"ts_start": "2026-01-01T00:00:00Z", "ts_end": "2026-01-01T00:00:00Z",
+                                           "operator": "fixture-op", "agent": "manual", "action_class": "verify",
+                                           "target_desc": ["t1"], "interrupted": False, "rc": 0, "parser": None,
+                                           "cmd_masked": True, "cmd_text": "nmap %s" % IP, "faults": []})
+    derived = g.mask_output(hdr + ("x pre%s REDACTED-ADDR %s:445\n" % (run, IP)).encode())
+    goods = [ev_build.render_outward(c) for c in ("nmap %s" % IP, "curl http://%s/x" % IP, "ssh admin@%s" % IP,
+                                                  "smbclient //%s/share" % IP)]
+    check("outward address runs: a run inside an undeclared value, after a colon, in a list, or non-canonical "
+          "-> 0 occurrences (control: whole token, URL authority, user@host, //host and output ip:port survive)",
+          all(run not in o for o in outs) and run.encode() not in derived and b"010.020" not in derived,
+          goods == ["nmap %s" % IP, "curl http://%s/<MASKED>" % IP, "ssh <MASKED>@%s" % IP,
+                    "smbclient //%s/<MASKED>" % IP] and ("%s:445" % IP).encode() in derived,
+          "%s | %s | %s" % (outs, goods, derived[-80:]))
+
+
 # ───────────────────────────── team hint ─────────────────────────────
 
 def _commit_inproc(d, cmd, output, team_hint, claim="root_access"):
@@ -1325,7 +1353,7 @@ EXPECTED_CHECKS = {
     "t_append_verify_and_tamper": 4, "t_chain_fields_and_claim_null": 4, "t_tail_invalid": 1,
     "t_symlink": 2, "t_lock_timeout": 1, "t_reconcile": 3, "t_single_impl": 2, "t_concurrency": 2,
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
-    "t_outward_default_deny": 9, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1,
+    "t_outward_default_deny": 9, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
     "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_closed_schema": 1, "t_closed_schema_static": 1, "t_attest": 2, "t_evshot": 8, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
@@ -1389,6 +1417,7 @@ def main():
         guarded(t_outward_default_deny)
         guarded(t_outward_fd_digit)
         guarded(t_outward_pointer_provenance)
+        guarded(t_outward_address_runs)
         guarded(t_team_and_secrets)
         guarded(t_team_hint)
         guarded(t_header_injection)

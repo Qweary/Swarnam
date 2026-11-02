@@ -570,22 +570,62 @@ _OUT_SEPS = frozenset(["", "/", "@", ":", "//", "=", ",", "\\\\", "\\"])
 _OUT_IP_OR_REF = re.compile(r"\x02\d+\x03|(?<![\d.])\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![\d.])")
 
 
+_OUT_ADDR = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?(?:/(\d{1,2}))?$")
+_OUT_SCHEME = re.compile(r"^(?i:https?|smb|ldaps?|ftp|ssh|rdp|mssql|winrm)://$")
+
+
+def _out_addr_canonical(p):
+    """A whole address piece (addr, addr:port, addr/prefix) spelled canonically."""
+    m = _OUT_ADDR.match(p)
+    if not m:
+        return False
+    try:
+        if str(ipaddress.IPv4Address(m.group(1))) != m.group(1):
+            return False
+    except ValueError:
+        return False
+    port, pfx = m.group(2), m.group(3)
+    if port is not None and (port != str(int(port)) or not 1 <= int(port) <= 65535):
+        return False
+    if pfx is not None and (pfx != str(int(pfx)) or int(pfx) > 32):
+        return False
+    return True
+
+
 def _out_fragment(tok, refs):
     """A token that holds an address or a <CRED:> pointer: keep those (and
-    URL schemes and bare separators); every other run becomes <MASKED>."""
+    URL schemes and bare separators); every other run becomes <MASKED>.
+    An address piece survives only in an authority position: the whole token,
+    after a URL scheme, after a leading // or \\\\, or after a leading userinfo@;
+    and only when the next character ends the token or starts a path. It must
+    also be spelled canonically. Anywhere else (inside a value) it is masked."""
     parts = _OUT_PIECE.split(tok)
     out = []
     for n, p in enumerate(parts):
         if n % 2 == 1:
             m = re.match(r"^\x02(\d+)\x03$", p)
-            out.append(refs[int(m.group(1))] if m else p)
+            if m:
+                out.append(refs[int(m.group(1))])
+            elif _OUT_SCHEME.match(p):
+                out.append(p)
+            else:
+                before, after = parts[n - 1], parts[n + 1] if n + 1 < len(parts) else ""
+                lead_ok = (n == 1 and (before in ("", "//", "\\\\") or re.match(r"^[^@]+@$", before or "-")))
+                lead_ok = lead_ok or (n == 3 and before in ("", "@") and _OUT_SCHEME.match(parts[1]))
+                lead_ok = lead_ok or (n == 3 and re.match(r"^[^@/]+@$", before or "-") and _OUT_SCHEME.match(parts[1]))
+                tail_ok = after == "" or after[0] in "/\\"
+                if lead_ok and tail_ok and _out_addr_canonical(p):
+                    out.append(p)
+                else:
+                    out.append(OUT_MASK)
         elif p in _OUT_SEPS:
             out.append(p)
         else:
             lead = p[0] if p[0] in "/@:=,\\" else ""
             trail = p[-1] if (len(p) > 1 and p[-1] in "/@:=,\\") else ""
             out.append(lead + OUT_MASK + trail)
-    return "".join(out)
+    # adjacent masks (a masked address beside a masked run) collapse into one
+    return re.sub(r"(?:<MASKED>){2,}", OUT_MASK, "".join(out))
 
 
 # DECLARED tables for the outward renderer. Anything not declared here is
