@@ -1,11 +1,26 @@
 #!/usr/bin/env bash
 # Re-aimable ROE gate smoke test. Run after ANY change to engagement-profile.yaml
 # or roe-lint.py. A gate you have not watched produce DENY has not been checked.
-#   usage: tools/gate-smoke.sh
-#          ROE_PROFILE=<path> tools/gate-smoke.sh   (aim the profile-coupled arms
-#                                                   at another profile file)
+#
+# DEFAULT: the synthetic fixture profile (RFC 5737 documentation ranges), so a
+# template tree with an unfilled engagement-profile.yaml is green and the arms
+# pin gate BEHAVIOUR. The arms' addresses are written for that fixture.
+#   usage: tools/gate-smoke.sh                  (fixture profile)
+#          tools/gate-smoke.sh --live           (the live engagement-profile.yaml)
+#          tools/gate-smoke.sh --profile <path> (any other profile file)
+#          ROE_PROFILE=<path> tools/gate-smoke.sh   (same as --profile)
+# Against a live or other profile the arms only agree if that profile declares
+# the same ranges as the fixture, so mismatches there are about the profile's
+# ranges, not necessarily the gate: use `roe-lint.py --profile` to check fitness.
 cd "$(dirname "$0")/.." || exit 3
-PROFILE=${ROE_PROFILE:-engagement-profile.yaml}
+PROFILE=${ROE_PROFILE:-tools/tests/fixtures/roe-addrset-profile.yaml}
+case "$1" in
+  "") ;;
+  --live) PROFILE=engagement-profile.yaml ;;
+  --profile) [ -n "$2" ] || { echo "GATE SMOKE: USAGE  --profile needs a path"; exit 3; }; PROFILE=$2 ;;
+  *) echo "GATE SMOKE: USAGE  unknown argument '$1' (use --live or --profile <path>)"; exit 3 ;;
+esac
+echo "profile: $PROFILE"
 FAIL=0
 # L <command> <want-rc>. Also checks the verdict line agrees with the exit
 # status: exactly one `ROE-LINT:` line, last on stdout, label == rc.
