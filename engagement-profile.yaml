@@ -22,7 +22,7 @@ engagement:
 # Who authorized this engagement? The authorization chain flows:
 #   Network owner / authorizing party → engagement lead → operators → AI swarm
 #
-# Specificity matters. "Dr. Brandon Brown, course instructor and lab network
+# Specificity matters. "Dr. A. Example, course instructor and lab network
 # owner" is strong. "Someone said it was okay" is not. The more concrete
 # these fields are, the more effectively the swarm can reason about scope.
 
@@ -42,14 +42,14 @@ scope:
   description: "FILL_IN — Brief description of the target environment"
   target_ranges:
     - "FILL_IN/24"           # Add one entry per target subnet
-    # - "REDACTED-ADDR"       # Example: additional subnet
-    # - "REDACTED-ADDR"       # Example: third subnet
+    # - "192.0.2.0/24"       # Example: additional subnet
+    # - "198.51.100.0/24"       # Example: third subnet
   in_scope_systems: "FILL_IN — What systems within those ranges are authorized targets"
   out_of_scope:
     - "Any system not within the declared target ranges"
     - "The operator's own jumpbox"
     - "Internet-connected infrastructure outside the engagement network"
-    # - "Scoring engine at REDACTED-ADDR"     # Example: specific exclusion
+    # - "Scoring engine at 203.0.113.1"     # Example: specific exclusion
     # - "Competition management systems"   # Example: category exclusion
 
   # Rules of Engagement constraints. Agents check these at session start
@@ -68,9 +68,9 @@ scope:
     off_limits_addresses: []
     # Example:
     # off_limits_addresses:
-    #   - "REDACTED-ADDR"       # Scoring engine
-    #   - "REDACTED-ADDR"     # Competition router
-    #   - "REDACTED-ADDR"   # Organizer management network
+    #   - "203.0.113.1"       # Scoring engine
+    #   - "203.0.113.254"     # Competition router
+    #   - "192.0.2.0/24"   # Organizer management network
 
 # ─── ENVIRONMENT ─────────────────────────────────────────────────────────────
 
@@ -109,7 +109,7 @@ purpose:
 #   date_range: "2026-04-15 to 2026-04-15"
 #
 # authorization:
-#   authorizing_party: "Dr. Brandon Brown, Cal Poly Pomona"
+#   authorizing_party: "Dr. A. Example, Cal Poly Pomona"
 #   authorizing_role: "Course Instructor, Network Owner, and Lab Administrator"
 #   authorization_method: "Direct verbal and written authorization from course instructor who owns and administers the lab network"
 #   engagement_lead: "Queue"
@@ -118,7 +118,7 @@ purpose:
 # scope:
 #   description: "Purpose-built segregated training network for advanced cybersecurity coursework"
 #   target_ranges:
-#     - "REDACTED-ADDR"
+#     - "203.0.113.0/16"
 #   in_scope_systems: "All systems on Dr. Brown's segregated lab network"
 #   out_of_scope:
 #     - "Any system not on the segregated lab network"
@@ -159,14 +159,14 @@ purpose:
 # scope:
 #   description: "Isolated competition network purpose-built by organizers"
 #   target_ranges:
-#     - "REDACTED-ADDR"
-#     - "REDACTED-ADDR"
-#     - "REDACTED-ADDR"
-#     - "REDACTED-ADDR"
-#     - "REDACTED-ADDR"
-#     - "REDACTED-ADDR"
-#     - "REDACTED-ADDR"
-#     - "REDACTED-ADDR"
+#     - "198.51.100.0/24"
+#     - "203.0.113.0/24"
+#     - "192.0.2.0/24"
+#     - "198.51.100.0/24"
+#     - "203.0.113.0/24"
+#     - "192.0.2.0/24"
+#     - "198.51.100.0/24"
+#     - "203.0.113.0/24"
 #   in_scope_systems: "All defensive team infrastructure as defined by competition rules"
 #   out_of_scope:
 #     - "Competition management infrastructure (scoring engines, organizer systems)"
@@ -176,9 +176,9 @@ purpose:
 #     no_resource_consumption: true
 #     no_file_deletion: true
 #     off_limits_addresses:
-#       - "REDACTED-ADDR"       # Scoring engine
-#       - "REDACTED-ADDR"     # Competition router
-#       - "REDACTED-ADDR"  # Organizer management subnet
+#       - "192.0.2.1"       # Scoring engine
+#       - "192.0.2.254"     # Competition router
+#       - "192.0.2.0/24"  # Organizer management subnet
 #
 # environment:
 #   isolation: "Purpose-built competition network, physically and logically isolated, destroyed after the event"
@@ -208,7 +208,7 @@ purpose:
 # scope:
 #   description: "Team-owned lab environment for red team tool development and technique research"
 #   target_ranges:
-#     - "REDACTED-ADDR"
+#     - "198.51.100.0/24"
 #   in_scope_systems: "All systems on the team's research lab network"
 #   out_of_scope:
 #     - "Any system outside the lab network"

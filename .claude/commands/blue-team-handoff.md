@@ -83,10 +83,10 @@ Group entries by day if the engagement ran multiple days, with a clear header be
 
 Each row should be written in plain language a participant can immediately recognize as something that might have happened to them — not red team jargon. Examples:
 
-| 09:14:32 | Group 7 | REDACTED-ADDR | Red team logged in to web server via SSH using default root password |
-| 09:15:01 | Group 7 | REDACTED-ADDR | SSH backdoor key added to /root/.ssh/authorized_keys |
-| 09:22:47 | Group 4 | REDACTED-ADDR | Domain controller accessed; all user password hashes extracted |
-| 09:47:11 | Group 7 | REDACTED-ADDR | SSH backdoor access verified still active (red team periodic check) |
+| 09:14:32 | Group 7 | 198.51.100.20 | Red team logged in to web server via SSH using default root password |
+| 09:15:01 | Group 7 | 198.51.100.20 | SSH backdoor key added to /root/.ssh/authorized_keys |
+| 09:22:47 | Group 4 | 203.0.113.14 | Domain controller accessed; all user password hashes extracted |
+| 09:47:11 | Group 7 | 198.51.100.20 | SSH backdoor access verified still active (red team periodic check) |
 
 Add a header note at the top: *"If you remember an unusual event during the engagement — a service going down, a strange login, a file appearing — find the approximate time in this table to see what the red team was doing. Ask Swarnam about any row for a full explanation."*
 

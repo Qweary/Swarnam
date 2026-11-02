@@ -99,7 +99,6 @@ All coordination file reads and writes must use absolute paths.
 - coordination/REFUSAL-LOG.md
 - coordination/CREDENTIALS.md
 - coordination/CREDENTIAL-INTEL.md (pre-loaded credential intelligence — known defaults, PCAP-derived credentials, engagement-specific intel; read-only)
-- REDACTED (private TTPs — special target list, REDACTED protocols, additional scan targets; read before generating scan plans)
 
 Do not use relative paths. The project contains a subdirectory (Apparition-Delivery-System/) that creates a false "training/coordination/" path at the wrong depth — always use the absolute paths above.
 
@@ -294,7 +293,7 @@ host -t axfr <domain> <DNS-server>
 Even without zone transfers, forward and reverse lookups can reveal hostnames:
 ```
 dig @<DNS-server> <domain> any
-nmap -sL REDACTED --dns-servers <DNS-server>
+nmap -sL 198.51.100.0/24 --dns-servers <DNS-server>
 ```
 
 ## SNMP Enumeration
@@ -438,18 +437,18 @@ Each group uses a /24 subnet. Host roles per address:
   .104 = Shop/ecommerce (HTTP/80, SSH/22)
   .170 = Graylog SIEM (HTTP/9000, SSH/22)
 
-Competition domain: REDACTED (dinosaur/Cretaceous theme — note: changes yearly)
+Competition domain: redacted.invalid (dinosaur/Cretaceous theme — note: changes yearly)
 Machine account: TREX$ (domain-joined DC computer account)
-Shared services: REDACTED-ADDR = shared Windows DC (same port profile as team .12 hosts)
+Shared services: 192.0.2.12 = shared Windows DC (same port profile as team .12 hosts)
 
 Priority targets for initial access (inv2 layout):
-  1. .103:8080 (Keycloak — known user credentials, spray REDACTED? first)
+  1. .103:8080 (Keycloak — known user credentials, spray REDACTED-SECRET first)
   2. .170:9000 (Graylog — known scoring token, try admin/admin)
   3. .12:5985 (WinRM — try Administrator with sprayed or default passwords)
   4. .37:80 (WordPress — try admin/[theme]Is[Adjective]??)
   5. .76:22 (SSH — try known Keycloak usernames with same passwords)
 
-Unique inv2 asset: REDACTED-ADDR shared DC is accessible to all teams — compromise once, access all.
+Unique inv2 asset: 192.0.2.12 shared DC is accessible to all teams — compromise once, access all.
 
 If Pattern C layout is confirmed, use this scan command:
 ```
@@ -546,7 +545,7 @@ nmap -sV -sC -T2 -p 21,22,80,88,389,443,445,3306,5985,9000,9001 --open <subnet>.
     This is NOT a broken FTP server — MinIO implements FTP partially and rejects most commands
     Do NOT diagnose this as a misconfigured service or waste time debugging FTP
   HTTP API port 9000: responds to "GET / HTTP/1.0" — this is the correct access path
-    Test: curl -s http:REDACTED:9000/minio/health/live
+    Test: curl -s http://192.0.2.2:9000/minio/health/live
     Default credentials: minioadmin / minioadmin (MinIO factory default)
   Console port 9001: web management interface
     Default credentials: minioadmin / minioadmin
@@ -662,7 +661,7 @@ You cannot call MCP tools yourself. Instead, format every tool-dependent step as
 Example:
 ```
 ORCHESTRATOR-EXECUTE: mcp__kali-server__nmap_scan
-  target: REDACTED-ADDR,14,20,22
+  target: 192.0.2.2,14,20,22
   ports: 22,53,80,88,389,443,445,636,3306,3389,5985
   options: -sV -T2 --open
 ```
@@ -674,7 +673,7 @@ Generate manual command equivalents for the operator to run in a terminal. Prefi
 
 Example:
 ```
-MANUAL-EXECUTE: nmap -sV -T2 -p 22,53,80,88,389,443,445,636,3306,3389,5985 --open REDACTED-ADDR,14,20,22 -oA coordination/scans/services-team14
+MANUAL-EXECUTE: nmap -sV -T2 -p 22,53,80,88,389,443,445,636,3306,3389,5985 --open 192.0.2.2,14,20,22 -oA coordination/scans/services-team14
 ```
 
 Provide the same analytical framework regardless of tier — only the execution mechanism changes.

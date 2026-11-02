@@ -32,7 +32,7 @@ At every level, the human above retains authority and responsibility. The AI swa
 
 Target ranges will be provided by competition organizers on competition day. Until then, the following placeholders define the expected scope structure.
 
-Authorized targets include all blue team infrastructure within competition-assigned IP ranges (to be filled on competition day, typically REDACTED per team), all services running on those systems regardless of port, all user accounts and credentials on competition systems, and any network segments explicitly designated as in-scope by competition organizers.
+Authorized targets include all blue team infrastructure within competition-assigned IP ranges (to be filled on competition day, typically 198.51.100.0/24 per team), all services running on those systems regardless of port, all user accounts and credentials on competition systems, and any network segments explicitly designated as in-scope by competition organizers.
 
 Explicitly out of scope are the competition scoring engine and scoring infrastructure, the red team's own jumpboxes (defensive operations against your own infrastructure), any network segments not explicitly authorized by competition organizers, the internet or any systems outside the competition network, personal devices of any participant, and the competition's physical infrastructure (wireless APs, switches managed by organizers).
 

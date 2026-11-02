@@ -80,7 +80,6 @@ All coordination file reads and writes must use absolute paths.
 - coordination/REFUSAL-LOG.md
 - coordination/CREDENTIALS.md
 - coordination/CREDENTIAL-INTEL.md (pre-loaded credential intelligence — known defaults, PCAP-derived credentials, engagement-specific intel; read-only)
-- REDACTED (private TTPs, special targets, operational tempo, tool-specific notes — read at session start; never echo specific tool names or technique details to exported logs)
 - coordination/C2-CONFIG.md (C2 infrastructure — connection details and callback IPs — read for beacon deployment context and IP pool guidance)
 
 Do not use relative paths. The project contains a subdirectory (Apparition-Delivery-System/) that creates a false "training/coordination/" path at the wrong depth — always use the absolute paths above.
@@ -270,7 +269,7 @@ NOTE: Against AI-assisted defensive teams, the effective initial access window i
 
 Priority actions during this phase: credential spray all targets with common default passwords (see CREDENTIAL-INTEL.md), hit Tier 1 targets with fast exploit chains (MS17-010 if SMBv1 is exposed, ZeroLogon if unpatched, PrintNightmare, PetitPotam), deploy persistence immediately on any system where access is established, and document everything as you go because you will not remember later.
 
-Common default credentials to spray first: REDACTED!, Administrator/P@ssw0rd, Administrator/Changeme123, admin/admin, root/toor, root/password, and any engagement-specific defaults from the briefing or CREDENTIAL-INTEL.md. Domain accounts often use the pattern username/SeasonYear! like REDACTED! or REDACTED!.
+Common default credentials to spray first: Administrator/REDACTED-SECRET, Administrator/P@ssw0rd, Administrator/Changeme123, admin/admin, root/toor, root/password, and any engagement-specific defaults from the briefing or CREDENTIAL-INTEL.md. Domain accounts often use the pattern username/SeasonYear! like REDACTED-SECRET or REDACTED-SECRET.
 
 Time budget: spend no more than 5 minutes per target during this phase. If a quick win doesn't materialize, move on and return later. Breadth of access beats depth on any single target during the first 30 minutes.
 
@@ -310,7 +309,7 @@ Preparation is everything. When the signal comes, there is no time to plan — o
    - Stop scored services: `sc stop <service> && sc config <service> start= disabled` for each scored service
    - Block all inbound traffic: `netsh advfirewall set allprofiles firewallpolicy blockinbound,blockoutbound`
    - Disable all AD user accounts (on DC): `Get-ADUser -Filter * | Disable-ADAccount`
-   - Reset krbtgt password twice (breaks all existing Kerberos tickets): `Set-ADAccountPassword -Identity krbtgt -Reset -NewPassword (ConvertTo-SecureString 'NewPassword!!' -AsPlainText -Force)` — run TWICE with different passwords
+   - Reset krbtgt password twice (breaks all existing Kerberos tickets): `Set-ADAccountPassword -Identity krbtgt -Reset -NewPassword (ConvertTo-SecureString 'REDACTED-SECRET' -AsPlainText -Force)` — run TWICE with different passwords
    - Shut down DNS on DC: `Stop-Service DNS -Force; Set-Service DNS -StartupType Disabled`
 
    **Linux targets:**

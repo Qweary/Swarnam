@@ -94,8 +94,8 @@ Dispatch **3–6 agents per batch.** Not thirty. Reasons, in order of how much t
 
 ## 4. Phase 1 recipe — the opening 30 minutes
 
-The engagement principle is speed first, and the pre-staged plan in
-`REDACTED` already assumes a known topology. So:
+The engagement principle is speed first, and a pre-staged plan (kept outside this
+repository) may already assume a known topology. So:
 
 1. **Confirm or refute the prior-event topology first** — one agent, cheap, decisive.
    Expected per team: the host-role layout recorded for the prior event in

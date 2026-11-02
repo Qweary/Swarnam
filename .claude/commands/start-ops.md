@@ -150,7 +150,7 @@ return nothing useful.
    `ssh jumpbox 'for t in nmap netexec hydra impacket-secretsdump evil-winrm smbclient ldapsearch gobuster sqlmap; do printf "%-24s " $t; command -v $t >/dev/null 2>&1 && echo OK || echo MISSING; done'`
    A MISSING tool means every recommendation depending on it must be delivered as a paste block.
 3. Push the credential wordlists, which live on the laptop:
-   `scp REDACTED jumpbox:/tmp/` then move them into
+   `scp /usr/share/wordlists/wrccdc/*.txt jumpbox:/tmp/` then move them into
    `/usr/share/wordlists/wrccdc/` on the jump box.
 4. If the transport does not come up, **declare paste mode** in the session brief: agents emit
    command blocks, the operator runs them on the jump box console and pastes results back. This is
@@ -178,20 +178,20 @@ Generate the engagement-specific password wordlist at `/tmp/engagement-wordlist.
 
 ```bash
 cat > /tmp/engagement-wordlist.txt << 'WORDLIST'
-REDACTED!
+REDACTED-SECRET
 P@ssw0rd
 P@ssw0rd!
 Changeme123
-Changeme123!
+REDACTED-SECRET
 Password123
-Password123!
-REDACTED!
-REDACTED!
-REDACTED!
-REDACTED!
-REDACTED!
-REDACTED!
-REDACTED
+REDACTED-SECRET
+REDACTED-SECRET
+REDACTED-SECRET
+REDACTED-SECRET
+REDACTED-SECRET
+REDACTED-SECRET
+REDACTED-SECRET
+REDACTED-SECRET
 Passw0rd!
 !@#$%^&*
 Toor
@@ -211,7 +211,7 @@ Ask the operator if they have additional engagement-specific passwords to add (o
 
 Check if `coordination/CREDENTIAL-INTEL.md` exists. If it does, briefly summarize its contents for the operator: how many per-event credential sets are loaded, whether the operator-added entries section has content, and the total credential count. Ask the operator if they have additional intelligence to add — event-specific passwords from briefings, passwords shared by other red team members, or custom wordlist entries. Any additions should go in the "Operator-Added Entries" section.
 
-If `coordination/CREDENTIAL-INTEL.md` does not exist, create it from the template (see coordination/CREDENTIAL-INTEL.md in the repository). Inform the operator: "CREDENTIAL-INTEL.md has been initialized with common default credentials and historical exercise data. Review and supplement it with any engagement-specific intelligence before running /attack-plan."
+If `coordination/CREDENTIAL-INTEL.md` does not exist, create it by copying the tracked headings-only template `coordination/CREDENTIAL-INTEL.md.template`. Inform the operator: "CREDENTIAL-INTEL.md has been created from the headings-only template. It is git-ignored and filled locally: add any engagement-specific intelligence before running /attack-plan."
 
 **Note:** This file is distinct from `coordination/CREDENTIALS.md`, which tracks credentials harvested during the operation. CREDENTIAL-INTEL.md holds pre-loaded intelligence that exists before the operation begins.
 

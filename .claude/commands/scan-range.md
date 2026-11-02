@@ -106,8 +106,8 @@ Based on the scan results, recommend immediate follow-up actions. For Tier 1 tar
 ## Example Invocations
 
 ```
-/scan-range REDACTED-ADDR
-/scan-range REDACTED-ADDR --quick
-/scan-range REDACTED-ADDR --full
-/scan-range REDACTED-ADDR --stealth
+/scan-range 198.51.100.0/24
+/scan-range 198.51.100.0/24 --quick
+/scan-range 198.51.100.5 --full
+/scan-range 198.51.100.0/24 --stealth
 ```

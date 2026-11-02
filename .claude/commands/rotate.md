@@ -40,7 +40,7 @@ Log the rotation decision to coordination/DECISION-LOG.md.
 ## Example Invocations
 
 ```
-/rotate REDACTED-ADDR
-/rotate REDACTED-ADDR --technique "scheduled task removed"
-/rotate REDACTED-ADDR --technique "password changed, SSH key removed"
+/rotate 198.51.100.5
+/rotate 198.51.100.5 --technique "scheduled task removed"
+/rotate 192.0.2.10 --technique "password changed, SSH key removed"
 ```

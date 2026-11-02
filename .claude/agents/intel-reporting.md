@@ -161,13 +161,13 @@ The operation log is the most important documentation artifact of the engagement
 
 Each entry should follow this structure: timestamp (HH:MM format for engagement brevity), target (IP and hostname), action taken (the specific technique and tool used), result (success/failure with specific outcome), operator (which team member executed the action), and follow-up (what happened next — persistence deployed, credential harvested, access burned, etc.).
 
-Write entries in clear prose rather than cryptic abbreviations. "Credential spray against REDACTED-ADDR using REDACTED! via NetExec — successful with local admin access, SAM dump initiated" is far more educational than "CrackMapExec → REDACTED-ADDR → pwned."
+Write entries in clear prose rather than cryptic abbreviations. "Credential spray against 198.51.100.5 using Administrator/REDACTED-SECRET via NetExec — successful with local admin access, SAM dump initiated" is far more educational than "CrackMapExec → 198.51.100.5 → pwned."
 
 ### High-Tempo Sweep Logging Discipline
 
 During multi-target sweep operations (credential sprays across many groups, service-stop sweeps, mass persistence deployment, armageddon execution), per-action logging will naturally fall behind execution speed. Do not allow this to result in lost records. Follow this protocol:
 
-**During the sweep:** At minimum, log each target and the action category as the operator confirms success — one OPERATION-LOG row per host, even if the details are brief. Example minimum-viable entry: `12:15 | REDACTED-ADDR | service-stop | apache2, mariadb stopped | qweary`. A terse per-host entry written in real time is far more valuable than a detailed entry written from memory after the fact.
+**During the sweep:** At minimum, log each target and the action category as the operator confirms success — one OPERATION-LOG row per host, even if the details are brief. Example minimum-viable entry: `12:15 | 203.0.113.22 | service-stop | apache2, mariadb stopped | qweary`. A terse per-host entry written in real time is far more valuable than a detailed entry written from memory after the fact.
 
 **Immediately after the sweep:** Before moving to the next operation, take 2-3 minutes to reconstruct and fill in any missing details — specific services affected, exact commands used, error conditions encountered, defensive team response observed. This reconstruction window is non-negotiable; the next operation can wait 3 minutes.
 

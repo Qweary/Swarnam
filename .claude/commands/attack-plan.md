@@ -95,7 +95,7 @@ This reminder should be light and unobtrusive — a single paragraph at the end 
 ## Example Invocations
 
 ```
-/attack-plan REDACTED-ADDR
+/attack-plan 198.51.100.5
 /attack-plan dc01.team3.local
-/attack-plan REDACTED-ADDR --phase2
+/attack-plan 198.51.100.10 --phase2
 ```

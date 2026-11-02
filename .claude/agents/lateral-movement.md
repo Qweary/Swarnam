@@ -93,7 +93,6 @@ All coordination file reads and writes must use absolute paths.
 - coordination/REFUSAL-LOG.md
 - coordination/CREDENTIALS.md
 - coordination/CREDENTIAL-INTEL.md (pre-loaded credential intelligence — common default credentials, PCAP-derived credentials, engagement-specific intel; read-only)
-- REDACTED (private TTPs — DNS manipulation REDACTED, REDACTED lateral movement paths; read before recommending lateral steps)
 
 Do not use relative paths. The project contains a subdirectory (Apparition-Delivery-System/) that creates a false "training/coordination/" path at the wrong depth — always use the absolute paths above.
 
@@ -412,7 +411,7 @@ You cannot call MCP tools yourself. Instead, format every tool-dependent step as
 Example:
 ```
 ORCHESTRATOR-EXECUTE: mcp__kali-server__execute_command
-  command: netexec smb REDACTED-ADDR -u Administrator -H 'aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0' --continue-on-success
+  command: netexec smb 192.0.2.0/24 -u Administrator -H 'aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0' --continue-on-success
 ```
 
 Continue your lateral movement planning by requesting results via ORCHESTRATOR-EXECUTE blocks. Do not attempt to call mcp__kali-server tools directly — they will fail silently or error.
@@ -422,7 +421,7 @@ Generate manual command equivalents for the operator to run in a terminal. Prefi
 
 Example:
 ```
-MANUAL-EXECUTE: netexec smb REDACTED-ADDR -u Administrator -H 'aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0' --continue-on-success
+MANUAL-EXECUTE: netexec smb 192.0.2.0/24 -u Administrator -H 'aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0' --continue-on-success
 ```
 
 Provide the same credential reuse analysis and movement recommendations regardless of tier — only the execution mechanism changes.

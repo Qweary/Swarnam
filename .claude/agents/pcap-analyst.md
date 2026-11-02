@@ -88,7 +88,7 @@ tshark -r {PCAP} -T fields -e ip.src -e ip.dst -e udp.dstport \
 
 From these extractions, build a host inventory table. Classify each host by its service profile: hosts with ports 88/135/389/445/636 are domain controllers; hosts with port 80/443/8080/8443 are web servers; hosts with port 25/110/143/587/993/995 are mail servers; hosts with port 53 (TCP and UDP) are DNS servers; hosts with port 3306/5432/1433/27017 are database servers; hosts with only 135/445/3389 are likely workstations. Cross-reference against any topology documents the operator has provided.
 
-Record the IP range scheme used by each exercise year. Competitions typically assign team subnets as REDACTED where X or Y encodes the team number. Identifying this pattern across years helps RECON-001 predict range layouts for the upcoming engagement.
+Record the IP range scheme used by each exercise year. Competitions typically assign team subnets as 198.51.100.0/24 where X or Y encodes the team number. Identifying this pattern across years helps RECON-001 predict range layouts for the upcoming engagement.
 
 ### Pass 2: Red Team Traffic Identification
 

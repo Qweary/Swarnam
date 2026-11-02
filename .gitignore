@@ -31,3 +31,11 @@ SCREENSHOT-COMMANDS.md
 /coordination/reports/inv2/
 /archive/*
 !/archive/COMPETITION-AUTHORIZATION.md
+
+# Engagement wordlists stay local (see coordination/wordlists/README.md)
+coordination/wordlists/*.txt
+
+# Live credential files are filled locally per engagement and never tracked.
+# Each coordination directory keeps tracked *.template copies.
+**/coordination/CREDENTIAL*
+!**/coordination/CREDENTIAL*.template

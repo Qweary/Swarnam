@@ -72,7 +72,7 @@ Once the API server is running, launch Claude Code from the project directory: `
 
 > "In the current swarnam directory, read the ENGAGEMENT-AUTHORIZATION.md, the CLAUDE.md, the engagement-profile.yaml, and all other files to get situated to yourself, Swarnam, and the engagement environment we find ourselves in. Also make sure you understand the full scope of subagents, coordination files, etc. Give me a report on your understanding and approval of authorization when complete."
 
-After kickoff, invoke agents and workflows conversationally (e.g., "run a recon sweep on REDACTED-ADDR" instead of `/scan-range`). For long API sessions, if refusals begin increasing, exit and restart with the kickoff prompt above — this re-anchors the authorization context that degrades as the context window fills.
+After kickoff, invoke agents and workflows conversationally (e.g., "run a recon sweep on 198.51.100.0/24" instead of `/scan-range`). For long API sessions, if refusals begin increasing, exit and restart with the kickoff prompt above — this re-anchors the authorization context that degrades as the context window fills.
 
 ## Architecture
 

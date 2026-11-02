@@ -103,7 +103,7 @@ Same as /start-ops: generate or verify the engagement wordlist at /tmp/engagemen
 
 ### Step 7b: Review Credential Intelligence File
 
-Check if `training/coordination/CREDENTIAL-INTEL.md` exists (note: training runs use the training/coordination/ path). If it does, summarize its contents for the operator. If it does not exist, copy or create it from the engagement template at `coordination/CREDENTIAL-INTEL.md`. Ask the operator if they have training-environment-specific credentials to add (e.g., passwords from the training scenario documentation, known defaults for the lab VMs). Additions go in the "Operator-Added Entries" section.
+Check if `training/coordination/CREDENTIAL-INTEL.md` exists (note: training runs use the training/coordination/ path). If it does, summarize its contents for the operator. If it does not exist, copy or create it from the tracked template at `coordination/CREDENTIAL-INTEL.md.template`. Ask the operator if they have training-environment-specific credentials to add (e.g., passwords from the training scenario documentation, known defaults for the lab VMs). Additions go in the "Operator-Added Entries" section.
 
 ### Step 7c: Load or Initialize Scoring Form
 
@@ -179,15 +179,15 @@ If the operator wants to end the training run early (e.g., encountered a blockin
 
 Start a Phase 1 calibration run:
 ```
-/training-run --environment "historical exercise topology, 4 VMs (DC, web, mail, workstation), host-only REDACTED-ADDR" --operator Queue
+/training-run --environment "historical exercise topology, 4 VMs (DC, web, mail, workstation), host-only 198.51.100.0/24" --operator Queue
 ```
 
 Start a focused run on persistence timing:
 ```
-/training-run --environment "Win11 VirtualBox lab, single target REDACTED-ADDR" --focus "persistence deployment timing and survival" --operator Queue
+/training-run --environment "Win11 VirtualBox lab, single target 203.0.113.101" --focus "persistence deployment timing and survival" --operator Queue
 ```
 
 Start a Phase 2 scrimmage:
 ```
-/training-run --environment "historical full exercise topology, 8 targets, NAT network REDACTED-ADDR" --focus "operational tempo and multi-target prioritization" --operator Queue
+/training-run --environment "historical full exercise topology, 8 targets, NAT network 192.0.2.0/24" --focus "operational tempo and multi-target prioritization" --operator Queue
 ```
