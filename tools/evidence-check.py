@@ -213,7 +213,7 @@ _HDR_FIRST = b"# ev-v1 out header"
 _ID_LIST = r"(?:E\d{6,}-\d{8}T\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})(?:,(?:E\d{6,}-\d{8}T\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26}))*"
 _UTC = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z"
 _TDESC = r"(?:t\d{1,4}\.\d{1,3}|\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?|-)=(?:t\d{1,4}|team\?)"
-# the outward header is rendered from a per-key grammar over the keys ev_build._header
+# The outward header is rendered from a per-key grammar over the keys ev_build._header
 # writes. A key with no grammar, or a value outside its key's grammar, leaves as <MASKED>
 # (the line itself stays, so attest line numbers still hold). `cmd` is re-rendered.
 HEADER_GRAMMAR = {

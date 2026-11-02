@@ -425,7 +425,7 @@ _BASIS_KEYS = {"out": lambda v: isinstance(v, str) and bool(re.match(r"^out/[^/\
                "excerpt_hmac": lambda v: v is not None and _is_hex_or_null(v)}
 _is_batch_id = lambda v: isinstance(v, str) and bool(BATCH_ID_RE.match(v))
 
-# B-closed schema: EVERY key of every kind, with its grammar. validate() refuses a record that
+# Closed schema: EVERY key of every kind, with its grammar. validate() refuses a record that
 # carries a key not declared for its kind (record-invalid -> spill), so a reader never sees a
 # field no grammar has checked. Chain fields are declared once, in _CHAIN_GRAMMAR.
 _ANY_KIND_KEYS = {"log_faults": _is_tokens}     # finalize-failed may be added to any kind
@@ -1182,7 +1182,7 @@ def attest_preflight(evdir, ref, claim, lines, require_tty=True):
 
 # ─────────────────────────────── CLI ──────────────────────────────────────
 
-# the kinds this CLI may append, as a POSITIVE list: only kinds that have no
+# The kinds this CLI may append, as a POSITIVE list: only kinds that have no
 # dedicated writer. Every other kind has one and is refused here, whatever its fields:
 # action (ev / ev-commit), capture (ev-shot), bind (finding-pack), attest (the attest
 # subcommand), clock (the clock subcommand), observation (reserved, no writer yet) and

@@ -781,7 +781,7 @@ def t_header_injection():
 
 
 def t_header_grammar():
-    """the outward header keeps a value only where its key has a grammar and the value
+    """The outward header keeps a value only where its key has a grammar and the value
     matches; caller fields outside it never leave. Record time refuses non-label agent/operator."""
     sys.path.insert(0, TESTS)
     import test_gate as G
@@ -803,7 +803,7 @@ def t_header_grammar():
     rc2, _, _ = run_ev(d, ["-a", "verify", "-g", "fixture-agent"], "echo fixture", env={"EV_OPERATOR": "fixture-op"})
     r2 = ledger(d)[-1]
     d2 = open(os.path.join(d, r2["out"]["path"]), "rb").read()
-    check("a placeholder in -g, EV_OPERATOR or a caller --fault is refused at record time (fault, not recorded) and appears 0 "
+    check("caller labels: a placeholder in -g, EV_OPERATOR or a caller --fault is refused at record time (fault, not recorded) and appears 0 "
           "times in either derivative; the command still ran (control: plain labels are recorded and survive)",
           rc == 0 and r.get("agent") is None and r.get("operator") is None
           and {"bad-agent-label", "bad-operator-label"} <= set(r.get("log_faults") or [])
@@ -833,7 +833,7 @@ def t_header_grammar():
     keys = [l[2:].split(b": ", 1)[0].decode() for l in hdr.split(b"\n")[1:-2]]
     missing = [k for k in keys if k != "cmd" and k not in g.HEADER_GRAMMAR]
     planted_keys = keys + ["planted"]
-    check("static: every header key ev_build writes (%d) has an outward grammar, missing=%s "
+    check("header grammar static: every header key ev_build writes (%d) has an outward grammar, missing=%s "
           "(control: a planted key is reported)" % (len(keys), missing),
           not missing and len(keys) >= 14,
           [k for k in planted_keys if k != "cmd" and k not in g.HEADER_GRAMMAR] == ["planted"], str(keys))
@@ -1027,7 +1027,7 @@ def t_cli_kinds():
           "(control: a void -> OK)",
           all(h[0] != 0 and "kind-not-writable-via-cli" in h[1] for h in hand) and n1 == n0,
           ok2[0] == 0 and ok2[1].startswith("OK"), str(hand))
-    # a kind with a dedicated writer is refused whatever it carries. Before the cure a
+    # A kind with a dedicated writer is refused whatever it carries. Before the cure a
     # capture claiming an authenticated view and a bind carrying a verbatim flag were accepted.
     n2 = len(ledger(d))
     forged = [cli({"kind": "capture", "parent": None, "ts": evlog.utc_now(), "team": 1, "host": "ALPHA",
@@ -1048,7 +1048,7 @@ def t_cli_kinds():
 
 
 def t_batch_id_writer_only():
-    """extension: batch_id is assigned only by append(batch=True). The gate groups binds,
+    """batch_id is assigned only by append(batch=True). The gate groups binds,
     and finding-pack expands B... refs, by it, so a caller-supplied one forges membership."""
     d = newdir()
     first = evlog.append([act(), act(team=2)], evdir=d, batch=True)
@@ -1059,7 +1059,7 @@ def t_batch_id_writer_only():
                                          "ts": evlog.utc_now(), "batch_id": other}).encode(), stdout=subprocess.PIPE)
     members = [r for r in ledger(d) if r.get("batch_id") == other]
     plain = evlog.append([act()], evdir=d)
-    check("a caller record carrying another batch's batch_id is refused (caller-set-chain-field), in process "
+    check("batch_id: a caller record carrying another batch's batch_id is refused (caller-set-chain-field), in process "
           "and through the CLI; the batch keeps its 2 members (control: the same record without it -> ledger)",
           forged.status == "spill" and "caller-set-chain-field:batch_id" in (spill(d)[-2].get("invalid_reason") or "")
           and p.returncode != 0 and len(members) == 2,
