@@ -288,6 +288,8 @@ C 'nmap -sV 192.0.2.20 =(cat hosts)'               2   # zsh =(...) process subs
 C 'nmap -sV 192.0.2.20 --script-args=a=b'          0   # control: = with no (
 C '(nmap -sV 192.0.2.20)'                          0   # control: subshell paren at word start
 C "nmap -sV 192.0.2.20 scan(e:'reply=(h)':)"       2   # parenthesised suffix (glob qualifier)
+C 'nmap -sV 192.0.2.20 scan(N)'                    2   # qualifier with no `=(` inside: its own arm
+C "nmap -sV 192.0.2.20 scan(e:'true':)"            2   # code-running qualifier with no `=(` inside
 C 'nmap -sV 192.0.2.20 -oN scan.out'               0   # control: same word, no suffix
 
 echo; echo "## address literals are read from quote-removed words"
