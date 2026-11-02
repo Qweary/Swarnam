@@ -688,6 +688,21 @@ def t_outward_address_runs():
           "%s | %s | %s" % (outs, goods, derived[-80:]))
 
 
+def t_target_unreadable():
+    """An address word glued to expansion syntax: the record is team:null, result unknown, and
+    carries the fault target-unreadable (the command still runs)."""
+    d = newdir()
+    rc, _, _ = run_ev(d, ["-a", "verify", "-t", "1"], "echo 192.0.2.1${FIXTURE_UNSET}0")
+    r = ledger(d)[-1] if ledger(d) else spill(d)[-1]
+    rc2, _, _ = run_ev(d, ["-a", "verify"], "echo 192.0.2.10")
+    r2 = ledger(d)[-1]
+    check("target word with an address run glued to an expansion -> team null, result unknown, fault "
+          "target-unreadable, the -t hint not applied (control: the canonical literal -> team 1, no fault)",
+          rc == 0 and (r.get("target") or {}).get("team") is None and r.get("result") == "unknown"
+          and "target-unreadable" in (r.get("log_faults") or []),
+          rc2 == 0 and r2["target"]["team"] == 1 and not r2.get("log_faults"), "%s | %s" % (r, r2))
+
+
 # ───────────────────────────── team hint ─────────────────────────────
 
 def _commit_inproc(d, cmd, output, team_hint, claim="root_access"):
@@ -1433,7 +1448,7 @@ EXPECTED_CHECKS = {
     "t_append_verify_and_tamper": 4, "t_chain_fields_and_claim_null": 4, "t_tail_invalid": 1,
     "t_symlink": 2, "t_lock_timeout": 1, "t_reconcile": 3, "t_single_impl": 2, "t_concurrency": 2,
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
-    "t_outward_default_deny": 9, "t_outward_shell_options": 1, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1, "t_header_grammar": 3,
+    "t_outward_default_deny": 9, "t_outward_shell_options": 1, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_target_unreadable": 1, "t_header_injection": 1, "t_header_grammar": 3,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
     "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_closed_schema": 1, "t_closed_schema_static": 1, "t_attest": 2, "t_evshot": 9, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
@@ -1501,6 +1516,7 @@ def main():
         guarded(t_outward_address_runs)
         guarded(t_team_and_secrets)
         guarded(t_team_hint)
+        guarded(t_target_unreadable)
         guarded(t_header_injection)
         guarded(t_header_grammar)
         guarded(t_utc_and_clock)

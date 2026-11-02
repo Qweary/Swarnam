@@ -509,6 +509,18 @@ def extract_targets(segments, bmap):
     return addrs, cidrs
 
 
+# Shell expansion and glob syntax (closed: bash's own metacharacters). A word that holds an
+# address run AND any of these may expand to a different address than the text shows.
+_EXPANSION_CHARS = frozenset("$`{}*?[]~")
+
+
+def targets_unreadable(segments):
+    """True when any argument word mixes an address run with expansion syntax: the target the
+    command reaches cannot be read from its text (record team:null, fault target-unreadable)."""
+    return any(IPV4_TOKEN_RE.search(a) and _EXPANSION_CHARS.intersection(a)
+               for argv in segments for a in argv[1:])
+
+
 def in_target_set(addr, addrs, cidrs):
     if addr in addrs:
         return True
@@ -975,6 +987,9 @@ def commit(args):
     if not mr.masked:
         faults.append("cmd-unmasked")
     addrs, cidrs = extract_targets(mr.segments, bmap)
+    unreadable = targets_unreadable(mr.segments)
+    if unreadable:
+        faults.append("target-unreadable")
     raw = _read_pending(evdir, os.path.basename(args.pending)) if args.pending else None
     if raw is None:
         faults.append("output-not-captured")
@@ -1035,7 +1050,9 @@ def commit(args):
             team = hits.pop() if len(hits) == 1 else None
         conflict = False
         from_hint = False
-        if hint_team is not None:
+        if unreadable:
+            team = host = ip_ref = None         # the text does not show what the command reached
+        elif hint_team is not None:
             if team is None:
                 team = hint_team
                 from_hint = True             # a hint is never a derivation

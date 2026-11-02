@@ -415,6 +415,8 @@ class Consumer(object):
         mr = ev_build.mask_command(CRED_REF_RE.sub("CRED-REF", cmd), None)
         if len(mr.segments) != 1 or mr.compound:
             return "unknown", None, "command is not one simple command"
+        if ev_build.targets_unreadable(mr.segments):
+            return "unknown", None, "an address word mixes with expansion syntax; the target is unreadable"
         addrs, cidrs = ev_build.extract_targets(mr.segments, None)
         addr = (rec.get("target") or {}).get("addr")
         if not isinstance(addr, str):
