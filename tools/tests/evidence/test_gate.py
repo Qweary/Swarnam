@@ -1083,6 +1083,41 @@ def t_parity_and_static():
        not found, bool(pat.search("x = evlog.line_hash(b)")), str(found))
 
 
+_CMD_CONSTS = ("cmd", "cmd_text", b"# cmd: ", "# cmd: ")
+
+
+def _cmd_readers(src):
+    """names of the functions in `src` that touch the local command text
+    (the header's `cmd` field or a record's `cmd_text`), found by AST."""
+    import ast
+    found = set()
+
+    def walk(node, fn):
+        for ch in ast.iter_child_nodes(node):
+            name = ch.name if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)) else fn
+            if isinstance(ch, ast.Constant) and ch.value in _CMD_CONSTS:
+                found.add(fn or "<module>")
+            walk(ch, name)
+    walk(ast.parse(src), None)
+    return found
+
+
+def t_outward_writers_static():
+    """the local record's cmd keeps undeclared non-key=value values, which is
+    only safe if no outward writer reads it. finding-pack may read it nowhere; the
+    gate only in outward_header / outward_command (which render it) and rederive
+    (which never writes it out)."""
+    pack_src = open(os.path.join(TOOLS, "finding-pack.py")).read()
+    gate_src = open(os.path.join(TOOLS, "evidence-check.py")).read()
+    pr, gr = _cmd_readers(pack_src), _cmd_readers(gate_src)
+    allowed = {"outward_header", "outward_command", "rederive"}
+    planted = _cmd_readers(pack_src + "\n\ndef planted_note(hdr):\n    return hdr.get(\"cmd\")\n")
+    ck("no outward writer reads the local command text: finding-pack readers %s, gate readers outside "
+       "{outward_header, outward_command, rederive} %s (control: a planted direct read is found)"
+       % (sorted(pr), sorted(gr - allowed)), not pr and not (gr - allowed) and "outward_header" in gr,
+       planted == {"planted_note"}, str((pr, gr)))
+
+
 def run_all(test_module, guarded=None):
     global T
     T = test_module
@@ -1098,4 +1133,5 @@ def run_all(test_module, guarded=None):
     g(t_n32_default_masked)
     g(t_alias_and_errors)
     g(t_mutation)
+    g(t_outward_writers_static)
     g(t_parity_and_static)
