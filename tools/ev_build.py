@@ -442,6 +442,8 @@ def load_box_map(evdir, profile_path):
                 return None, "box-map-bad-team"
             teams.append((ipaddress.IPv4Network(t["cidr"], strict=True), team))
         octets = {str(k): str(v)[:32] for k, v in (src.get("host_octets") or {}).items()}
+        if not all(evlog.LABEL_RE.match(v) for v in octets.values()):
+            return None, "box-map-bad-host"     # a host label outside the record grammar
         return {"teams": teams, "host_octets": octets,
                 "jump_hosts": tuple(src.get("jump_hosts") or ("jumpbox",)),
                 "jump_addrs": frozenset(src.get("jump_addrs") or ())}, None

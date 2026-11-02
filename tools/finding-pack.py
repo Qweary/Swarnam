@@ -309,6 +309,8 @@ def discard(evdir, stage):
 
 def pack(args):
     F = args.finding
+    if args.operator is not None and not evlog.LABEL_RE.match(args.operator):
+        raise Refused("--operator must match %s (it is written into the bind record)" % evlog.LABEL_RE.pattern)
     if not evlog.FINDING_RE.match(F):
         raise Refused("finding id must match ^F\\d{2,3}$")
     claims = frozenset(args.claim or [])
@@ -355,7 +357,7 @@ def pack(args):
         now = evlog.utc_now()
         binds = [{"kind": "bind", "finding": F, "claim": cl, "refs": bound_ids,
                   "affected_teams": sorted(teams), "ts": now, "verbatim": sorted(verbatim),
-                  "operator": evlog.sanitize(args.operator, 64) if args.operator else None}
+                  "operator": args.operator or None}
                  for cl in sorted(claims)]
         res = evlog.append(binds, evdir=evdir, batch=True)
         if res.status != "ledger":

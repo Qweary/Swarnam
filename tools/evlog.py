@@ -51,6 +51,7 @@ import errno
 import fcntl
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -345,37 +346,146 @@ _is_refs = lambda v: isinstance(v, list) and len(v) > 0 and all(is_ref_id(x) for
 _is_str_or_null = lambda v: v is None or isinstance(v, str)
 _is_hex_or_null = lambda v: v is None or (isinstance(v, str) and bool(HEX64_RE.match(v)))
 
+# Closed-schema grammars (every key of every kind has one; an undeclared key is invalid).
+LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")          # agent / operator / host / source labels
+_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_:.-]{0,63}$")    # fault and reason tokens the code mints
+_PARSER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}@[0-9]{1,4}$")
+_TEXT_RE = re.compile(r"^[^\x00-\x1f\x7f-\x9f\u2028\u2029]*$")
+_is_label = lambda v: isinstance(v, str) and bool(LABEL_RE.match(v))
+_is_label_or_null = lambda v: v is None or _is_label(v)
+_is_bool = lambda v: isinstance(v, bool)
+_is_tokens = lambda v: isinstance(v, list) and all(isinstance(x, str) and _TOKEN_RE.match(x) for x in v)
+_is_labels = lambda v: isinstance(v, list) and all(_is_label(x) for x in v)
+
+
+def _is_text(cap, nullable=True):
+    return lambda v: (nullable and v is None) or (isinstance(v, str) and len(v) <= cap and bool(_TEXT_RE.match(v)))
+
+
+def _is_addr_or_net(v):
+    """A canonical IPv4 address or IPv4 network, spelled exactly as ipaddress spells it."""
+    if v is None:
+        return True
+    if not isinstance(v, str):
+        return False
+    try:
+        return str(ipaddress.ip_network(v, strict=True)) == v or str(ipaddress.IPv4Address(v)) == v
+    except ValueError:
+        return False
+
+
+_TARGET_KEYS = {"team": _is_team, "host": _is_label_or_null, "ip_ref": lambda v: v is None or (
+    isinstance(v, str) and bool(re.match(r"^t[0-9]{1,4}\.[0-9]{1,3}$", v))), "addr": _is_addr_or_net,
+    "service": _is_label_or_null}
+
+
+def _closed(v, grammar):
+    """True when dict `v` has only keys declared in `grammar` and each value matches its grammar."""
+    return isinstance(v, dict) and all(k in grammar and grammar[k](x) for k, x in v.items())
+
 
 def _check_target(v):
-    if not isinstance(v, dict):
-        return False
-    if "team" not in v or not _is_team(v["team"]):
-        return False
-    for k in ("host", "ip_ref", "addr", "service"):
-        if k in v and not _is_str_or_null(v[k]):
-            return False
-    return True
+    return isinstance(v, dict) and "team" in v and _closed(v, _TARGET_KEYS)
+
+
+_OUT_KEYS = {"path": lambda v: isinstance(v, str) and bool(re.match(r"^out/[^/\x00]+$", v)),
+             "sha256": _is_hex_or_null, "bytes": _is_int,
+             "lines": lambda v: v is None or (isinstance(v, str) and bool(LINES_RE.match(v))),
+             "excerpt_hmac": _is_hex_or_null, "contains_secrets": _is_bool, "cmd_masked": _is_bool,
+             "truncated": _is_bool}
 
 
 def _check_out(v):
     if v is None:
         return True
-    if not isinstance(v, dict):
-        return False
-    if not _is_str(v.get("path")) or not _is_hex_or_null(v.get("sha256")):
-        return False
-    if "bytes" in v and not _is_int(v["bytes"]):
-        return False
-    if "lines" in v and v["lines"] is not None and not (isinstance(v["lines"], str) and LINES_RE.match(v["lines"])):
-        return False
-    for b in ("contains_secrets", "cmd_masked", "truncated"):
-        if b in v and not isinstance(v[b], bool):
-            return False
-    return True
+    return isinstance(v, dict) and "path" in v and "sha256" in v and _closed(v, _OUT_KEYS)
+
+
+_C2_TASK_KEYS = {k: _is_text(256) for k in C2_TASK_FIELDS}
 
 
 def _check_c2(v):
-    return isinstance(v, dict) and all(k in v for k in C2_TASK_FIELDS)
+    return isinstance(v, dict) and all(k in v for k in C2_TASK_FIELDS) and _closed(v, _C2_TASK_KEYS)
+
+
+_IMG_KEYS = {
+    "path": lambda v: isinstance(v, str) and bool(re.match(r"^img/[^/\x00]+$", v)),
+    "sha256": _is_hex_or_null, "bytes": _is_int,
+    "phash": lambda v: v is None or (isinstance(v, str) and bool(re.match(r"^[0-9a-f]{16}$", v))),
+    "mode": lambda v: v in IMG_MODES, "shows": lambda v: v in IMG_SHOWS,
+    "session_ref": lambda v: v is None or is_ref_id(v),
+    "url": lambda v: v is None or (isinstance(v, str) and len(v) <= 512 and bool(re.match(r"^\S+$", v))),
+    "final_url": lambda v: v is None or (isinstance(v, str) and len(v) <= 512 and bool(re.match(r"^\S+$", v))),
+    "http_status": lambda v: v is None or _is_int(v), "title": _is_text(256),
+    "source_mtime_utc": _is_utc_or_null, "render": _is_bool,
+    "render_of": lambda v: v is None or is_ref_id(v),
+}
+_BASIS_KEYS = {"out": lambda v: isinstance(v, str) and bool(re.match(r"^out/[^/\x00]+$", v)),
+               "lines": lambda v: isinstance(v, str) and bool(LINES_RE.match(v)),
+               "excerpt_hmac": lambda v: v is not None and _is_hex_or_null(v)}
+_is_batch_id = lambda v: isinstance(v, str) and bool(BATCH_ID_RE.match(v))
+
+# B-closed schema: EVERY key of every kind, with its grammar. validate() refuses a record that
+# carries a key not declared for its kind (record-invalid -> spill), so a reader never sees a
+# field no grammar has checked. Chain fields are declared once, in _CHAIN_GRAMMAR.
+_ANY_KIND_KEYS = {"log_faults": _is_tokens}     # finalize-failed may be added to any kind
+_KIND_KEYS = {
+    "action": {
+        "action_class": lambda v: v in ACTION_CLASSES, "ts_start": _is_utc, "ts_end": _is_utc_or_null,
+        "operator": _is_label_or_null, "agent": _is_label_or_null, "target": _check_target,
+        "result": lambda v: v in RESULTS, "indicator": lambda v: v is None or v in INDICATORS,
+        "claim": _is_claim_or_null, "rc": lambda v: v is None or _is_int(v),
+        "cmd_ref": _is_label, "cmd_hmac": _is_hex_or_null,
+        "parser": lambda v: v is None or (isinstance(v, str) and bool(_PARSER_ID_RE.match(v))),
+        "out": _check_out, "tags": _is_labels, "interrupted": _is_bool, "team_hint_conflict": _is_bool,
+        "team_source": lambda v: v == "hint", "provenance": lambda v: v == "c2-implant-reported",
+        "c2": _check_c2,
+    },
+    "capture": {"parent": lambda v: v is None or is_ref_id(v), "ts": _is_utc, "team": _is_team,
+                "host": _is_label_or_null, "img": lambda v: isinstance(v, dict) and _closed(v, _IMG_KEYS)},
+    "bind": {"finding": lambda v: isinstance(v, str) and bool(FINDING_RE.match(v)), "refs": _is_refs,
+             "ts": _is_utc, "claim": _is_claim_or_null,
+             "verbatim": lambda v: isinstance(v, list) and all(isinstance(x, str) and is_ref_id(x) for x in v),
+             "affected_teams": lambda v: isinstance(v, list) and all(_is_int(x) for x in v),
+             "operator": _is_label_or_null},
+    "attest": {"ref": lambda v: is_ref_id(v), "result": lambda v: v == "success",
+               "claim": lambda v: v in CLAIMS, "operator": _is_label, "via": lambda v: v == "tty",
+               "ts": _is_utc, "basis": lambda v: isinstance(v, dict) and _closed(v, _BASIS_KEYS)},
+    "void": {"refs": _is_refs, "reason": _is_text(200, nullable=False), "ts": _is_utc},
+    "clock": {"ts": _is_utc, "remote_utc": _is_utc_or_null,
+              "skew_s": lambda v: v is None or (isinstance(v, (int, float)) and not isinstance(v, bool)),
+              "source": _is_label},
+    "observation": {"ts": _is_utc},
+    "c2_arm": {"operator": _is_label, "ts": _is_utc, "expires": _is_utc, "adapter": _is_label,
+               "mode": lambda v: v == "task"},
+    "c2_intent": {"confirmation_id": _is_text(128, False), "tome_id": _is_text(128, False),
+                  "tome_digest": _is_text(128, False), "params_hmac": _is_text(128, False),
+                  "batch_id": _is_batch_id, "target_session_ids": lambda v: isinstance(v, list),
+                  "resolved": lambda v: isinstance(v, list), "gate_ref": lambda v: is_ref_id(v),
+                  "derived_from": lambda v: True},
+    "c2_submit": {"confirmation_id": _is_text(128, False), "batch_id": _is_batch_id,
+                  "arming_ref": lambda v: is_ref_id(v), "server_task_ids": lambda v: isinstance(v, list),
+                  "quest_id": _is_text(128, False), "claim_window": _is_text(128, False), "ts_submit": _is_utc,
+                  "submitted_by": lambda v: v in ("operator", "agent-armed")},
+    "c2_inventory": {"adapter": _is_label, "ts": _is_utc, "op": lambda v: v in ("read-inventory", "list-sessions"),
+                     "snapshot": lambda v: isinstance(v, dict), "counts": lambda v: isinstance(v, dict),
+                     "schema_snapshot_digest": _is_text(128, False)},
+}
+_CHAIN_GRAMMAR = {
+    "seq": lambda v: _is_int(v) and v >= 1, "prev": _is_hex_or_null,
+    "event_id": lambda v: isinstance(v, str) and bool(EVENT_ID_RE.match(v)), "unchained": lambda v: v is True,
+    "provisional_id": lambda v: isinstance(v, str) and bool(PROV_ID_RE.match(v)), "invalid": lambda v: v is True,
+    "invalid_reason": _is_text(400, False), "spill_reason": _is_text(200, False),
+    "reconciled_ts": _is_utc, "batch_id": _is_batch_id,
+}
+
+
+def declared_keys():
+    """Every record key with a grammar, top level and nested (for the static test)."""
+    ks = set(CHAIN_FIELDS) | {"batch_id", "kind", "schema"} | set(_ANY_KIND_KEYS)
+    for g in list(_KIND_KEYS.values()) + [_TARGET_KEYS, _OUT_KEYS, _IMG_KEYS, _BASIS_KEYS, _C2_TASK_KEYS]:
+        ks |= set(g)
+    return ks
 
 
 def validate(rec, allow_chain_fields=False):
@@ -492,6 +602,25 @@ def validate(rec, allow_chain_fields=False):
         _req(rec, "counts", lambda v: isinstance(v, dict) and _is_int(v.get("sessions"))
              and _is_int(v.get("hosts")), "counts", errs)
         _req(rec, "schema_snapshot_digest", _is_str, "nonempty", errs)
+    # closed schema: every key is declared for this kind and matches its grammar
+    declared = _KIND_KEYS[kind]
+    for k in sorted(rec):
+        if k.startswith("_") or k in ("kind", "schema"):
+            continue                    # "_" keys are writer-private scratch; serialize() drops them
+        v = rec[k]
+        if k in declared:
+            ok = declared[k](v)
+        elif k in _ANY_KIND_KEYS:
+            ok = _ANY_KIND_KEYS[k](v)
+        elif k in _CHAIN_GRAMMAR:
+            if not allow_chain_fields:
+                continue                # already refused above as caller-set-chain-field
+            ok = _CHAIN_GRAMMAR[k](v)
+        else:
+            errs.append("undeclared:%s" % k[:32])
+            continue
+        if not ok:
+            errs.append("bad:%s(grammar)" % k[:32])
     return errs
 
 
@@ -1167,8 +1296,11 @@ def main(argv=None):
                 t_r = calendar.timegm(time.strptime(args.remote_utc[:19], "%Y-%m-%dT%H:%M:%S"))
                 t_l = calendar.timegm(time.strptime(now[:19], "%Y-%m-%dT%H:%M:%S"))
                 skew = int(t_r - t_l)
+        if not LABEL_RE.match(args.source or ""):
+            print("FAIL NO-RECORD bad-source")
+            return 5
         res = append([{"kind": "clock", "ts": now, "remote_utc": args.remote_utc,
-                       "skew_s": skew, "source": sanitize(args.source, 64)}], evdir=args.dir)
+                       "skew_s": skew, "source": args.source}], evdir=args.dir)
         return _print_status(res)
     if args.cmd == "resolve":
         rec, where = Ledger(args.dir).resolve(args.id)
@@ -1189,6 +1321,9 @@ def main(argv=None):
 
 
 def _cli_attest(args):
+    if not LABEL_RE.match(args.operator or ""):
+        print("ATTEST: REFUSED bad-operator --operator must match %s" % LABEL_RE.pattern)
+        return 1
     try:
         rec, out_path, excerpt = attest_preflight(args.dir, args.ref, args.claim, args.lines)
         key = load_key(args.dir)
@@ -1209,7 +1344,7 @@ def _cli_attest(args):
         print("ATTEST: ABORTED")
         return 1
     res = append([{"kind": "attest", "ref": args.ref, "result": "success", "claim": args.claim,
-                   "operator": sanitize(args.operator, 64), "via": "tty", "ts": utc_now(),
+                   "operator": args.operator, "via": "tty", "ts": utc_now(),
                    "basis": {"out": out_path, "lines": args.lines,
                              "excerpt_hmac": keyed_digest(key, excerpt)}}], evdir=args.dir)
     return _print_status(res)

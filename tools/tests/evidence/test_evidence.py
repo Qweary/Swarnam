@@ -735,7 +735,7 @@ def t_utc_and_clock():
 
 def t_append_result_dedupe():
     d = newdir()
-    res = evlog.append([act(), act(tags=["x" * 5000])], evdir=d, batch=True)
+    res = evlog.append([act(), act(tags=["x" * 32] * 160)], evdir=d, batch=True)   # oversize, every tag in grammar
     ids = [id(r) for r in res.records]
     pids = [r.get("provisional_id") for r in res.records]
     real = res.status == "spill" and len(res.records) == 2 and len(set(pids)) == 2 and all(pids)
@@ -917,6 +917,48 @@ def t_batch_id_writer_only():
 
 def BATCH_ID_RE_OK(b):
     return bool(evlog.BATCH_ID_RE.match(b or ""))
+
+
+def t_closed_schema():
+    """Every key of every kind has a grammar; a record carrying an undeclared key, at the top
+    level or inside a nested object, is record-invalid (spilled, never chained)."""
+    d = newdir()
+    cap = {"kind": "capture", "parent": None, "ts": evlog.utc_now(), "team": 1, "host": "ALPHA",
+           "img": {"path": "img/x.png", "sha256": None, "mode": "public_state", "shows": "unknown"}}
+    bad = [act(note="fixture"), act(target={"team": 1, "port_note": "x"}),
+           dict(cap, img=dict(cap["img"], label="fixture")), act(agent="two words")]
+    res = [evlog.append([r], evdir=d) for r in bad]
+    reasons = [x.get("invalid_reason") or "" for x in spill(d)]
+    good = [evlog.append([r], evdir=d) for r in (act(), cap)]
+    rc, _, _ = run_ev(d, ["-a", "verify", "-g", "fixture-agent"], "echo fixture")
+    writer = ledger(d)[-1]
+    check("closed schema: an undeclared key (top level, in target, in img) or a value outside its grammar -> "
+          "record-invalid (control: act(), a capture and an ev-written record validate, chain fields included)",
+          all(x.status == "spill" for x in res) and len(reasons) == 4
+          and "undeclared:note" in reasons[0] and "bad:target" in reasons[1] and "bad:img" in reasons[2]
+          and "agent" in reasons[3],
+          all(x.status == "ledger" for x in good) and rc == 0 and writer.get("cmd_ref") == "ev"
+          and evlog.validate(writer, allow_chain_fields=True) == [], str(reasons))
+
+
+_REC_VARS = ("a", "b", "r", "rec", "rr", "cap", "img", "tgt", "st", "basis", "out", "bo", "oi", "latest",
+             "other", "parent", "src")
+_KEY_READ_RE = re.compile(r"\b(%s)(?:\.get\(|\[)\"([A-Za-z_][A-Za-z0-9_]*)\"" % "|".join(_REC_VARS))
+
+
+def _record_reads(src):
+    return {m.group(2) for m in _KEY_READ_RE.finditer(src)}
+
+
+def t_closed_schema_static():
+    """Every record key the gate or finding-pack reads has a declared grammar."""
+    src = "".join(open(os.path.join(TOOLS, f)).read() for f in ("evidence-check.py", "finding-pack.py"))
+    reads = _record_reads(src)
+    missing = sorted(reads - evlog.declared_keys())
+    planted = _record_reads(src + '\nx = rec.get("planted_key")\n') - evlog.declared_keys()
+    check("closed schema static: every record key the gate and finding-pack read (%d) has a grammar, missing=%s "
+          "(control: a planted read of an undeclared key is found)" % (len(reads), missing),
+          not missing and len(reads) > 30, planted == {"planted_key"}, str(missing))
 
 
 def t_attest():
@@ -1247,7 +1289,7 @@ EXPECTED_CHECKS = {
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
     "t_outward_default_deny": 9, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
-    "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_attest": 2, "t_evshot": 8, "t_phash": 6, "t_gitignore": 1,
+    "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_closed_schema": 1, "t_closed_schema_static": 1, "t_attest": 2, "t_evshot": 8, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
     # consumer side (test_gate.run_all)
     "t_rule0": 14, "t_attest_conditions": 1, "t_images": 5, "t_change_and_render": 3, "t_bundle": 10,
@@ -1316,6 +1358,8 @@ def main():
         guarded(t_parsers)
         guarded(t_cli_kinds)
         guarded(t_batch_id_writer_only)
+        guarded(t_closed_schema)
+        guarded(t_closed_schema_static)
         guarded(t_attest)
         guarded(t_evshot)
         guarded(t_phash)
