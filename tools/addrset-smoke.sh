@@ -168,6 +168,15 @@ read = set(re.findall(r'(?:scope|roe|roles)\.get\("([a-z_]+)"', src))
 sys.exit(0 if read and read <= known else 1)
 PY
 if [ $? = 0 ]; then echo "PASS"; else echo "***KEY READ WITHOUT SCHEMA***"; FAIL=$((FAIL+1)); fi
+NARMS=$((NARMS+1)); printf '%-66s ' "static: recon wrappers/plumbing add no names beyond _TOOL_NOISE"
+python3 - "$GATE" <<'PY' >/dev/null 2>&1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("roe_lint", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+ok = (set(m._RECON_WRAPPERS) | m._RECON_PLUMBING | m._SHELL_KEYWORDS) <= m._TOOL_NOISE
+sys.exit(0 if ok else 1)
+PY
+if [ $? = 0 ]; then echo "PASS"; else echo "***NAME ADDED***"; FAIL=$((FAIL+1)); fi
 
 echo; echo "## FAIL arms: multi-line parser error still ends on the verdict line"
 # The arm is only meaningful if the fixture really produces a multi-line
@@ -411,6 +420,20 @@ R "excludefile inside a remote command (not credited)" 1 --profile-path "$PROF" 
    --command "ssh jumpbox 'nmap -sV 192.0.2.0/24 --excludefile $TMPD/excl.txt'"
 R "control: excludefile on a command this host runs" 0 --profile-path "$PROF" \
    --command "nmap -sV 192.0.2.0/24 --excludefile $TMPD/excl.txt"
+
+echo; echo "## recon-only range: every command is judged by its own verb"
+C 'nmap -sV 203.0.113.12; weirdtool 203.0.113.12'          1   # recon verb, then an unlisted verb
+C 'nmap -sV 203.0.113.12'                                  0   # control: the recon verb alone
+C 'weirdtool nmap 203.0.113.12'                            1   # recon name only as an argument
+C 'weirdtool 203.0.113.12 -oN nmap.txt'                    1   # recon name only in a file name
+C 'nmap -sV 203.0.113.12 | tee coordination/scans/r.txt'   0   # control: plumbing after the recon verb
+C "ssh jumpbox 'nmap -sV 203.0.113.12' | tee scans/r.txt"  0   # control: the prescribed remote form
+C 'sudo nmap -sS 203.0.113.12'                             0   # control: an option-free wrapper
+C 'sudo -u x weirdtool 203.0.113.12 nmap'                  1   # wrapper option: the command it runs is unread
+C 'ssh -l nmap jumpbox weirdtool 203.0.113.12'             1   # an ssh option shifts which word is the verb
+C 'ssh 203.0.113.12 cat /etc/hostname'                     1   # ssh to a recon-only host is access
+C "ssh jumpbox 'cat /etc/hostname; nmap -sV 203.0.113.12'" 0   # control: ssh to the hop, plumbing there
+C '>nmap weirdtool 203.0.113.12'                           1   # a redirection target named like a recon verb
 
 echo; echo "## LOCAL exemption: a leading redirection never names the verb"
 # The shell skips a redirection (and its target word) to find the command

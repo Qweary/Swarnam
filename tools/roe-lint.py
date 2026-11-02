@@ -733,8 +733,6 @@ _TOOL_NOISE = {
     "then", "else", "fi", "do", "done", "while", "for", "if",
 }
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_.+-]+")
-
 # curl/wget turn into write tools the moment they carry a body or a method.
 _WRITE_FETCH_RE = re.compile(
     r"(?:^|\s)(?:"
@@ -748,39 +746,93 @@ _WRITE_FETCH_RE = re.compile(
     r")", re.I)
 
 
-def classify_recon(cmd):
-    """Is this command safe to run against a RECON-ONLY range?
+_ATTACK_LABELS = ("hydra", "medusa", "patator", "ncrack", "sqlmap",
+                  "msfconsole", "msfvenom", "evil-winrm", "netexec",
+                  "crackmapexec", "nxc", "responder", "nikto",
+                  "wpscan", "impacket-secretsdump", "impacket-psexec",
+                  "impacket-wmiexec", "impacket-getuserspns",
+                  "psexec.py", "wmiexec.py", "smbexec.py", "mimikatz")
+# The ATTACK list above only words the refusal message; it grants and denies
+# nothing (any verb not on RECON_TOOLS is denied whether listed or not).
+#
+# Per-command classification (class): on a recon-only range EVERY simple
+# command the text runs, at every rescan level, is judged by its own verb; a
+# recon name elsewhere in the text grants nothing. The verb is found after
+# the modelled wrappers; each set below is a subset of _TOOL_NOISE (checked
+# by the smoke test), so nothing here widens what was already tolerated.
+#   wrappers: run the words that follow as a command. A wrapper may carry no
+#     options at all (an option would need a per-wrapper grammar, so it is
+#     DENY); ssh takes exactly one destination word and timeout one duration.
+#   plumbing: data filters that neither run a command nor reach a host.
+_RECON_WRAPPERS = {"ssh": 1, "timeout": 1, "sudo": 0, "doas": 0, "env": 0,
+                   "time": 0, "nohup": 0, "proxychains": 0, "proxychains4": 0}
+_RECON_PLUMBING = {"tee", "cat", "echo", "printf", "tr", "grep", "head",
+                   "tail", "sort", "uniq", "wc"}
+_SHELL_KEYWORDS = {"then", "else", "fi", "do", "done", "while", "for", "if"}
 
-    Returns (ok: bool, reason: str). Fails closed: an unrecognized command is
-    not recon."""
-    tokens = [t for t in _TOKEN_RE.findall(cmd)]
+
+def _classify_leaf(leaf, recon_only):
+    """(ok, label_or_reason) for ONE simple command on a recon-only range."""
+    words = [w for w in leaf.argv]
+    i = 0
+    while i < len(words) and words[i] in _SHELL_KEYWORDS:
+        i += 1
+    while i < len(words) and words[i] is not None \
+            and os.path.basename(words[i]) in _RECON_WRAPPERS:
+        wrapper = os.path.basename(words[i])
+        n = _RECON_WRAPPERS[wrapper]
+        args = words[i + 1:i + 1 + n]
+        if any(a is None or a.startswith("-") for a in args) or len(args) < n \
+                or (n == 0 and i + 1 < len(words) and words[i + 1] is not None
+                    and words[i + 1].startswith("-")):
+            return False, (f"{wrapper} carries an option or argument this gate "
+                           f"does not model, so the command it runs is unread")
+        if wrapper == "ssh":
+            for m in IP_RE.finditer(args[0]):
+                try:
+                    host = ipaddress.ip_network(f"{m.group(1)}/32")
+                except ValueError:
+                    continue
+                if any(host.subnet_of(r) for r in recon_only):
+                    return False, ("an ssh session to a recon-only host is "
+                                   "access, not reconnaissance")
+        i += 1 + n
+    if i >= len(words) or words[i] is None:
+        return True, ""                   # no command of its own (a hop)
+    base = os.path.basename(words[i])
+    text = " ".join(w for w in leaf.argv + leaf.redirs if w is not None)
+    if base in RECON_TOOLS:
+        if base in ("curl", "wget") and _WRITE_FETCH_RE.search(text):
+            return False, (f"{base} is carrying a request body or a non-GET "
+                           f"method; that is a write, not a walk")
+        if base == "smbclient" and not re.search(r"(?:^|\s)-L\b", text):
+            return False, ("smbclient without -L is a session, not an "
+                           "enumeration; use -L to list shares on a recon-only range")
+        return True, base
+    if base in _RECON_PLUMBING or (leaf.local and base in _LOCAL_ANYARG_VERBS):
+        return True, ""
+    if base.lower() in _ATTACK_LABELS:
+        return False, (f"{base!r} is an exploitation / credential-attack tool "
+                       f"and is not permitted on a recon-only range")
+    return False, (f"{base!r} is not on the reconnaissance allowlist — the "
+                   f"recon-only allowlist fails closed, so an unlisted tool "
+                   f"is denied rather than assumed safe")
+
+
+def classify_recon(leaves, recon_only):
+    """Is this command safe to run against a RECON-ONLY range? Every simple
+    command is judged by its own verb. Returns (ok, reason). Fails closed."""
     found = []
-    for t in tokens:
-        base = t.rsplit("/", 1)[-1]           # /usr/bin/nmap -> nmap
-        if base in _TOOL_NOISE or base.startswith("-"):
-            continue
-        if base in RECON_TOOLS:
-            if base not in found:
-                found.append(base)
-        elif base.lower() in ("hydra", "medusa", "patator", "ncrack", "sqlmap",
-                              "msfconsole", "msfvenom", "evil-winrm", "netexec",
-                              "crackmapexec", "nxc", "responder", "nikto",
-                              "wpscan", "impacket-secretsdump", "impacket-psexec",
-                              "impacket-wmiexec", "impacket-getuserspns",
-                              "psexec.py", "wmiexec.py", "smbexec.py", "mimikatz"):
-            return False, (f"{base!r} is an exploitation / credential-attack tool "
-                           f"and is not permitted on a recon-only range")
+    for leaf in leaves:
+        ok, why = _classify_leaf(leaf, recon_only)
+        if not ok:
+            return False, why
+        if why and why not in found:
+            found.append(why)
     if not found:
         return False, ("no recognized reconnaissance tool in this command — the "
                        "recon-only allowlist fails closed, so an unlisted tool "
                        "is denied rather than assumed safe")
-    for f in found:
-        if f in ("curl", "wget") and _WRITE_FETCH_RE.search(cmd):
-            return False, (f"{f} is carrying a request body or a non-GET method; "
-                           f"that is a write, not a walk")
-        if f == "smbclient" and not re.search(r"(?:^|\s)-L\b", cmd):
-            return False, ("smbclient without -L is a session, not an enumeration; "
-                           "use -L to list shares on a recon-only range")
     return True, "+".join(found)
 
 
@@ -1533,7 +1585,7 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
                     hits.append((net, ro))
                     break
         if hits:
-            ok, why = classify_recon(cmd)
+            ok, why = classify_recon(leaf_segments(cmd), recon_only)
             for net, ro in hits:
                 if ok:
                     msgs.append(f"ok    {net} is in recon-only range {ro}; "
