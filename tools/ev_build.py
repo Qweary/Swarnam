@@ -137,11 +137,41 @@ def _is_op(t):
     return bool(t) and set(t) <= _PUNCT
 
 
+_SHELL_MODEL = None
+
+
+def _unmodelled_expansions(text):
+    """The expansion classes the ROE gate's shell model finds in `text` (one
+    shell model for both tools, not two). The model is roe-lint's own
+    tokenizer, loaded from this directory; if it cannot be loaded the answer
+    is "unknown", which the caller treats as unmodelled (fail closed)."""
+    global _SHELL_MODEL
+    try:
+        if _SHELL_MODEL is None:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "_roe_lint_shell_model",
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "roe-lint.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _SHELL_MODEL = mod
+        return _SHELL_MODEL.unresolved_expansions(text or "")
+    except Exception:  # noqa: BLE001 -- no model is never a clean answer
+        return ["shell-model-unavailable"]
+
+
 def mask_command(text, key, jump_hosts=("jumpbox",), depth=0):
     """Return MaskResult; .text = masked command, operators preserved,
     .segments = unwrapped simple commands (argv lists) for target
     extraction, .compound = pipelines/lists/redirections present."""
     mr = MaskResult()
+    if depth == 0 and _unmodelled_expansions(text):
+        # The masker reads argv with shlex, which does not model the shell's
+        # expansions: a credential can sit where the expanded words put it,
+        # not where shlex sees it. Any expansion the shared shell model
+        # reports means the masking is not proven.
+        mr.masked = False
+        mr.reasons.append("unmodelled-expansion")
     if POINTER_PREFIX in (text or ""):
         mr.masked = False
         mr.reasons.append("pointer-spelling-in-input")

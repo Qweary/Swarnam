@@ -1439,6 +1439,23 @@ def t_docs():
           % readme.count(sentence), readme.count(sentence) >= 1, schema.count(sentence) == 0)
 
 
+def t_mask_shell_model():
+    """The local masker shares the ROE gate's shell model: a credential after an
+    expansion-bearing word is not proven masked (control: a declared credential
+    flag with no expansion -> pointer and masked:true)."""
+    key = b"k" * 32
+    mb = ev_build.mask_command("sometool $X --opt %s %s" % (SECRET, IP), key)
+    mq = ev_build.mask_command("sometool \"$X\" %s" % IP, key)
+    mg = ev_build.mask_command("nxc smb %s -u fixture-user -p %s" % (IP, SECRET), key)
+    check("masker shell model: an expansion-bearing command -> cmd_masked:false with "
+          "unmodelled-expansion (control: a declared credential flag -> pointer, masked:true)",
+          mb.masked is False and "unmodelled-expansion" in mb.reasons
+          and mq.masked is False and "unmodelled-expansion" in mq.reasons,
+          mg.masked is True and "unmodelled-expansion" not in mg.reasons
+          and re.search(r"<CRED:h:[0-9a-f]{8}>", mg.text) is not None and SECRET not in mg.text,
+          "%s | %s | %s" % (mb.reasons, mq.reasons, mg.reasons))
+
+
 # the number of checks each test function owns. A crash counts as that many
 # checks (the CRASH line plus one NOT-RUN FAIL per check it did not reach), and a function
 # that is skipped counts the same way, so a crash can never shrink the total. main() prints
@@ -1448,7 +1465,7 @@ EXPECTED_CHECKS = {
     "t_append_verify_and_tamper": 4, "t_chain_fields_and_claim_null": 4, "t_tail_invalid": 1,
     "t_symlink": 2, "t_lock_timeout": 1, "t_reconcile": 3, "t_single_impl": 2, "t_concurrency": 2,
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
-    "t_outward_default_deny": 9, "t_outward_shell_options": 1, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_target_unreadable": 1, "t_header_injection": 1, "t_header_grammar": 3,
+    "t_outward_default_deny": 9, "t_outward_shell_options": 1, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_mask_shell_model": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_target_unreadable": 1, "t_header_injection": 1, "t_header_grammar": 3,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
     "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_closed_schema": 1, "t_closed_schema_static": 1, "t_attest": 2, "t_evshot": 9, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
@@ -1513,6 +1530,7 @@ def main():
         guarded(t_outward_shell_options)
         guarded(t_outward_fd_digit)
         guarded(t_outward_pointer_provenance)
+        guarded(t_mask_shell_model)
         guarded(t_outward_address_runs)
         guarded(t_team_and_secrets)
         guarded(t_team_hint)
