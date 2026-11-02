@@ -1,0 +1,968 @@
+#!/usr/bin/env python3
+"""
+ev_build.py -- record construction for `tools/ev` (masking, target and team
+derivation, out/ header, parser application). It holds NO lock/seq/prev
+logic: every write goes through evlog.append().
+
+Masking is a POSITIVE LIST of credential-bearing argument shapes.
+A declared shape is replaced by <CRED:h:XXXXXXXX> (first 8 hex of the keyed
+HMAC of the value -- a pointer the operator can match against the credential
+store with the key; never the value). Anything that LOOKS credential-bearing
+but is not a declared shape, any tokenisation failure, and any ambiguous
+flag on an unlisted tool yields cmd_masked:false, as do any
+request-body/data flag, a key=value pair with a credential-looking key, a
+positional after an smbclient share path, and a literal fed to stdin. A
+header with cmd_masked:false may exist locally; finding-pack must refuse it.
+
+OUTWARD text is a second, independent layer: render_outward() re-renders the
+local (masked) command from a POSITIVE allowlist for every artifact that
+leaves the laptop, and secret_hits() is the detector pack and gate run over
+those artifacts.
+
+Team/host derivation reads, in order: the `evidence_box_map` key of the
+engagement profile (if present), else <evdir>/box-map.json. Neither is
+required; an unresolvable address records team:null and result:unknown. A
+team taken only from the -t hint records team_source:"hint" and is never
+success; no box map at all is the logging fault box-map-absent.
+"""
+
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import shlex
+import signal
+import sys
+
+import evlog
+import ev_parsers
+
+# ─────────────────────────────── masking ──────────────────────────────────
+
+# flags whose NEXT argument (or =value) is a credential value, any tool
+GLOBAL_CRED_FLAGS = frozenset([
+    "--password", "--pass", "--passwd", "--hashes", "-hashes", "--hash",
+    "--aesKey", "-aesKey", "--aes-key", "--secret", "--token", "--api-key",
+    "--apikey", "--http-password", "--ftp-password", "--proxy-password",
+    "--client-secret", "--bearer",
+])
+# per-tool short flags whose next argument is a credential value
+TOOL_CRED_FLAGS = {
+    "nxc": {"-p", "-H"}, "netexec": {"-p", "-H"}, "crackmapexec": {"-p", "-H"},
+    "cme": {"-p", "-H"}, "evil-winrm": {"-p", "-H"}, "hydra": {"-p"},
+    "sshpass": {"-p"}, "kerbrute": {"-p"}, "smbmap": {"-p"}, "enum4linux-ng": {"-p"},
+    "rpcclient": set(), "smbclient": set(), "ldapsearch": {"-w"},
+    "psql": set(), "mysql": set(), "mongo": {"-p"}, "redis-cli": {"-a"},
+}
+# per-tool flags whose value is "user<SEP>secret": mask after the separator
+TOOL_USERSECRET_FLAGS = {
+    "smbclient": ({"-U", "--user"}, "%"), "rpcclient": ({"-U", "--user"}, "%"),
+    "curl": ({"-u", "--user", "--proxy-user"}, ":"), "wget": (set(), ":"),
+}
+# per-tool flags whose value is a header/cookie; masked when it names auth
+HEADER_FLAGS = {"curl": {"-H", "--header", "-b", "--cookie"}, "wget": {"--header"}}
+AUTH_HEADER_RE = re.compile(r"(?i)^\s*(authorization|cookie|x-api-key|x-auth-token|proxy-authorization)\s*:")
+# tools where a short flag like -p is NOT a credential (ports etc.)
+NON_CRED_SHORT = {
+    "nmap": {"-p"}, "masscan": {"-p"}, "nc": {"-p"}, "ncat": {"-p"}, "ssh": {"-p"},
+    "scp": {"-P"}, "rustscan": {"-p"}, "naabu": {"-p"}, "hping3": {"-p"},
+    "gowitness": {"-p"}, "ping": {"-p"}, "smbclient": {"-p"},
+}
+# env assignments that carry a credential value
+CRED_ENV = frozenset(["SSHPASS", "PGPASSWORD", "MYSQL_PWD", "REDISCLI_AUTH"])
+SUSPECT_RE = re.compile(r"(?i)(pass|pwd|secret|token|cred|hash|apikey|api_key|api-key|auth|bearer|cookie|ntlm|aeskey|krb)")
+SHORT_SUSPECT = frozenset(["-p", "-P", "-H", "-w", "-a", "-k"])
+USERINFO_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)([^/@:\s]+):([^/@\s]+)@")
+# impacket-style positional  [domain/]user:secret@host
+IMPACKET_RE = re.compile(r"^((?:[^/@:\s]+/)?[^/@:\s]+):([^@\s]+)@(\S+)$")
+IMPACKET_TOOLS_RE = re.compile(r"^(impacket-[a-z0-9-]+|[a-z0-9]+(exec|dump|ticket|users|spns|dacl|tgt|st)\.py|[a-z0-9-]+\.py)$")
+WRAPPERS = frozenset(["sudo", "proxychains", "proxychains4", "timeout", "env", "nohup", "stdbuf", "time"])
+SHELLS = frozenset(["bash", "sh", "zsh", "dash"])
+# flags whose value is a request body / data literal. Their content is
+# never classified, so ANY use makes the command cmd_masked:false.
+DATA_FLAGS = frozenset(["--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii",
+                        "--post-data", "--body-data", "--json", "--form", "--form-string", "--body"])
+TOOL_DATA_FLAGS = {"curl": {"-d", "-F"}, "http": set(), "wget": set(), "sqlmap": set()}
+# a key=value / key:value pair (also &- ; ,-joined) whose key looks credential-bearing
+KV_KEY_RE = re.compile(r"(?:^|[&?;,\s])([A-Za-z0-9_.\-\[\]]{1,64})\s*[=:]")
+# smbclient takes `//server/share [password]`: a positional after the share is a secret
+POSITIONAL_SECRET_TOOLS = frozenset(["smbclient"])
+SMB_VALUE_FLAGS = frozenset(["-U", "--user", "-W", "--workgroup", "-I", "--ip-address", "-p", "--port",
+                             "-m", "--max-protocol", "-n", "--netbiosname", "-O", "--socket-options",
+                             "-R", "--name-resolve", "-s", "--configfile", "-l", "--log-basename",
+                             "-d", "--debuglevel", "-c", "--command", "-D", "--directory", "-T", "--tar",
+                             "-A", "--authentication-file", "-t", "--timeout", "-b", "--send-buffer"])
+# a literal fed to a command's stdin (echo/printf piped into it)
+STDIN_LITERAL_TOOLS = frozenset(["echo", "printf"])
+
+
+class MaskResult(object):
+    def __init__(self):
+        self.masked = True           # flips to False on anything unclassifiable
+        self.reasons = []
+        self.segments = []           # list of argv lists (unwrapped simple commands)
+        self.compound = False
+        self.text = ""
+
+
+def _ref(key, value):
+    if key is None:
+        return "<CRED:?>"
+    return "<CRED:h:%s>" % evlog.keyed_digest(key, value)[:8]
+
+
+def _tokenize(text):
+    lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>")
+    lex.whitespace_split = True
+    lex.commenters = ""
+    return list(lex)
+
+
+REDIRECTS = frozenset([">", ">>", "<", ">&", "<&", "&>", "&>>", ">|", "<<", "<<<", "<>"])
+_PUNCT = set(";&|()<>")
+
+
+def _is_op(t):
+    return bool(t) and set(t) <= _PUNCT
+
+
+def mask_command(text, key, jump_hosts=("jumpbox",), depth=0):
+    """Return MaskResult; .text = masked command, operators preserved,
+    .segments = unwrapped simple commands (argv lists) for target
+    extraction, .compound = pipelines/lists/redirections present."""
+    mr = MaskResult()
+    if depth > 3:
+        mr.masked = False
+        mr.reasons.append("nesting-too-deep")
+        mr.text = "<UNMASKED-NESTING>"
+        return mr
+    try:
+        toks = _tokenize(text)
+    except ValueError:
+        mr.masked = False
+        mr.reasons.append("tokenize-failed")
+        mr.text = text
+        return mr
+    pieces = []          # rendered output, in order
+    seg = []             # current simple command argv
+    redir = []           # rendered redirections of the current segment
+    nseg = 0
+
+    def flush():
+        nonlocal seg, redir, nseg
+        if seg:
+            nseg += 1
+            pieces.append(" ".join(a if a.startswith("<CRED:") else shlex.quote(a)
+                                   for a in _mask_argv(seg, key, mr, jump_hosts, depth)))
+        pieces.extend(redir)
+        seg, redir = [], []
+
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        # fd-number prefix of a redirection, e.g. 2>&1 tokenises as "2", ">&", "1"
+        if t.isdigit() and i + 1 < len(toks) and toks[i + 1] in REDIRECTS and seg:
+            if toks[i + 1] in ("<<", "<<<"):
+                mr.masked = False
+                mr.reasons.append("stdin-literal")
+            redir.append(t + toks[i + 1] + (toks[i + 2] if i + 2 < len(toks) else ""))
+            mr.compound = True
+            i += 3
+            continue
+        if t in REDIRECTS:
+            if t in ("<<", "<<<"):
+                # here-string / heredoc: a literal fed to stdin is never classified
+                mr.masked = False
+                mr.reasons.append("stdin-literal")
+            redir.append(t + (shlex.quote(toks[i + 1]) if i + 1 < len(toks) else ""))
+            mr.compound = True
+            i += 2
+            continue
+        if _is_op(t):
+            if t in ("|", "|&") and _seg_tool(seg) in STDIN_LITERAL_TOOLS:
+                # echo/printf piped into a command: its stdin is a literal
+                mr.masked = False
+                mr.reasons.append("stdin-literal")
+            flush()
+            pieces.append(t)
+            mr.compound = True
+            i += 1
+            continue
+        seg.append(t)
+        i += 1
+    flush()
+    if nseg > 1:
+        mr.compound = True
+    mr.text = " ".join(pieces)
+    return mr
+
+
+def _seg_tool(seg):
+    """basename of the command word of a simple command (after env
+    assignments and wrappers), or None."""
+    i = 0
+    while i < len(seg) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[i]):
+        i += 1
+    while i < len(seg) and os.path.basename(seg[i]) in WRAPPERS:
+        i += 1
+        while i < len(seg) and seg[i].startswith("-"):
+            i += 1
+    return os.path.basename(seg[i]) if i < len(seg) else None
+
+
+def _suspect_kv(text):
+    """True when `text` holds a key=value / key:value pair (or an &-joined
+    list of them) whose key looks credential-bearing."""
+    return any(SUSPECT_RE.search(m.group(1)) for m in KV_KEY_RE.finditer(text or ""))
+
+
+def _mask_argv(argv, key, mr, jump_hosts, depth):
+    out = []
+    i = 0
+    # leading env assignments
+    while i < len(argv) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", argv[i]):
+        name, _, val = argv[i].partition("=")
+        if name in CRED_ENV:
+            out.append("%s=%s" % (name, _ref(key, val)))
+        elif SUSPECT_RE.search(name):
+            mr.masked = False
+            mr.reasons.append("undeclared-env:%s" % name[:32])
+            out.append(argv[i])
+        else:
+            out.append(argv[i])
+        i += 1
+    # wrappers
+    while i < len(argv) and os.path.basename(argv[i]) in WRAPPERS:
+        out.append(argv[i])
+        w = os.path.basename(argv[i])
+        i += 1
+        if w == "timeout" and i < len(argv) and not argv[i].startswith("-"):
+            out.append(argv[i])
+            i += 1
+        while i < len(argv) and argv[i].startswith("-"):
+            out.append(argv[i])
+            i += 1
+    if i >= len(argv):
+        return out
+    tool = os.path.basename(argv[i])
+    out.append(argv[i])
+    rest = argv[i + 1:]
+    # ssh hop: options, destination, then a remote command string
+    if tool == "ssh":
+        j = 0
+        while j < len(rest) and rest[j].startswith("-"):
+            opt = rest[j]
+            out.append(opt)
+            if opt in ("-p", "-i", "-l", "-o", "-J", "-F", "-L", "-R", "-D", "-W", "-b", "-c", "-m", "-E", "-S", "-O", "-Q", "-w", "-B", "-I", "-e"):
+                if j + 1 < len(rest):
+                    out.append(rest[j + 1])
+                j += 2
+            else:
+                j += 1
+        if j < len(rest):
+            out.append(rest[j])
+            j += 1
+        if j < len(rest):
+            inner = " ".join(rest[j:])
+            sub = mask_command(inner, key, jump_hosts, depth + 1)
+            if not sub.masked:
+                mr.masked = False
+                mr.reasons.extend(sub.reasons)
+            mr.compound = mr.compound or sub.compound
+            mr.segments.extend(sub.segments)
+            out.append(sub.text)
+        else:
+            mr.segments.append(argv[i:])
+        return out
+    if tool in SHELLS and len(rest) >= 2 and rest[0] == "-c":
+        sub = mask_command(rest[1], key, jump_hosts, depth + 1)
+        if not sub.masked:
+            mr.masked = False
+            mr.reasons.extend(sub.reasons)
+        mr.compound = mr.compound or sub.compound
+        mr.segments.extend(sub.segments)
+        out.extend(["-c", sub.text])
+        if len(rest) > 2:
+            out.extend(rest[2:])
+        return out
+    mr.segments.append(argv[i:])
+    cred_flags = TOOL_CRED_FLAGS.get(tool, set()) | GLOBAL_CRED_FLAGS
+    us_flags, us_sep = TOOL_USERSECRET_FLAGS.get(tool, (set(), None))
+    hdr_flags = HEADER_FLAGS.get(tool, set())
+    non_cred = NON_CRED_SHORT.get(tool, set())
+    data_flags = DATA_FLAGS | TOOL_DATA_FLAGS.get(tool, set())
+    share_seen = False
+    j = 0
+    while j < len(rest):
+        a = rest[j]
+        flag, eq, val = a.partition("=") if a.startswith("--") else (a, "", "")
+        attached_data = (tool == "curl" and a.startswith("-d") and not a.startswith("--") and len(a) > 2)
+        if flag in data_flags or attached_data:
+            # a request body / data literal is never classified
+            mr.masked = False
+            mr.reasons.append("data-flag:%s" % (a[:2] if attached_data else flag)[:32])
+            out.append(a)
+            if not eq and not attached_data and j + 1 < len(rest):
+                out.append(rest[j + 1])
+                j += 2
+            else:
+                j += 1
+            continue
+        if flag in cred_flags:
+            if eq:
+                out.append("%s=%s" % (flag, _ref(key, val)))
+                j += 1
+            elif j + 1 < len(rest):
+                out.extend([a, _ref(key, rest[j + 1])])
+                j += 2
+            else:
+                out.append(a)
+                j += 1
+            continue
+        if flag in us_flags:
+            v = val if eq else (rest[j + 1] if j + 1 < len(rest) else "")
+            if us_sep in v:
+                u, _, s = v.partition(us_sep)
+                mv = "%s%s%s" % (u, us_sep, _ref(key, s))
+            else:
+                mv = v
+            if eq:
+                out.append("%s=%s" % (flag, mv))
+                j += 1
+            else:
+                out.extend([a, mv])
+                j += 2
+            continue
+        if flag in hdr_flags:
+            v = val if eq else (rest[j + 1] if j + 1 < len(rest) else "")
+            if AUTH_HEADER_RE.match(v) or flag in ("-b", "--cookie"):
+                name = v.split(":", 1)[0] if ":" in v else ""
+                mv = ("%s: %s" % (name, _ref(key, v))) if name and flag not in ("-b", "--cookie") else _ref(key, v)
+            elif SUSPECT_RE.search(v.split(":", 1)[0]):
+                mr.masked = False
+                mr.reasons.append("undeclared-header")
+                mv = v
+            else:
+                mv = v
+            if eq:
+                out.append("%s=%s" % (flag, mv))
+                j += 1
+            else:
+                out.extend([a, mv])
+                j += 2
+            continue
+        # declared positional shapes
+        m = USERINFO_RE.match(a)
+        if m:
+            out.append(m.group(1) + m.group(2) + ":" + _ref(key, m.group(3)) + "@" + a[m.end():])
+            j += 1
+            continue
+        if IMPACKET_TOOLS_RE.match(tool):
+            m = IMPACKET_RE.match(a)
+            if m:
+                out.append("%s:%s@%s" % (m.group(1), _ref(key, m.group(2)), m.group(3)))
+                j += 1
+                continue
+        # mysql -pSECRET (attached form)
+        if tool == "mysql" and a.startswith("-p") and len(a) > 2:
+            out.append("-p" + _ref(key, a[2:]))
+            j += 1
+            continue
+        if tool == "xfreerdp" and a.lower().startswith(("/p:", "/pth:")):
+            pre = a.split(":", 1)[0]
+            out.append(pre + ":" + _ref(key, a.split(":", 1)[1]))
+            j += 1
+            continue
+        # unclassifiable credential-looking shapes
+        if a.startswith("-"):
+            if SUSPECT_RE.search(flag.lstrip("-")) or (a in SHORT_SUSPECT and a not in non_cred):
+                mr.masked = False
+                mr.reasons.append("undeclared-flag:%s" % flag[:32])
+            elif eq and _suspect_kv(val):
+                mr.masked = False
+                mr.reasons.append("suspect-kv")
+        else:
+            if _suspect_kv(a):
+                mr.masked = False
+                mr.reasons.append("suspect-kv")
+            elif ":" in a and "@" in a and not a.startswith(("/", ".")):
+                mr.masked = False
+                mr.reasons.append("userinfo-shape")
+            if tool in POSITIONAL_SECRET_TOOLS:
+                prev = rest[j - 1] if j > 0 else ""
+                if share_seen and prev not in SMB_VALUE_FLAGS:
+                    mr.masked = False
+                    mr.reasons.append("positional-secret")
+                if a.startswith(("//", "\\\\")):
+                    share_seen = True
+        out.append(a)
+        j += 1
+    return out
+
+
+# ─────────────────────────────── targets ──────────────────────────────────
+
+IPV4_TOKEN_RE = re.compile(r"(?<![\d.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(/\d{1,2})?(?![\d.])")
+
+
+def load_box_map(evdir, profile_path):
+    """Return (map_dict or None, fault or None). Shape:
+    {"teams":[{"cidr": "...", "team": int}], "host_octets": {"<octet>": "NAME"},
+     "jump_hosts": ["jumpbox"], "jump_addrs": ["..."]}"""
+    src = None
+    if profile_path and os.path.isfile(profile_path):
+        try:
+            import yaml   # optional; absent -> fall through to box-map.json
+            with open(profile_path, "r", encoding="utf-8") as f:
+                prof = yaml.safe_load(f) or {}
+            src = prof.get("evidence_box_map") if isinstance(prof, dict) else None
+        except ImportError:
+            src = None
+        except Exception:
+            return None, "profile-unreadable"
+    if src is None:
+        p = os.path.join(evdir, "box-map.json")
+        try:
+            fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            return None, None
+        except OSError:
+            return None, "box-map-unreadable"
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
+                src = json.loads(f.read(1 << 20))
+        except Exception:
+            return None, "box-map-unparseable"
+    try:
+        teams = []
+        for t in src.get("teams", []):
+            team = t["team"]
+            if not isinstance(team, int) or isinstance(team, bool):
+                return None, "box-map-bad-team"
+            teams.append((ipaddress.IPv4Network(t["cidr"], strict=True), team))
+        octets = {str(k): str(v)[:32] for k, v in (src.get("host_octets") or {}).items()}
+        return {"teams": teams, "host_octets": octets,
+                "jump_hosts": tuple(src.get("jump_hosts") or ("jumpbox",)),
+                "jump_addrs": frozenset(src.get("jump_addrs") or ())}, None
+    except Exception:
+        return None, "box-map-invalid"
+
+
+def resolve_addr(addr, bmap):
+    """-> (team or None, host or None, ip_ref or None)."""
+    if not bmap:
+        return None, None, None
+    ip = ipaddress.IPv4Address(addr)
+    hits = [team for net, team in bmap["teams"] if ip in net]
+    if len(hits) != 1:
+        return None, None, None
+    team = hits[0]
+    octet = addr.rsplit(".", 1)[1]
+    host = bmap["host_octets"].get(octet)
+    return team, host, "t%d.%s" % (team, octet)
+
+
+def extract_targets(segments, bmap):
+    """Addresses/CIDRs from the unwrapped simple commands. Returns
+    (addrs ordered unique, cidrs ordered unique, targetset frozenset)."""
+    addrs, cidrs = [], []
+    jump = bmap["jump_addrs"] if bmap else frozenset()
+    for argv in segments:
+        for a in argv[1:]:
+            for m in IPV4_TOKEN_RE.finditer(a):
+                try:
+                    if m.group(2):
+                        n = ipaddress.IPv4Network(m.group(1) + m.group(2), strict=False)
+                        if str(n) not in cidrs and n.num_addresses > 1:
+                            cidrs.append(str(n))
+                        elif n.num_addresses == 1 and str(n.network_address) not in addrs:
+                            addrs.append(str(n.network_address))
+                    else:
+                        ip = str(ipaddress.IPv4Address(m.group(1)))
+                        if ip not in jump and ip not in addrs:
+                            addrs.append(ip)
+                except ValueError:
+                    continue
+    return addrs, cidrs
+
+
+def in_target_set(addr, addrs, cidrs):
+    if addr in addrs:
+        return True
+    ip = ipaddress.IPv4Address(addr)
+    return any(ip in ipaddress.IPv4Network(c) for c in cidrs)
+
+
+# ─────────────────────────────── secrets detector ─────────────────────────
+
+SECRET_RES = [re.compile(p) for p in (
+    rb"(?i)(password|passwd|pwd|secret|token|api[_-]?key)\s*[:=]",
+    rb"\b[0-9a-fA-F]{32}:[0-9a-fA-F]{32}\b",
+    rb"\$[0-9a-z]{1,2}\$[./0-9A-Za-z]{4,}\$",
+    rb"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    rb"\[\+\] \S+[\\/]\S+:\S+",
+)]
+# credential-key pattern `key[=:]value`. The value may not be a
+# pointer (<CRED:...>) or a placeholder (<MASKED>); those are what masking leaves.
+CRED_KV_RE = re.compile(
+    rb"(?i)(?<![A-Za-z0-9])(passw(?:or)?d|pass|pwd|secret|token|api[_-]?key|auth(?:orization)?"
+    rb"|credentials?|cookie|session[_-]?id|bearer)\s*[=:]")
+FORCE_SECRETS = frozenset(["cred_recovery", "data_recovery"])
+_POINTER_AFTER = re.compile(rb"[ \t]*(<CRED:|<MASKED>)")
+
+
+def secret_hits(data):
+    """defence in depth for OUTWARD bytes (bundle files, submit.md):
+    labels of every detector pattern that matches anywhere in `data` (no
+    cap). A key=value match whose value is a <CRED:..> pointer or <MASKED>
+    is not a hit. Empty list = no hit."""
+    if isinstance(data, str):
+        data = data.encode("utf-8", "surrogateescape")
+    hits = []
+    kv_like = (SECRET_RES[0], CRED_KV_RE)
+    for n, r in enumerate(list(SECRET_RES) + [CRED_KV_RE]):
+        for m in r.finditer(data):
+            if r in kv_like and _POINTER_AFTER.match(data, m.end()):
+                continue
+            hits.append("p%d" % n)
+            break
+    return hits
+
+
+def contains_secrets(action_class, raw):
+    if action_class in FORCE_SECRETS:
+        return True                        # forced; the detector can only raise
+    if len(raw) > ev_parsers.PARSE_CAP_BYTES:
+        return True                        # unscanned bytes are treated as secret
+    return any(r.search(raw) for r in SECRET_RES) or bool(CRED_KV_RE.search(raw))
+
+
+# ─────────────────────────────── outward command rendering ─────────
+
+OUT_MASK = "<MASKED>"
+CRED_TOKEN_RE = re.compile(r"<CRED:[^<>\s]*>")
+_OUT_FLAG = re.compile(r"^(?:-[A-Za-z0-9]{1,4}|--[a-z][a-z0-9-]{1,30})$")
+_OUT_WORD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$")
+_OUT_PROTO = frozenset(["smb", "ssh", "winrm", "ldap", "ldaps", "mssql", "rdp", "wmi", "ftp", "vnc",
+                        "http", "https", "nfs", "mysql", "postgres", "redis", "snmp", "telnet"])
+_OUT_PIECE = re.compile(r"(\x02\d+\x03|(?<![\d.])\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d{1,5})?(?:/\d{1,2})?(?![\d.])"
+                        r"|(?i:https?|smb|ldaps?|ftp|ssh|rdp|mssql|winrm)://)")
+_OUT_SEPS = frozenset(["", "/", "@", ":", "//", "=", ",", "\\\\", "\\"])
+_OUT_IP_OR_REF = re.compile(r"\x02\d+\x03|(?<![\d.])\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![\d.])")
+
+
+def _out_fragment(tok, refs):
+    """A token that holds an address or a <CRED:> pointer: keep those (and
+    URL schemes and bare separators); every other run becomes <MASKED>."""
+    parts = _OUT_PIECE.split(tok)
+    out = []
+    for n, p in enumerate(parts):
+        if n % 2 == 1:
+            m = re.match(r"^\x02(\d+)\x03$", p)
+            out.append(refs[int(m.group(1))] if m else p)
+        elif p in _OUT_SEPS:
+            out.append(p)
+        else:
+            lead = p[0] if p[0] in "/@:=,\\" else ""
+            trail = p[-1] if (len(p) > 1 and p[-1] in "/@:=,\\") else ""
+            out.append(lead + OUT_MASK + trail)
+    return "".join(out)
+
+
+def render_outward(cmd_text, depth=0):
+    """the command text for an OUTWARD artifact (bundle header,
+    submit.md notes), rendered from a POSITIVE allowlist, the way the output
+    derivative is. Survivors: the command word of each simple command and
+    its wrappers, flag-shaped tokens, a short number right after a flag
+    (ports, levels), protocol words, IPv4 addresses / ip:port / CIDRs,
+    <CRED:...> pointers, shell operators and fd redirections. Every other
+    token, or run inside a token, becomes <MASKED>. Input is the LOCAL
+    (already masked) command text."""
+    if not isinstance(cmd_text, str) or depth > 3:
+        return OUT_MASK
+    refs = []
+
+    def _ref(m):
+        refs.append(m.group(0))
+        return "\x02%d\x03" % (len(refs) - 1)
+    text = CRED_TOKEN_RE.sub(_ref, cmd_text)
+    try:
+        toks = _tokenize(text)
+    except ValueError:
+        return OUT_MASK
+    out = []
+    cmd_pos = True          # next token is a command word
+    prev_wrapper = None     # the wrapper whose options may follow at command position
+    prev = None
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t.isdigit() and i + 1 < len(toks) and toks[i + 1] in REDIRECTS:
+            out.append(t)                       # fd number of a redirection
+            prev = t
+            i += 1
+            continue
+        if t in REDIRECTS:
+            out.append(t)
+            if i + 1 < len(toks):
+                tgt = toks[i + 1]
+                out.append(tgt if (t in (">&", "<&") and (tgt.isdigit() or tgt == "-")) else OUT_MASK)
+            prev = None
+            i += 2
+            continue
+        if _is_op(t):
+            out.append(t)
+            cmd_pos = True
+            prev_wrapper = None
+            prev = None
+            i += 1
+            continue
+        m = re.match(r"^\x02(\d+)\x03$", t)
+        if m:
+            r = refs[int(m.group(1))]
+        elif cmd_pos and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+            name, _, val = t.partition("=")
+            r = name + "=" + (_out_fragment(val, refs) if _OUT_IP_OR_REF.search(val) else OUT_MASK)
+            prev = None
+            out.append(r)
+            i += 1
+            continue
+        elif cmd_pos and prev_wrapper and (_OUT_FLAG.match(t) or (prev_wrapper == "timeout" and
+                                                                  re.match(r"^\d{1,5}[smh]?$", t))):
+            r = t                               # a wrapper's own option; still at command position
+        elif cmd_pos:
+            base = os.path.basename(t)
+            r = base if _OUT_WORD.match(base) else OUT_MASK
+            cmd_pos = base in WRAPPERS
+            prev_wrapper = base if cmd_pos else None
+        elif _OUT_FLAG.match(t):
+            r = t
+        elif t.startswith("--") and "=" in t and _OUT_FLAG.match(t.split("=", 1)[0]):
+            f, _, v = t.partition("=")
+            r = f + "=" + (_out_fragment(v, refs) if _OUT_IP_OR_REF.search(v) else OUT_MASK)
+        elif t.isdigit() and len(t) <= 5 and prev is not None and _OUT_FLAG.match(prev):
+            r = t
+        elif t.lower() in _OUT_PROTO and t.isalpha():
+            r = t
+        elif re.search(r"\s", t):
+            r = "'" + render_outward(_unref(t, refs), depth + 1) + "'"   # nested command string
+        elif _OUT_IP_OR_REF.search(t):
+            r = _out_fragment(t, refs)
+        else:
+            r = OUT_MASK
+        out.append(r)
+        prev = t
+        i += 1
+    return " ".join(out)
+
+
+def _unref(t, refs):
+    return re.sub(r"\x02(\d+)\x03", lambda m: refs[int(m.group(1))], t)
+
+
+# ─────────────────────────────── commit (called by tools/ev) ──────────────
+
+def add_args(p):
+    p.add_argument("--pending", default="")
+    p.add_argument("--class", dest="action_class", default="")
+    p.add_argument("--team", default="")
+    p.add_argument("--claim", default="")
+    p.add_argument("--agent", default="manual")
+    p.add_argument("--operator", default="")
+    p.add_argument("--rc", default="")
+    p.add_argument("--ts-start", default="")
+    p.add_argument("--ts-end", default="")
+    p.add_argument("--interrupted", default="0")
+    p.add_argument("--fault", action="append", default=[])
+    p.add_argument("--profile", default=os.environ.get("EV_PROFILE")
+                   or os.path.join(evlog.HERE, os.pardir, "engagement-profile.yaml"))
+
+
+def _read_pending(evdir, name):
+    """Read out/<name> (the tee target) safely. Returns bytes or None."""
+    if not name or "/" in name or not name.startswith(".pending-"):
+        return None
+    try:
+        dfd = evlog.open_evdir(evdir, create=False)
+    except evlog.EvLogError:
+        return None
+    try:
+        ofd = evlog.open_subdir(dfd, "out", create=False)
+        try:
+            fd = evlog._open_regular(ofd, name, os.O_RDONLY)
+            try:
+                chunks = []
+                while True:
+                    b = os.read(fd, 1 << 20)
+                    if not b:
+                        break
+                    chunks.append(b)
+                return b"".join(chunks)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(ofd)
+    except (OSError, evlog.EvLogError):
+        return None
+    finally:
+        os.close(dfd)
+
+
+_HDR_CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+HDR_VALUE_CAP = 1024
+
+
+def _hdr_value(k, v):
+    """one header value on one line. CR, LF and every control byte are
+    stripped and the length capped, so no caller field can add a header line.
+    `cmd` is JSON (control characters already escaped) and is not capped,
+    because a cut JSON string would not parse."""
+    v = _HDR_CTRL.sub("", "" if v is None else str(v))
+    return v if k == "cmd" else v[:HDR_VALUE_CAP]
+
+
+def _header(assign, meta):
+    seqs = assign.get("seqs")
+    rng = ("%d-%d" % (seqs[0], seqs[-1])) if seqs else "provisional (spilled; seq at reconcile)"
+    rows = [
+        ("schema", evlog.SCHEMA),
+        ("batch_id", assign.get("batch_id")),
+        ("event_ids", ",".join(assign.get("ids") or [])),
+        ("seq", rng),
+        ("ts_start", meta["ts_start"]),
+        ("ts_end", meta["ts_end"]),
+        ("operator", meta["operator"]),
+        ("agent", meta["agent"]),
+        ("action_class", meta["action_class"]),
+        ("targets", " ".join(meta["target_desc"]) or "-"),
+        ("rc", "null (interrupted)" if meta["interrupted"] else str(meta["rc"])),
+        ("parser", meta["parser"] or "none (result unknown unless attested)"),
+        ("cmd_masked", "true" if meta["cmd_masked"] else "false"),
+        ("cmd", json.dumps(meta["cmd_text"])),
+        ("log_faults", ",".join(meta["faults"]) or "-"),
+    ]
+    lines = ["# ev-v1 out header"] + ["# %s: %s" % (k, _hdr_value(k, v)) for k, v in rows]
+    lines.append("# --- output begins (raw, as captured; stdout+stderr) ---")
+    return ("\n".join(lines) + "\n").encode("ascii", "replace")
+
+
+def commit(args):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    evdir = args.dir
+    faults = [f for f in args.fault if f]
+    cmd_text = sys.stdin.buffer.read(65536).decode("utf-8", "surrogateescape")
+    interrupted = args.interrupted == "1"
+    rc = None
+    if not interrupted:
+        try:
+            rc = int(args.rc)
+        except ValueError:
+            faults.append("rc-missing")
+    try:
+        key = evlog.load_key(evdir)
+    except evlog.EvLogError as e:
+        key = None
+        faults.append(e.reason)
+    bmap, bfault = load_box_map(evdir, args.profile)
+    if bfault:
+        faults.append(bfault)
+    elif bmap is None:
+        faults.append("box-map-absent")      # no team derivation is possible
+    jump = bmap["jump_hosts"] if bmap else ("jumpbox",)
+    try:
+        mr = mask_command(cmd_text, key, jump)
+    except Exception:
+        mr = MaskResult()
+        mr.masked = False
+        mr.reasons.append("masker-error")
+        mr.text = "<UNMASKED>"
+        faults.append("masker-error")
+    if not mr.masked:
+        faults.append("cmd-unmasked")
+    addrs, cidrs = extract_targets(mr.segments, bmap)
+    raw = _read_pending(evdir, os.path.basename(args.pending)) if args.pending else None
+    if raw is None:
+        faults.append("output-not-captured")
+        raw = b""
+    claim = args.claim or None
+    if claim is not None and claim not in evlog.CLAIMS:
+        faults.append("bad-claim")
+    action_class = args.action_class
+    hint_team = None
+    if args.team:
+        try:
+            hint_team = int(args.team)
+        except ValueError:
+            faults.append("bad-team-hint")
+
+    # parser: only for a single simple command whose tool has a selected parser
+    parser = None
+    pres = None
+    if len(mr.segments) == 1 and not mr.compound:
+        parser = ev_parsers.select(os.path.basename(mr.segments[0][0]))
+    elif len(mr.segments) > 1:
+        pass
+    tset = set(addrs)
+    if parser is not None:
+        # CIDR members become targetable only through the parser's own lines
+        pres = ev_parsers.run(parser, mr.segments[0], _expand_for_parser(addrs, cidrs, raw),
+                              raw, rc, faults + (["interrupted"] if interrupted else []), claim)
+        if "parser-error" in pres.warnings:
+            faults.append("parser-error")
+        if pres.anomaly:
+            faults.append("parser-anomaly")
+    truncated = len(raw) > ev_parsers.PARSE_CAP_BYTES
+
+    # records: explicit addresses, then parser-attributed CIDR members, else CIDRs
+    targets = []
+    for a in addrs:
+        targets.append(("addr", a))
+    if pres is not None:
+        for a in sorted(pres.per_target, key=lambda s: tuple(int(x) for x in s.split("."))):
+            if a not in tset and in_target_set(a, addrs, cidrs):
+                targets.append(("addr", a))
+    covered = {a for k, a in targets}
+    for c in cidrs:
+        if not any(ipaddress.IPv4Address(a) in ipaddress.IPv4Network(c) for a in covered):
+            targets.append(("cidr", c))
+    if not targets:
+        targets.append(("none", None))
+
+    secrets_flag = contains_secrets(action_class, raw)
+    records, descs = [], []
+    for kind, val in targets:
+        team = host = ip_ref = None
+        if kind == "addr":
+            team, host, ip_ref = resolve_addr(val, bmap)
+        elif kind == "cidr" and bmap:
+            net = ipaddress.IPv4Network(val)
+            hits = {t for n, t in bmap["teams"] if net.subnet_of(n)}
+            team = hits.pop() if len(hits) == 1 else None
+        conflict = False
+        from_hint = False
+        if hint_team is not None:
+            if team is None:
+                team = hint_team
+                from_hint = True             # a hint is never a derivation
+            elif team != hint_team:
+                conflict = True
+        pr = pres.get(val) if (pres is not None and kind == "addr") else {"result": "unknown", "indicator": None, "lines": None}
+        result = pr["result"]
+        if faults or interrupted or truncated or conflict or from_hint or team is None:
+            if result == "success":
+                result = "unknown"
+        rec = {
+            "kind": "action", "action_class": action_class,
+            "ts_start": args.ts_start, "ts_end": args.ts_end or None,
+            "operator": args.operator or None, "agent": args.agent or "manual",
+            "target": {"team": team, "host": host, "ip_ref": ip_ref,
+                       "addr": val if kind != "none" else None, "service": None},
+            "result": result, "indicator": pr["indicator"], "claim": claim,
+            "rc": None if interrupted else rc,
+            "cmd_ref": "ev", "cmd_hmac": evlog.keyed_digest(key, cmd_text) if key else None,
+            "parser": pres.parser_id if pres is not None else None,
+            "_lines": pr["lines"],        # writer-private; never persisted
+        }
+        if interrupted:
+            rec["interrupted"] = True
+        if conflict:
+            rec["team_hint_conflict"] = True
+        if from_hint:
+            rec["team_source"] = "hint"
+        records.append(rec)
+        descs.append("%s=%s" % (ip_ref or val or "-", "t%s" % team if team is not None else "team?"))
+
+    if any(r["claim"] is not None and r["claim"] not in evlog.CLAIMS for r in records):
+        for r in records:
+            r["claim"] = None
+    for r in records:
+        if faults:
+            r["log_faults"] = sorted(set(faults))
+            r["result"] = "unknown" if r["result"] == "success" else r["result"]
+
+    meta = {"ts_start": args.ts_start, "ts_end": args.ts_end, "operator": args.operator,
+            "agent": args.agent, "action_class": action_class, "target_desc": descs,
+            "interrupted": interrupted, "rc": rc, "parser": pres.parser_id if pres else None,
+            "cmd_masked": mr.masked, "cmd_text": mr.text, "faults": sorted(set(faults))}
+    created = []
+
+    def finalize(assign, recs):
+        hdr = _header(assign, meta)
+        hlines = hdr.count(b"\n")
+        data = hdr + raw
+        name = "%s.txt" % assign["batch_id"]
+        dfd = evlog.open_evdir(evdir, create=False)
+        try:
+            ofd = evlog.open_subdir(dfd, "out", create=True)
+            try:
+                evlog.create_new_file(ofd, name, data)
+                created.append(name)
+            finally:
+                os.close(ofd)
+        finally:
+            os.close(dfd)
+        digest = hashlib.sha256(data).hexdigest()
+        file_lines = data.split(b"\n")
+        patches = []
+        for r in recs:
+            lines = ex = None
+            if r.get("_lines"):
+                a, b = map(int, r["_lines"].split("-"))
+                lines = "%d-%d" % (a + hlines, b + hlines)
+                if key is not None:
+                    ex = evlog.keyed_digest(key, b"\n".join(file_lines[a + hlines - 1:b + hlines]) + b"\n")
+            patches.append({"out": {"path": "out/%s" % name, "sha256": digest, "bytes": len(data),
+                                    "lines": lines, "excerpt_hmac": ex,
+                                    "contains_secrets": secrets_flag, "cmd_masked": mr.masked,
+                                    "truncated": truncated}})
+        return patches
+
+    res = evlog.append(records, evdir=evdir, batch=True, finalize=finalize)
+    # remove the pending tee file only once the output landed in a final file
+    if res.status != "none" and created:
+        _unlink_pending(evdir, os.path.basename(args.pending))
+    if res.status == "ledger" and not faults and not res.faults:
+        print("OK %s" % " ".join(i or "-" for i in res.ids))
+        return 0
+    if res.status == "none":
+        print("FAIL NO-RECORD %s" % (res.reason or "unknown"))
+        return 5
+    reason = (res.faults[0] if res.faults else faults[0]) if (res.faults or faults) else "spilled"
+    first = next((i for i in res.ids if i), "-")
+    print("FAIL %s %s" % (reason, first))
+    return 4
+
+
+def _expand_for_parser(addrs, cidrs, raw):
+    """Target set given to the parser: explicit addresses plus any address
+    the output names that lies inside a commanded CIDR. Output-only
+    addresses outside the command's ranges never enter."""
+    s = set(addrs)
+    if cidrs:
+        nets = [ipaddress.IPv4Network(c) for c in cidrs]
+        for m in IPV4_TOKEN_RE.finditer(raw[:ev_parsers.PARSE_CAP_BYTES].decode("latin-1")):
+            try:
+                ip = ipaddress.IPv4Address(m.group(1))
+            except ValueError:
+                continue
+            if any(ip in n for n in nets):
+                s.add(str(ip))
+    return s
+
+
+def _unlink_pending(evdir, name):
+    if not name.startswith(".pending-") or "/" in name:
+        return
+    try:
+        dfd = evlog.open_evdir(evdir, create=False)
+        try:
+            ofd = evlog.open_subdir(dfd, "out", create=False)
+            try:
+                os.unlink(name, dir_fd=ofd)
+            finally:
+                os.close(ofd)
+        finally:
+            os.close(dfd)
+    except (OSError, evlog.EvLogError):
+        pass

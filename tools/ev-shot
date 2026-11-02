@@ -1,0 +1,534 @@
+#!/usr/bin/env -S python3 -I
+"""
+ev-shot -- bind an image to the ev-v1 ledger as a `capture` record.
+
+  ev-shot --auth <event_id> <url> [--cookie-file <0600 file>]
+  ev-shot --public <url> [--parent <event_id>]
+  ev-shot --desktop --parent <event_id>
+  ev-shot --desktop            (TTY only: renders the newest action's team/host
+                                and asks for confirmation; refuses without a TTY)
+
+CAPTURE BACKEND (--auth / --public). Capture happens on the jumpbox in the
+real design. This tool does not know the jumpbox's capture tool options, so
+the backend is CONFIGURED, not built in: <evdir>/ev-shot.json
+  {"backend": ["/abs/path/to/backend", "...fixed args..."],
+   "backend_timeout_s": 120,
+   "desktop_dir": "/abs/path/to/screenshots", "desktop_window_s": 900}
+The backend is exec'd as an argv list (never a shell) with
+  --mode authenticated|public_state --url <url> --out <local path chosen here>
+  --remote-name <name chosen here> [--cookie-file <path>]
+It must write the image to --out and print ONE JSON line on stdout with
+final_url, http_status, title (any it cannot report -> omit; recorded null,
+which the gate treats as a failure for an access claim).
+STATUS: the authenticated-capture backend is UNVERIFIED pending the dry run
+on the training range (evidence design debrief §3.4 open question; not published).
+
+ev-shot never re-runs a target command (no terminal mode). It copies bytes,
+hashes them on the laptop, and records by reference. It never renders or
+displays an image. The ONE decode is the perceptual hash:
+the bytes are decoded to grayscale only to compute a 64-bit DCT phash, under
+a file-size cap (IMG_CAP), a pixel cap (PHASH_MAX_PIXELS) checked from the
+header BEFORE any pixel data is decompressed, and a decompressed-size cap.
+PNG is decoded by a small stdlib-only reader; JPEG (desktop screenshots)
+needs Pillow, with the same caps set. An image it cannot hash within the caps
+is recorded phash:null and a WARN is printed (the gate then REJECTs it on an
+access/change finding: fail-closed).
+
+--auth binds a page to its session record: the URL host must be the parent
+action's own target address, so another team's page cannot back this
+team's access claim.
+
+Target-supplied strings (title, final_url) are stripped of
+control characters, length-capped, and printed inside a labelled data frame.
+`shows` is always "unknown": ev-shot does not self-describe auth state.
+"""
+
+import glob
+import json
+import math
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import evlog          # noqa: E402
+import ev_build       # noqa: E402
+
+IMG_CAP = 50 * 1024 * 1024
+URL_RE = re.compile(r"^https?://[^\s/?#]+[^\s]*$")
+
+# ─────────────────────────── perceptual hash (caps) ────────────
+PHASH_MAX_PIXELS = 40 * 1000 * 1000      # any decoder: refuse above this (header check first)
+PHASH_MAX_PIXELS_STDLIB = 5 * 1000 * 1000  # the pure-Python PNG path is slow; refuse above this
+PHASH_MAX_SIDE = 20000
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_N = 32                                  # DCT input size; the hash is the top-left 8x8
+
+
+class PhashError(Exception):
+    pass
+
+
+def _png_gray(data, max_pixels=PHASH_MAX_PIXELS_STDLIB):
+    """(width, height, rows of 8-bit gray bytes) from PNG bytes. 8-bit depth,
+    non-interlaced only. Dimensions are checked from IHDR before any IDAT is
+    decompressed, and decompression is bounded to the exact expected size."""
+    if not data.startswith(_PNG_SIG):
+        raise PhashError("not a PNG")
+    pos, ihdr, plte, idat = 8, None, None, []
+    while pos + 8 <= len(data):
+        ln, typ = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + ln]
+        if len(body) != ln or pos + 12 + ln > len(data):
+            raise PhashError("truncated chunk")
+        crc = struct.unpack(">I", data[pos + 8 + ln:pos + 12 + ln])[0]
+        if zlib.crc32(typ + body) & 0xffffffff != crc:
+            raise PhashError("chunk crc")
+        pos += 12 + ln
+        if typ == b"IHDR":
+            if ln != 13:
+                raise PhashError("bad IHDR")
+            ihdr = struct.unpack(">IIBBBBB", body)
+            w, h, depth, ctype, _, _, inter = ihdr
+            if w == 0 or h == 0 or w > PHASH_MAX_SIDE or h > PHASH_MAX_SIDE or w * h > max_pixels:
+                raise PhashError("dimensions over the pixel cap")
+            if depth != 8 or ctype not in _PNG_CHANNELS or inter != 0:
+                raise PhashError("unsupported PNG layout")
+        elif typ == b"PLTE":
+            plte = body
+        elif typ == b"IDAT":
+            idat.append(body)
+        elif typ == b"IEND":
+            break
+    if ihdr is None or not idat:
+        raise PhashError("no image data")
+    w, h, _, ctype, _, _, _ = ihdr
+    ch = _PNG_CHANNELS[ctype]
+    stride = w * ch
+    want = h * (stride + 1)
+    d = zlib.decompressobj()
+    raw = d.decompress(b"".join(idat), want + 1)       # bounded: a bomb stops here
+    if len(raw) != want:
+        raise PhashError("decompressed size differs from the header")
+    rows, prev = [], bytearray(stride)
+    for y in range(h):
+        f = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        if f == 1:
+            for i in range(ch, stride):
+                line[i] = (line[i] + line[i - ch]) & 255
+        elif f == 2:
+            line = bytearray((a + b) & 255 for a, b in zip(line, prev))
+        elif f == 3:
+            for i in range(stride):
+                line[i] = (line[i] + (((line[i - ch] if i >= ch else 0) + prev[i]) >> 1)) & 255
+        elif f == 4:
+            for i in range(stride):
+                a = line[i - ch] if i >= ch else 0
+                b = prev[i]
+                c = prev[i - ch] if i >= ch else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else (b if pb <= pc else c))) & 255
+        elif f != 0:
+            raise PhashError("bad filter type")
+        prev = line
+        rows.append(_to_gray(bytes(line), ctype, plte))
+    return w, h, rows
+
+
+def _to_gray(line, ctype, plte):
+    if ctype == 0:
+        return line
+    if ctype == 4:
+        return line[0::2]
+    if ctype == 3:
+        if plte is None:
+            raise PhashError("palette missing")
+        pal = [(plte[i] * 299 + plte[i + 1] * 587 + plte[i + 2] * 114) // 1000 for i in range(0, len(plte) - 2, 3)]
+        try:
+            return bytes(pal[i] for i in line)
+        except IndexError:
+            raise PhashError("palette index out of range")
+    step = 3 if ctype == 2 else 4
+    r, g, b = line[0::step], line[1::step], line[2::step]
+    return bytes((x * 299 + y * 587 + z * 114) // 1000 for x, y, z in zip(r, g, b))
+
+
+def _pil_gray(data):
+    """Pillow path (JPEG, or large PNG), same caps. Dimensions are read from the
+    header (Image.open is lazy) and checked before load()."""
+    import io
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = PHASH_MAX_PIXELS
+    try:
+        im = Image.open(io.BytesIO(data), formats=["PNG", "JPEG"])
+        w, h = im.size
+        if w == 0 or h == 0 or w > PHASH_MAX_SIDE or h > PHASH_MAX_SIDE or w * h > PHASH_MAX_PIXELS:
+            raise PhashError("dimensions over the pixel cap")
+        g = im.convert("L").tobytes()
+    except PhashError:
+        raise
+    except Image.DecompressionBombError:
+        raise PhashError("dimensions over the pixel cap")
+    except Exception as e:
+        raise PhashError("decode failed (%s)" % type(e).__name__)
+    return w, h, [g[y * w:(y + 1) * w] for y in range(h)]
+
+
+def _bands(n):
+    return [(k * n // _N, max(k * n // _N + 1, (k + 1) * n // _N)) for k in range(_N)]
+
+
+_COS = [[math.cos((2 * x + 1) * u * math.pi / (2 * _N)) for x in range(_N)] for u in range(8)]
+
+
+def phash_gray(w, h, rows):
+    """64-bit DCT perceptual hash of a grayscale image: box-average to 32x32,
+    2-D DCT-II, top-left 8x8 coefficients, bit = coefficient > median of the
+    63 non-DC coefficients. Returns 16 lowercase hex characters."""
+    xb, yb = _bands(w), _bands(h)
+    small = []
+    for y0, y1 in yb:
+        acc = [0] * _N
+        for y in range(y0, y1):
+            row = rows[y]
+            for k, (x0, x1) in enumerate(xb):
+                acc[k] += sum(row[x0:x1])
+        small.append([acc[k] / float((y1 - y0) * (xb[k][1] - xb[k][0])) for k in range(_N)])
+    tmp = [[sum(_COS[u][x] * small[y][x] for x in range(_N)) for u in range(8)] for y in range(_N)]
+    coef = [[sum(_COS[v][y] * tmp[y][u] for y in range(_N)) for u in range(8)] for v in range(8)]
+    flat = [coef[v][u] for v in range(8) for u in range(8)]
+    ac = sorted(flat[1:])
+    med = (ac[31] + ac[32]) / 2.0
+    bits = 0
+    for c in flat:
+        bits = (bits << 1) | (1 if c > med else 0)
+    return "%016x" % bits
+
+
+def compute_phash(data, use_pil=None):
+    """-> (16-hex phash, None) or (None, reason). Never raises. `data` is the
+    image bytes (already under IMG_CAP). PNG within the stdlib pixel cap is
+    decoded by the stdlib reader; anything else needs Pillow."""
+    if len(data) > IMG_CAP:
+        return None, "image over the size cap"
+    try:
+        if data.startswith(_PNG_SIG) and len(data) >= 24:
+            w, h = struct.unpack(">II", data[16:24])        # IHDR is always the first chunk
+            if w == 0 or h == 0 or w > PHASH_MAX_SIDE or h > PHASH_MAX_SIDE or w * h > PHASH_MAX_PIXELS:
+                return None, "dimensions over the pixel cap"
+            if use_pil is None:
+                use_pil = w * h > PHASH_MAX_PIXELS_STDLIB
+        elif use_pil is None:
+            use_pil = True
+        if use_pil:
+            try:
+                import PIL  # noqa: F401
+            except ImportError:
+                return None, "Pillow not installed (needed for this image)"
+            w, h, rows = _pil_gray(data)
+        else:
+            w, h, rows = _png_gray(data)
+        return phash_gray(w, h, rows), None
+    except PhashError as e:
+        return None, str(e)
+    except Exception as e:
+        return None, "phash failed (%s)" % type(e).__name__
+
+
+def _die(msg, code=2):
+    print("EV-SHOT: FAIL %s" % msg)
+    sys.exit(code)
+
+
+def _load_conf(evdir):
+    p = os.path.join(evdir, "ev-shot.json")
+    try:
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        _die("ev-shot.json unreadable")
+    with os.fdopen(fd, "r", encoding="utf-8") as f:
+        try:
+            c = json.loads(f.read(1 << 16))
+        except ValueError:
+            _die("ev-shot.json unparseable")
+    return c if isinstance(c, dict) else {}
+
+
+def _url_host(url):
+    m = re.match(r"^https?://(?:[^@/]*@)?(\[[^\]]*\]|[^:/?#]+)", url or "")
+    return m.group(1) if m else None
+
+
+def _next_name(img_fd, prefix, ext):
+    existing = set(os.listdir(img_fd))
+    n = 1
+    while "%s-%d%s" % (prefix, n, ext) in existing:
+        n += 1
+    return "%s-%d%s" % (prefix, n, ext)
+
+
+def _store(evdir, prefix, ext, data):
+    """Create img/<prefix>-<n><ext> 0600 O_EXCL O_NOFOLLOW. Returns relpath."""
+    dfd = evlog.open_evdir(evdir)
+    try:
+        ifd = evlog.open_subdir(dfd, "img", create=True)
+        try:
+            for _ in range(50):
+                name = _next_name(ifd, prefix, ext)
+                try:
+                    evlog.create_new_file(ifd, name, data)
+                    return "img/" + name
+                except FileExistsError:
+                    continue
+            _die("could not allocate an image name")
+        finally:
+            os.close(ifd)
+    finally:
+        os.close(dfd)
+
+
+def _read_regular(path, cap=IMG_CAP):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        st = os.fstat(fd)
+        import stat as _st
+        if not _st.S_ISREG(st.st_mode):
+            raise OSError("not a regular file")
+        if st.st_size > cap:
+            raise OSError("image over cap")
+        chunks, total = [], 0
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            total += len(b)
+            if total > cap:
+                raise OSError("image over cap")
+            chunks.append(b)
+        return b"".join(chunks), st.st_mtime
+    finally:
+        os.close(fd)
+
+
+def _parse_ts(s):
+    import calendar
+    return calendar.timegm(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S"))
+
+
+def _resolve_parent(evdir, pid):
+    if not evlog.is_ref_id(pid or ""):
+        _die("parent id is not an event or provisional id")
+    rec, where = evlog.Ledger(evdir).resolve(pid)
+    if rec is None or rec.get("kind") != "action":
+        _die("parent %s does not resolve to an action record" % pid)
+    return rec, where
+
+
+def _capture(evdir, conf, mode, url, cookie_file, remote_name):
+    backend = conf.get("backend")
+    if not (isinstance(backend, list) and backend and all(isinstance(x, str) for x in backend)
+            and os.path.isabs(backend[0])):
+        _die("no capture backend configured (ev-shot.json 'backend': absolute argv list). "
+             "Authenticated capture is UNVERIFIED pending the dry run; use --desktop meanwhile.")
+    stage = tempfile.mkdtemp(prefix=".stage-", dir=evdir)
+    out_path = os.path.join(stage, "capture.img")
+    argv = list(backend) + ["--mode", mode, "--url", url, "--out", out_path,
+                            "--remote-name", remote_name]
+    if cookie_file:
+        argv += ["--cookie-file", cookie_file]
+    meta = {}
+    try:
+        try:
+            p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=float(conf.get("backend_timeout_s", 120)),
+                               shell=False, check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            _die("capture backend failed: %s" % type(e).__name__)
+        if p.returncode != 0:
+            _die("capture backend exited %d" % p.returncode)
+        for line in p.stdout[:65536].decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    o = json.loads(line)
+                    if isinstance(o, dict):
+                        meta = o
+                except ValueError:
+                    pass
+                break
+        try:
+            data, _ = _read_regular(out_path)
+        except OSError as e:
+            _die("backend produced no usable image (%s)" % e)
+    finally:
+        for f in os.listdir(stage):
+            try:
+                os.unlink(os.path.join(stage, f))
+            except OSError:
+                pass
+        os.rmdir(stage)
+    hs = meta.get("http_status")
+    fields = {
+        "final_url": evlog.sanitize(meta.get("final_url"), 512) if isinstance(meta.get("final_url"), str) else None,
+        "http_status": hs if isinstance(hs, int) and not isinstance(hs, bool) and 100 <= hs <= 599 else None,
+        "title": evlog.sanitize(meta.get("title"), 256) if isinstance(meta.get("title"), str) else None,
+    }
+    return data, fields
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(prog="ev-shot")
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--auth", nargs=2, metavar=("EVENT_ID", "URL"))
+    g.add_argument("--public", metavar="URL")
+    g.add_argument("--desktop", action="store_true")
+    ap.add_argument("--parent", default=None)
+    ap.add_argument("--cookie-file", default=None, help="0600 file; never pass a cookie value in argv")
+    ap.add_argument("--dir", default=os.environ.get("EV_DIR") or evlog.DEFAULT_EVDIR)
+    a = ap.parse_args(argv)
+    evdir = a.dir
+    conf = _load_conf(evdir)
+    now = evlog.utc_now()
+
+    team = host = None
+    url = session_ref = parent = None
+    img = {"shows": "unknown", "phash": None}
+
+    if a.auth:
+        parent, url = a.auth
+        rec, _ = _resolve_parent(evdir, parent)
+        session_ref = parent
+        tgt = rec.get("target") or {}
+        team, host = tgt.get("team"), tgt.get("host")
+        mode = "authenticated"
+        # the page must be served by the session record's own target
+        uh = (_url_host(url) or "").lower()
+        if not tgt.get("addr") or uh != str(tgt.get("addr")).lower():
+            _die("url host %s is not the parent's target address %s; an authenticated page binds only to "
+                 "its own session's host" % (evlog.sanitize(uh, 64) or "-", tgt.get("addr") or "(none)"))
+    elif a.public:
+        url = a.public
+        mode = "public_state"
+        if a.parent:
+            rec, _ = _resolve_parent(evdir, a.parent)
+            parent = a.parent
+            tgt = rec.get("target") or {}
+            team, host = tgt.get("team"), tgt.get("host")
+        else:
+            bmap, _ = ev_build.load_box_map(evdir, os.environ.get("EV_PROFILE") or
+                                            os.path.join(evlog.HERE, os.pardir, "engagement-profile.yaml"))
+            h = _url_host(url)
+            if h and re.match(r"^\d{1,3}(\.\d{1,3}){3}$", h):
+                try:
+                    team, host, _ = ev_build.resolve_addr(h, bmap)
+                except ValueError:
+                    pass
+    else:
+        mode = "operator_desktop"
+        if a.parent:
+            parent = a.parent
+            rec, _ = _resolve_parent(evdir, parent)
+        else:
+            # never bind to "the last record" silently
+            if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                _die("--desktop needs --parent <event_id> (no TTY for an interactive confirm)")
+            rec = evlog.Ledger(evdir).last("action")
+            if rec is None:
+                _die("no action record to bind to")
+            parent = rec.get("event_id")
+            tgt = rec.get("target") or {}
+            print("Bind newest screenshot to %s team=%s host=%s class=%s ?"
+                  % (parent, tgt.get("team"), tgt.get("host"), rec.get("action_class")))
+            if input("Type the team number to confirm: ").strip() != str(tgt.get("team")):
+                _die("not confirmed", 1)
+        tgt = rec.get("target") or {}
+        team, host = tgt.get("team"), tgt.get("host")
+        ddir = conf.get("desktop_dir") or os.environ.get("EV_SHOT_DESKTOP_DIR")
+        if not ddir or not os.path.isdir(ddir):
+            _die("desktop_dir not configured or missing")
+        cands = []
+        for pat in ("*.png", "*.jpg", "*.jpeg"):
+            for f in glob.glob(os.path.join(glob.escape(ddir), pat)):
+                if os.path.islink(f) or not os.path.isfile(f):
+                    continue
+                cands.append((os.lstat(f).st_mtime, f))
+        if not cands:
+            _die("no screenshot found in desktop_dir")
+        mtime, newest = max(cands)
+        start = _parse_ts(rec.get("ts_start"))
+        window = float(conf.get("desktop_window_s", 900))
+        if not (start <= mtime <= start + window):
+            _die("newest screenshot mtime is outside [parent ts_start, +%ds]; refusing to bind" % window)
+        try:
+            data, _ = _read_regular(newest)
+        except OSError as e:
+            _die("screenshot unreadable (%s)" % e)
+        ext = os.path.splitext(newest)[1].lower()
+        rel = _store(evdir, "%s-d" % parent, ext, data)
+        _set_phash(img, data)
+        img.update({"path": rel, "sha256": __import__("hashlib").sha256(data).hexdigest(),
+                    "bytes": len(data), "mode": mode, "session_ref": None, "url": None,
+                    "final_url": None, "http_status": None, "title": None,
+                    "source_mtime_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime))})
+        return _record(evdir, parent, team, host, img, now)
+
+    if not URL_RE.match(url or ""):
+        _die("url must be http(s)://host/...")
+    if a.cookie_file:
+        st = os.lstat(a.cookie_file)
+        if os.path.islink(a.cookie_file) or (st.st_mode & 0o077):
+            _die("cookie file must be a regular 0600 file")
+    prefix = "%s-c" % (parent or "P" + evlog.ulid())
+    remote_name = "%s-%s.png" % (prefix, evlog.ulid())
+    data, fields = _capture(evdir, conf, mode, url, a.cookie_file, remote_name)
+    if a.cookie_file:
+        try:
+            os.unlink(a.cookie_file)
+        except OSError:
+            pass
+    rel = _store(evdir, prefix, ".png", data)
+    _set_phash(img, data)
+    img.update({"path": rel, "sha256": __import__("hashlib").sha256(data).hexdigest(),
+                "bytes": len(data), "mode": mode, "session_ref": session_ref,
+                "url": evlog.sanitize(url, 512)})
+    img.update(fields)
+    return _record(evdir, parent, team, host, img, now)
+
+
+def _set_phash(img, data):
+    ph, why = compute_phash(data)
+    img["phash"] = ph
+    if ph is None:
+        print("EV-SHOT: WARN phash not computed (%s); the gate will REJECT this image on an access "
+              "or change finding" % why)
+
+
+def _record(evdir, parent, team, host, img, now):
+    rec = {"kind": "capture", "parent": parent, "ts": now, "team": team, "host": host, "img": img}
+    res = evlog.append([rec], evdir=evdir)
+    print(evlog.data_frame("capture metadata", [
+        "title: %s" % img.get("title"), "final_url: %s" % img.get("final_url"),
+        "http_status: %s" % img.get("http_status")]))
+    if res.status == "ledger":
+        print("EV-SHOT: OK %s %s sha256=%s" % (res.ids[0], img["path"], img["sha256"]))
+        return 0
+    if res.status == "none":
+        print("EV-LOG-FAIL NO-RECORD %s" % res.reason, file=sys.stderr)
+        return 5
+    print("EV-LOG-FAIL %s %s" % (res.reason or "spilled", res.ids[0]), file=sys.stderr)
+    return 4
+
+
+if __name__ == "__main__":
+    sys.exit(main())

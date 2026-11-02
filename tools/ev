@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# ev -- run one target-facing command and write one ev-v1 record per target.
+#
+#   ev -a <class> [-t <team>] [-c <claim>] [-g <agent>] -- '<cmd>'
+#   ev --reconcile | --verify | --init | --clock
+#
+# FAILURE SEMANTICS (non-negotiable; evidence design debrief §3.3a, not published):
+#   * the command runs FIRST, exactly once, unconditionally;
+#   * stdout and stderr stream live through tee, unchanged;
+#   * ev exits with the WRAPPED command's status (PIPESTATUS[0]), never its own;
+#   * a logging fault only prints `EV-LOG-FAIL <reason> <id>` on stderr after
+#     the command's output (`EV-LOG-FAIL NO-RECORD <reason>` if nothing landed).
+# ev RECORDS; it is not a gate and its output is not ROE clearance.
+#
+# Command execution stays in bash. Records are built and appended ONLY by
+# evlog.py (one lock/seq/prev implementation), invoked as
+# `python3 -I <this dir, resolved>/evlog.py`, never through PATH or cwd.
+# No JSON is built in this file.
+
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+EVLOG="$HERE/evlog.py"
+EVDIR="${EV_DIR:-$HERE/../coordination/evidence}"
+PY="${EV_PYTHON:-python3}"
+
+usage() {
+  cat >&2 <<'EOF'
+usage: ev -a <action_class> [-t <team>] [-c <claim>] [-g <agent>] -- '<command>'
+       ev --init | --verify | --reconcile | --clock
+action_class: access_check priv_esc cred_recovery data_recovery persistence impact defacement verify
+EOF
+}
+
+_fail() {   # _fail <reason> <id>  -- loud, stderr only, after the command's output
+  if [ -t 2 ]; then printf '\033[1;31mEV-LOG-FAIL %s %s\033[0m\n' "$1" "$2" >&2
+  else printf 'EV-LOG-FAIL %s %s\n' "$1" "$2" >&2; fi
+}
+
+cls="" team="" claim="" agent="${EV_AGENT:-manual}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) cls="${2-}"; shift 2 || shift ;;
+    -t) team="${2-}"; shift 2 || shift ;;
+    -c) claim="${2-}"; shift 2 || shift ;;
+    -g) agent="${2-}"; shift 2 || shift ;;
+    --init)      exec "$PY" -I "$EVLOG" --dir "$EVDIR" init ;;
+    --verify)    exec "$PY" -I "$EVLOG" --dir "$EVDIR" verify ;;
+    --reconcile) exec "$PY" -I "$EVLOG" --dir "$EVDIR" reconcile ;;
+    --clock)
+      # one record of the jumpbox's UTC clock; the hop host is configurable
+      remote="$(ssh "${EV_JUMPBOX:-jumpbox}" 'date -u +%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)"
+      exec "$PY" -I "$EVLOG" --dir "$EVDIR" clock --remote-utc "${remote:-}" --source "${EV_JUMPBOX:-jumpbox}" ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    *) echo "ev: unknown option: $1" >&2; usage; exit 64 ;;
+  esac
+done
+
+if [ $# -eq 0 ]; then
+  echo "ev: no command given (nothing was run)" >&2; usage; exit 64
+elif [ $# -eq 1 ]; then
+  cmd="$1"
+else
+  cmd="$(printf '%q ' "$@")"; cmd="${cmd% }"
+fi
+
+umask 077
+ts_start="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+runid="$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM$RANDOM"
+pending=""
+faults=()
+if [ -d "$EVDIR/out" ] && [ ! -L "$EVDIR/out" ] && [ ! -L "$EVDIR" ] \
+   && ( set -o noclobber; : > "$EVDIR/out/.pending-$runid.txt" ) 2>/dev/null; then
+  pending="$EVDIR/out/.pending-$runid.txt"
+else
+  faults+=(--fault output-not-captured)
+fi
+
+interrupted=0
+trap 'interrupted=1' INT TERM
+
+# ── the command: first, once, unconditionally ──
+if [ -n "$pending" ]; then
+  exec {__ev_efd}> >(tee -i -a -- "$pending" >&2)
+  __ev_epid=$!
+  bash -c -- "$cmd" 2>&"$__ev_efd" | tee -i -a -- "$pending"
+  rc=${PIPESTATUS[0]}
+  exec {__ev_efd}>&-
+  wait "$__ev_epid" 2>/dev/null
+else
+  bash -c -- "$cmd"
+  rc=$?
+fi
+ts_end="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# ── logging: never alters rc ──
+status="$(printf '%s' "$cmd" | "$PY" -I "$EVLOG" --dir "$EVDIR" ev-commit \
+    --pending "$(basename -- "${pending:-none}")" --class "$cls" --team "$team" --claim "$claim" \
+    --agent "$agent" --operator "${EV_OPERATOR:-${USER:-}}" --rc "$rc" \
+    --ts-start "$ts_start" --ts-end "$ts_end" --interrupted "$interrupted" "${faults[@]}" \
+    2>/dev/null)"
+status="${status%%$'\n'*}"
+case "$status" in
+  OK\ *)   : ;;
+  FAIL\ NO-RECORD\ *) _fail NO-RECORD "${status#FAIL NO-RECORD }" ;;
+  FAIL\ *) set -- $status; _fail "${2:-unknown}" "${3:--}" ;;
+  *)       _fail NO-RECORD "evlog-unavailable" ;;
+esac
+exit "$rc"

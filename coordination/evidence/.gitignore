@@ -1,0 +1,13 @@
+# Engagement data does not leave the laptop. The SCHEMA travels; the RECORDS
+# do not. EVIDENCE-LOG.jsonl, its spill, the locks, out/, img/, bundles/,
+# box-map.json, ev-shot.json and .hmac-key hold target addresses, raw tool
+# output and a per-engagement key, so they are engagement-sensitive in the
+# same class as coordination/scans/ and coordination/captures/.
+#
+# Same pattern as coordination/fleet/.gitignore: this directory ignores its
+# own contents and allowlists only what must survive a fresh clone. No change
+# to the root .gitignore is needed.
+*
+!.gitignore
+!README.md
+!EVIDENCE-LOG.schema.json

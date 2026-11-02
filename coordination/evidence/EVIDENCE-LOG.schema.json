@@ -1,0 +1,339 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "ev-v1",
+ "title": "ev-v1 evidence ledger record (one JSON object per line of EVIDENCE-LOG.jsonl)",
+ "$comment": "Tracked. The operative validator is tools/evlog.py validate(); this file must agree with it (tools/tests/evidence checks the kind and enum sets match). Consumers: import SCHEMA from evlog, reject any record whose schema is not 'ev-v1', IGNORE (never count) a record whose kind they do not know -- kind matching is exact. The writer itself accepts only the kinds listed here. Chain fields (seq, prev, event_id, unchained, provisional_id, invalid*, spill_reason, reconciled_ts) are set by evlog.py only; a caller record carrying any of them is rejected. Max serialized size 4096 bytes. Content by reference only: paths + digests, never bulk output or secrets.",
+ "type": "object",
+ "required": ["schema", "kind"],
+ "properties": {
+  "schema": {"const": "ev-v1"},
+  "kind": {
+   "type": "string",
+   "description": "OPEN enum for consumers. Known in ev-v1: action, capture, bind, attest, void, clock, observation (RESERVED for the feed arc; a kind, never an action_class), c2_arm, c2_intent, c2_submit, c2_inventory (adapter kinds; inert for evidence-check/finding-pack: never counted as evidence of anything; the ledger c2_arm is a log, never arm authority).",
+   "examples": ["action", "capture", "bind", "attest", "void", "clock", "observation", "c2_arm", "c2_intent", "c2_submit", "c2_inventory"]
+  },
+  "seq": {"type": "integer", "minimum": 1},
+  "event_id": {"type": "string", "pattern": "^E\\d{6,}-\\d{8}T\\d{6}Z$"},
+  "prev": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+  "unchained": {"const": true},
+  "provisional_id": {"type": "string", "pattern": "^S[0-9A-HJKMNP-TV-Z]{26}$"},
+  "batch_id": {"type": "string", "pattern": "^B(\\d{6,}-\\d{8}T\\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})$"},
+  "invalid": {"const": true},
+  "invalid_reason": {"type": "string"},
+  "spill_reason": {"type": "string"},
+  "reconciled_ts": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"}
+ },
+ "x-ev-v1": {
+  "kinds": ["action", "capture", "bind", "attest", "void", "clock", "observation", "c2_arm", "c2_intent", "c2_submit", "c2_inventory"],
+  "reserved_kinds": ["observation"],
+  "adapter_kinds": ["c2_arm", "c2_intent", "c2_submit", "c2_inventory"],
+  "action_classes": ["access_check", "priv_esc", "cred_recovery", "data_recovery", "persistence", "impact", "defacement", "verify", "c2_task"],
+  "results": ["success", "fail", "partial", "unknown"],
+  "claims": ["root_access", "user_access", "privilege_escalation", "credentials_recovered", "sensitive_files_recovered", "credit_cards_recovered", "pii_recovered", "encrypted_db_recovered", "db_decrypted", "persistence_established", "change_made"],
+  "indicators": ["admin-exec-confirmed", "credential-accepted-no-admin", "auth-rejected", "privileged-session-confirmed", "operator-attested"],
+  "img_modes": ["authenticated", "public_state", "operator_desktop"],
+  "img_shows": ["authenticated_view", "public_state", "pre_auth", "unknown"],
+  "chain": "prev = hex sha256 of the exact bytes of the previous line, newline excluded; seq 1 has prev null; lines serialized json.dumps(sort_keys=True, separators=(',',':'), ensure_ascii=True)",
+  "id_grammar": {
+   "event_id": "E<seq, >=6 digits>-<yyyymmddTHHMMSS>Z",
+   "provisional_id": "S<26-char Crockford ULID>",
+   "batch_id": "B<first seq>-<stamp>Z | BS<ULID>",
+   "finding": "F<2-3 digits>"
+  }
+ },
+ "allOf": [
+  {
+   "if": {"properties": {"kind": {"const": "action"}}, "required": ["kind"]},
+   "then": {
+    "required": ["action_class", "ts_start", "ts_end", "target", "result", "claim", "rc"],
+    "properties": {
+     "action_class": {
+      "enum": ["access_check", "priv_esc", "cred_recovery", "data_recovery", "persistence", "impact", "defacement", "verify", "c2_task"]
+     },
+     "ts_start": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"},
+     "ts_end": {
+      "anyOf": [
+       {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"},
+       {"type": "null"}
+      ]
+     },
+     "operator": {"type": ["string", "null"]},
+     "agent": {"type": ["string", "null"]},
+     "target": {
+      "type": "object",
+      "required": ["team"],
+      "properties": {
+       "team": {
+        "type": ["integer", "null"],
+        "description": "integer team number; null when the box map cannot resolve it (result then never success)"
+       },
+       "host": {"type": ["string", "null"]},
+       "ip_ref": {"type": ["string", "null"]},
+       "addr": {"type": ["string", "null"]},
+       "service": {"type": ["string", "null"]}
+      }
+     },
+     "result": {"enum": ["success", "fail", "partial", "unknown"]},
+     "indicator": {
+      "enum": ["admin-exec-confirmed", "credential-accepted-no-admin", "auth-rejected", "privileged-session-confirmed", "operator-attested", null]
+     },
+     "claim": {
+      "description": "enum value or JSON null; the STRING 'null' is invalid",
+      "anyOf": [
+       {
+        "enum": ["root_access", "user_access", "privilege_escalation", "credentials_recovered", "sensitive_files_recovered", "credit_cards_recovered", "pii_recovered", "encrypted_db_recovered", "db_decrypted", "persistence_established", "change_made"]
+       },
+       {"type": "null"}
+      ]
+     },
+     "rc": {"type": ["integer", "null"]},
+     "interrupted": {"type": "boolean"},
+     "cmd_ref": {"type": "string"},
+     "cmd_hmac": {
+      "description": "HMAC-SHA256(engagement key, unmasked command text); null when the key is absent. Never a bare sha256. Stripped on any forward.",
+      "anyOf": [{"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}]
+     },
+     "parser": {"type": ["string", "null"], "description": "<id>@<version> from tools/ev_parsers.py, or null"},
+     "log_faults": {"type": "array", "items": {"type": "string"}},
+     "team_hint_conflict": {"type": "boolean"},
+     "team_source": {"enum": ["hint"], "description": "present when the team came only from the -t hint (no box-map derivation); such a record is never success"},
+     "tags": {"type": "array", "items": {"type": "string"}},
+     "out": {
+      "type": ["object", "null"],
+      "required": ["path", "sha256"],
+      "properties": {
+       "path": {"type": "string", "pattern": "^out/[^/]+$"},
+       "sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+       "bytes": {"type": "integer"},
+       "lines": {"type": ["string", "null"], "pattern": "^\\d+-\\d+$"},
+       "excerpt_hmac": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+       "contains_secrets": {"type": "boolean"},
+       "cmd_masked": {"type": "boolean"},
+       "truncated": {"type": "boolean"}
+      }
+     },
+     "provenance": {"const": "c2-implant-reported"},
+     "c2": {
+      "type": "object",
+      "required": ["adapter", "server_task_id", "quest_id", "session_id", "tome_digest", "params_hmac", "status_native", "ts_claim", "ts_complete"]
+     }
+    },
+    "allOf": [
+     {
+      "if": {"properties": {"interrupted": {"const": true}}, "required": ["interrupted"]},
+      "then": {"properties": {"rc": {"type": "null"}, "result": {"const": "unknown"}}}
+     },
+     {
+      "if": {"properties": {"action_class": {"const": "c2_task"}}, "required": ["action_class"]},
+      "then": {
+       "required": ["provenance", "c2"],
+       "$comment": "c2_task with claim null is not an error by its presence; it never satisfies any claim."
+      }
+     }
+    ]
+   }
+  },
+  {
+   "if": {"properties": {"kind": {"const": "capture"}}, "required": ["kind"]},
+   "then": {
+    "required": ["parent", "ts", "img"],
+    "properties": {
+     "parent": {
+      "anyOf": [{"type": "string", "pattern": "^(E\\d{6,}-\\d{8}T\\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})$"}, {"type": "null"}]
+     },
+     "ts": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"},
+     "team": {"type": ["integer", "null"]},
+     "host": {"type": ["string", "null"]},
+     "img": {
+      "type": "object",
+      "required": ["path", "sha256", "mode"],
+      "properties": {
+       "path": {"type": "string", "pattern": "^img/[^/]+$"},
+       "sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+       "bytes": {"type": "integer"},
+       "phash": {"type": ["string", "null"]},
+       "mode": {"enum": ["authenticated", "public_state", "operator_desktop"]},
+       "session_ref": {
+        "anyOf": [
+         {"type": "string", "pattern": "^(E\\d{6,}-\\d{8}T\\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})$"},
+         {"type": "null"}
+        ]
+       },
+       "shows": {
+        "enum": ["authenticated_view", "public_state", "pre_auth", "unknown"],
+        "description": "advisory only, never sufficient; ev-shot always writes unknown"
+       },
+       "url": {"type": ["string", "null"]},
+       "final_url": {"type": ["string", "null"]},
+       "http_status": {"type": ["integer", "null"]},
+       "title": {"type": ["string", "null"]}
+      }
+     }
+    }
+   }
+  },
+  {
+   "if": {"properties": {"kind": {"const": "bind"}}, "required": ["kind"]},
+   "then": {
+    "required": ["finding", "refs", "ts"],
+    "properties": {
+     "finding": {"type": "string", "pattern": "^F\\d{2,3}$"},
+     "refs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "string", "pattern": "^(E\\d{6,}-\\d{8}T\\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})$"}
+     },
+     "ts": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"},
+     "claim": {
+      "anyOf": [
+       {
+        "enum": ["root_access", "user_access", "privilege_escalation", "credentials_recovered", "sensitive_files_recovered", "credit_cards_recovered", "pii_recovered", "encrypted_db_recovered", "db_decrypted", "persistence_established", "change_made"]
+       },
+       {"type": "null"}
+      ]
+     }
+    }
+   }
+  },
+  {
+   "if": {"properties": {"kind": {"const": "attest"}}, "required": ["kind"]},
+   "then": {
+    "required": ["ref", "result", "claim", "operator", "basis", "ts"],
+    "properties": {
+     "ref": {"type": "string", "pattern": "^(E\\d{6,}-\\d{8}T\\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})$"},
+     "result": {"const": "success"},
+     "claim": {
+      "enum": ["root_access", "user_access", "privilege_escalation", "credentials_recovered", "sensitive_files_recovered", "credit_cards_recovered", "pii_recovered", "encrypted_db_recovered", "db_decrypted", "persistence_established", "change_made"]
+     },
+     "operator": {"type": "string", "minLength": 1},
+     "via": {"type": "string"},
+     "ts": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"},
+     "basis": {
+      "type": "object",
+      "required": ["out", "lines", "excerpt_hmac"],
+      "properties": {
+       "out": {"type": "string", "pattern": "^out/[^/]+$"},
+       "lines": {"type": "string", "pattern": "^\\d+-\\d+$"},
+       "excerpt_hmac": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+     }
+    }
+   }
+  },
+  {
+   "if": {"properties": {"kind": {"const": "void"}}, "required": ["kind"]},
+   "then": {
+    "required": ["refs", "reason", "ts"],
+    "properties": {
+     "refs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "string", "pattern": "^(E\\d{6,}-\\d{8}T\\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})$"}
+     },
+     "reason": {"type": "string", "minLength": 1},
+     "ts": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"}
+    }
+   }
+  },
+  {
+   "if": {"properties": {"kind": {"const": "clock"}}, "required": ["kind"]},
+   "then": {
+    "required": ["ts", "remote_utc"],
+    "properties": {
+     "ts": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"},
+     "remote_utc": {
+      "anyOf": [
+       {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"},
+       {"type": "null"}
+      ]
+     },
+     "skew_s": {"type": ["number", "null"]},
+     "source": {"type": "string"}
+    }
+   }
+  },
+  {
+   "if": {"properties": {"kind": {"const": "observation"}}, "required": ["kind"]},
+   "then": {
+    "required": ["ts"],
+    "properties": {"ts": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"}},
+    "$comment": "RESERVED for the live-feed arc (defender-response observations). Field set not designed in ev-v1."
+   }
+  },
+  {
+   "if": {"properties": {"kind": {"const": "c2_arm"}}, "required": ["kind"]},
+   "then": {
+    "required": ["operator", "ts", "expires", "adapter", "mode"],
+    "properties": {
+     "ts": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"},
+     "expires": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"},
+     "mode": {"const": "task"},
+     "operator": {"type": "string"},
+     "adapter": {"type": "string"}
+    },
+    "$comment": "A LOG of the arm act. Never arm authority; nothing in the evidence lane reads it as arm state."
+   }
+  },
+  {
+   "if": {"properties": {"kind": {"const": "c2_intent"}}, "required": ["kind"]},
+   "then": {
+    "required": ["confirmation_id", "batch_id", "target_session_ids", "resolved", "tome_id", "tome_digest", "params_hmac", "gate_ref", "derived_from"],
+    "properties": {
+     "batch_id": {"type": "string", "pattern": "^B(\\d{6,}-\\d{8}T\\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})$"},
+     "gate_ref": {"type": "string", "pattern": "^(E\\d{6,}-\\d{8}T\\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})$"},
+     "target_session_ids": {"type": "array"},
+     "resolved": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "team": {"type": ["integer", "null"]},
+        "session_id": {"type": "string"},
+        "host_ref": {"type": "string"},
+        "binding_ref": {"type": "string"},
+        "addr_set_ref": {"type": "string"}
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "if": {"properties": {"kind": {"const": "c2_submit"}}, "required": ["kind"]},
+   "then": {
+    "required": ["confirmation_id", "batch_id", "arming_ref", "server_task_ids", "quest_id", "claim_window", "ts_submit", "submitted_by"],
+    "properties": {
+     "batch_id": {"type": "string", "pattern": "^B(\\d{6,}-\\d{8}T\\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})$"},
+     "arming_ref": {"type": "string", "pattern": "^(E\\d{6,}-\\d{8}T\\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})$"},
+     "server_task_ids": {"type": "array"},
+     "ts_submit": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"},
+     "submitted_by": {"enum": ["operator", "agent-armed"]}
+    }
+   }
+  },
+  {
+   "if": {"properties": {"kind": {"const": "c2_inventory"}}, "required": ["kind"]},
+   "then": {
+    "required": ["adapter", "ts", "op", "snapshot", "counts", "schema_snapshot_digest"],
+    "properties": {
+     "ts": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"},
+     "op": {"enum": ["read-inventory", "list-sessions"]},
+     "snapshot": {
+      "type": "object",
+      "required": ["path", "sha256", "bytes"],
+      "properties": {
+       "path": {"type": "string"},
+       "sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+       "bytes": {"type": "integer"}
+      }
+     },
+     "counts": {
+      "type": "object",
+      "required": ["sessions", "hosts"],
+      "properties": {"sessions": {"type": "integer"}, "hosts": {"type": "integer"}}
+     }
+    }
+   }
+  }
+ ]
+}
