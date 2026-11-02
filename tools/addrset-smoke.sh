@@ -356,6 +356,14 @@ C 'ssh jumpbox nmap -sV 192.0.2.20 && ssh user@192.0.2.21 id'    0   # control: 
 C 'curl -s http://192.0.2.37/ http://www.example.org/'           2   # dotted name as a URL authority
 C 'curl -s http://192.0.2.37/ http://192.0.2.38/'                0   # control: literal URL authority
 
+echo; echo "## a jumpbox-local address never outranks off-limits or the floor"
+R "--self off-limits address beside an in-scope literal" 1 \
+   --profile-path "$PROF" --self 198.51.100.50 --command "nmap -sV 192.0.2.20 198.51.100.50"
+R "control: --self a non-scope address beside an in-scope literal" 0 \
+   --profile-path "$PROF" --self 198.18.0.77 --command "nmap -sV 192.0.2.20 198.18.0.77"
+R "--self derived gateway beside an in-scope literal" 1 \
+   --profile-path "$PROF" --self 192.0.2.1 --command "nmap -sV 192.0.2.20 192.0.2.1"
+
 echo; echo "## LOCAL exemption: a leading redirection never names the verb"
 # The shell skips a redirection (and its target word) to find the command
 # word, so a redirection target named like a LOCAL verb must not claim the

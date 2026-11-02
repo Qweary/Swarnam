@@ -1336,7 +1336,19 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
             continue  # already reported as an exclusion
 
         if tok in locals_ and plen is None:
-            msgs.append(f"note  {tok} is a jumpbox-local address — not treated as a target")
+            # A jumpbox-local address is not a scope target, but it never
+            # outranks the floor or off_limits_addresses: those are decided
+            # first, as in address-set mode.
+            hit = (next((r for n, r in ABSOLUTE_FLOOR if net.subnet_of(n)), None)
+                   or next((r for n, r in floor if net.subnet_of(n)), None)
+                   or next((f"off_limits_addresses ({n})" for n in off_limits
+                            if net.subnet_of(n)), None))
+            if hit:
+                msgs.append(f"DENY  {tok} is jumpbox-local but reaches {hit}; "
+                            f"the local exemption never overrides it")
+                bump(VERDICT_DENY)
+            else:
+                msgs.append(f"note  {tok} is a jumpbox-local address — not treated as a target")
             continue
 
         # 3a-3c for a SINGLE HOST: the shared evaluator (same function the
