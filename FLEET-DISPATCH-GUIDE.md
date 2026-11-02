@@ -36,11 +36,15 @@ ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt
 ⛔ The Kali MCP is **out of the target-facing path.** A locally-invoked tool, `mcp__kali-server__*`
 included, cannot reach any target — and an empty local result is not "host down".
 ⛔ **SSH by alias, never a raw IP** — the ROE gate cannot tell an SSH destination from a scan target
-and will DENY a raw-IP form. ⛔ **Never `-oA` remotely**; use stdout or `-oX -`, and read
-`${PIPESTATUS[0]}` through a `tee`.
+and will DENY a raw-IP form. ⛔ **Never `-oA` remotely**; use stdout or `-oX -`, and read the
+first pipeline member's status through a `tee`: `${PIPESTATUS[0]}` in bash, `${pipestatus[1]}`
+in zsh (the agent's Bash tool runs zsh here, where `${PIPESTATUS[0]}` is empty).
 
 The gate reads **through** the ssh wrapper, so linting is unchanged:
-`ssh jumpbox 'nmap -sV <in-scope>'` → `rc=0`.
+`ssh jumpbox 'nmap -sV <in-scope>'` → `rc=0`. **Lint the command, not the status suffix:** pass
+`ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt` to `roe-lint --command`, and keep
+`; echo "rc=…"` outside the linted string. Included, the status variable is an expansion and the
+gate FAILs the whole line (rc=2).
 
 **You talk to the orchestrator in objectives, not dispatches.** You do not need to name agents or
 know the dispatch syntax. Say what you want at the altitude you care about:
