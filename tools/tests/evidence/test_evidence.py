@@ -668,7 +668,7 @@ def t_outward_address_runs():
     spec = importlib.util.spec_from_file_location("evidence_check_ar", os.path.join(TOOLS, "evidence-check.py"))
     g = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(g)
-    run = "REDACTED-ADDR"
+    run = "203.0.113.77"
     cmds = ["sometool --opt pre%spost %s" % (run, IP), "sometool --opt=%s! %s" % (run, IP),
             "sometool x:%s %s" % (run, IP), "sometool %s,%s %s" % (run, run, IP)]
     outs = [ev_build.render_outward(c) for c in cmds]
@@ -677,12 +677,12 @@ def t_outward_address_runs():
                                            "operator": "fixture-op", "agent": "manual", "action_class": "verify",
                                            "target_desc": ["t1"], "interrupted": False, "rc": 0, "parser": None,
                                            "cmd_masked": True, "cmd_text": "nmap %s" % IP, "faults": []})
-    derived = g.mask_output(hdr + ("x pre%s REDACTED-ADDR %s:445\n" % (run, IP)).encode())
+    derived = g.mask_output(hdr + ("x pre%s 203.000.113.077 %s:445\n" % (run, IP)).encode())
     goods = [ev_build.render_outward(c) for c in ("nmap %s" % IP, "curl http://%s/x" % IP, "ssh admin@%s" % IP,
                                                   "smbclient //%s/share" % IP)]
     check("outward address runs: a run inside an undeclared value, after a colon, in a list, or non-canonical "
           "-> 0 occurrences (control: whole token, URL authority, user@host, //host and output ip:port survive)",
-          all(run not in o for o in outs) and run.encode() not in derived and b"010.020" not in derived,
+          all(run not in o for o in outs) and run.encode() not in derived and b"203.000" not in derived,
           goods == ["nmap %s" % IP, "curl http://%s/<MASKED>" % IP, "ssh <MASKED>@%s" % IP,
                     "smbclient //%s/<MASKED>" % IP] and ("%s:445" % IP).encode() in derived,
           "%s | %s | %s" % (outs, goods, derived[-80:]))
