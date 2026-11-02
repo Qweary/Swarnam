@@ -300,7 +300,103 @@ def _covered(addr_net, excluded):
     return any(addr_net.subnet_of(e) for e in excluded)
 
 
-def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards):
+
+# ───────────────────── recon-only ranges: tool classification ─────────────────
+#
+# Some declared ranges are authorized for RECONNAISSANCE ONLY (e.g. a firing
+# range used to validate tooling and settle topology questions). The address
+# rules above cannot express this: they match targets, not intent, and will pass
+# `hydra 10.x.x.x` exactly as they pass `nmap 10.x.x.x`.
+#
+# This is a strict ALLOWLIST and it fails closed. A tool that is not listed is
+# DENIED on a recon-only range, including a tool that is obviously harmless but
+# simply unknown here. Widening the list is an operator ROE decision: add the
+# binary to RECON_TOOLS, state why in DECISION-LOG.md, and re-run the smoke test.
+#
+# Deliberately NOT recon, despite being able to behave that way:
+#   netexec / crackmapexec — the same binary that null-session enumerates also
+#     sprays credentials; the gate cannot reliably tell the invocations apart.
+#   nikto — a vulnerability scanner is past "basic scan and walks".
+#   responder — it solicits and captures authentication; that is not passive.
+
+RECON_TOOLS = {
+    # host / port / service discovery
+    "nmap", "masscan", "rustscan", "ping", "fping", "arping", "hping3",
+    "traceroute", "tracepath", "mtr", "nbtscan", "onesixtyone", "ike-scan",
+    # name resolution
+    "dig", "host", "nslookup", "dnsrecon", "dnsenum", "whois",
+    # web walks (read-only content discovery)
+    "whatweb", "gobuster", "feroxbuster", "dirb", "dirsearch", "httpx",
+    # transport / crypto inspection
+    "sslscan", "sslyze", "testssl.sh", "testssl", "ssh-audit", "openssl",
+    # unauthenticated service enumeration
+    "smbclient", "rpcclient", "ldapsearch", "enum4linux", "enum4linux-ng",
+    "showmount", "snmpwalk", "snmp-check", "rpcinfo", "finger",
+    # fetchers — gated further by _write_bearing_fetch() below
+    "curl", "wget",
+}
+
+# Wrappers and shell plumbing that are not themselves the tool being judged.
+_TOOL_NOISE = {
+    "ssh", "sudo", "doas", "env", "time", "timeout", "nohup", "proxychains",
+    "proxychains4", "tee", "cat", "echo", "printf", "tr", "awk", "sed", "grep",
+    "head", "tail", "sort", "uniq", "wc", "xargs", "bash", "sh", "zsh", "-c",
+    "then", "else", "fi", "do", "done", "while", "for", "if",
+}
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_.+-]+")
+
+# curl/wget turn into write tools the moment they carry a body or a method.
+_WRITE_FETCH_RE = re.compile(
+    r"(?:^|\s)(?:"
+    r"-X\s*(?!GET\b|HEAD\b)[A-Z]+"      # -X POST/PUT/DELETE/PATCH...
+    r"|--request\s*(?!GET\b|HEAD\b)[A-Z]+"
+    r"|-d\b|--data(?:-raw|-binary|-urlencode)?\b"
+    r"|-F\b|--form\b"
+    r"|-T\b|--upload-file\b"
+    r"|--post-data\b|--post-file\b"
+    r"|--method\s*=?\s*(?!GET\b|HEAD\b)[A-Z]+"
+    r")", re.I)
+
+
+def classify_recon(cmd):
+    """Is this command safe to run against a RECON-ONLY range?
+
+    Returns (ok: bool, reason: str). Fails closed: an unrecognized command is
+    not recon."""
+    tokens = [t for t in _TOKEN_RE.findall(cmd)]
+    found = []
+    for t in tokens:
+        base = t.rsplit("/", 1)[-1]           # /usr/bin/nmap -> nmap
+        if base in _TOOL_NOISE or base.startswith("-"):
+            continue
+        if base in RECON_TOOLS:
+            if base not in found:
+                found.append(base)
+        elif base.lower() in ("hydra", "medusa", "patator", "ncrack", "sqlmap",
+                              "msfconsole", "msfvenom", "evil-winrm", "netexec",
+                              "crackmapexec", "nxc", "responder", "nikto",
+                              "wpscan", "impacket-secretsdump", "impacket-psexec",
+                              "impacket-wmiexec", "impacket-getuserspns",
+                              "psexec.py", "wmiexec.py", "smbexec.py", "mimikatz"):
+            return False, (f"{base!r} is an exploitation / credential-attack tool "
+                           f"and is not permitted on a recon-only range")
+    if not found:
+        return False, ("no recognized reconnaissance tool in this command — the "
+                       "recon-only allowlist fails closed, so an unlisted tool "
+                       "is denied rather than assumed safe")
+    for f in found:
+        if f in ("curl", "wget") and _WRITE_FETCH_RE.search(cmd):
+            return False, (f"{f} is carrying a request body or a non-GET method; "
+                           f"that is a write, not a walk")
+        if f == "smbclient" and not re.search(r"(?:^|\s)-L\b", cmd):
+            return False, ("smbclient without -L is a session, not an enumeration; "
+                           "use -L to list shares on a recon-only range")
+    return True, "+".join(found)
+
+
+def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
+                 recon_only=None):
     """Returns (verdict, [messages]). Permissive in what it scans, strict in
     what it rejects."""
     msgs = []
@@ -417,6 +513,39 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards):
         msgs.append(f"ok    {net} inside declared scope, with all "
                     f"{len([1 for n,_ in floor if n.subnet_of(net)])} derived "
                     f"floor address(es) excluded")
+
+    # 3e. RECON-ONLY ranges: the address is allowed, the ACTION may not be.
+    #     Independent re-scan of the literals so this cannot be skipped by any
+    #     continue above. Only fires when a target actually lands in such a range.
+    if recon_only:
+        hits = []
+        for m in IP_RE.finditer(cmd):
+            tok, plen = m.group(1), m.group(2)
+            try:
+                net = (ipaddress.ip_network(f"{tok}/{plen}", strict=False)
+                       if plen is not None else ipaddress.ip_network(f"{tok}/32"))
+            except ValueError:
+                continue
+            if net in excluded or (net.prefixlen == 32 and _covered(net, excluded)):
+                continue
+            for ro in recon_only:
+                if net.subnet_of(ro) or ro.subnet_of(net):
+                    hits.append((net, ro))
+                    break
+        if hits:
+            ok, why = classify_recon(cmd)
+            for net, ro in hits:
+                if ok:
+                    msgs.append(f"ok    {net} is in recon-only range {ro}; "
+                                f"{why} is on the reconnaissance allowlist")
+                else:
+                    msgs.append(f"DENY  {net} is in RECON-ONLY range {ro} — {why}")
+            if not ok:
+                msgs.append("note  recon-only ranges permit scans, banner grabs and "
+                            "unauthenticated enumeration. Exploitation, credential "
+                            "attacks, payload delivery and persistence are not "
+                            "permitted there. This is an operator ROE ruling.")
+                bump(VERDICT_DENY)
 
     # 4. hostnames cannot be proven in-scope without resolving them
     for m in HOSTNAME_RE.finditer(cmd):
@@ -560,8 +689,16 @@ def main():
     floor = derived_floor(nets, roles if isinstance(roles, dict) else {})
     forbid = roe.get("forbid_wildcard_targets", True) is not False
 
+    recon_only = []
+    for r in (roe.get("recon_only_ranges") or []):
+        try:
+            recon_only.append(ipaddress.ip_network(str(r).strip(), strict=False))
+        except ValueError:
+            pass
+
     verdict, msgs = lint_command(cmd.strip(), nets, floor,
-                                 local_addresses(a.selfaddr), off, forbid)
+                                 local_addresses(a.selfaddr), off, forbid,
+                                 recon_only)
     if not a.quiet:
         for m in msgs:
             print(f"  {m}")
