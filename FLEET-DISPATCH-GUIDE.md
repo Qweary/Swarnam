@@ -37,8 +37,9 @@ ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt
 included, cannot reach any target — and an empty local result is not "host down".
 ⛔ **SSH by alias, never a raw IP** — the ROE gate cannot tell an SSH destination from a scan target
 and will DENY a raw-IP form. ⛔ **Never `-oA` remotely**; use stdout or `-oX -`, and read the
-first pipeline member's status through a `tee`: `${PIPESTATUS[0]}` in bash, `${pipestatus[1]}`
-in zsh (the agent's Bash tool runs zsh here, where `${PIPESTATUS[0]}` is empty).
+first pipeline member's status through a `tee` with the one form that works in both shells:
+`echo "rc=${pipestatus[1]:-${PIPESTATUS[0]:-UNSET}}"` (zsh fills `pipestatus`, bash fills
+`PIPESTATUS`; the agent's Bash tool runs zsh here). Read `rc=UNSET` as "not measured", never as a pass.
 
 The gate reads **through** the ssh wrapper, so linting is unchanged:
 `ssh jumpbox 'nmap -sV <in-scope>'` → `rc=0`. **Lint the command, not the status suffix:** pass
