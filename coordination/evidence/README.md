@@ -116,17 +116,42 @@ the share path in `smbclient`, and any literal fed to stdin (`echo`/`printf` pip
 here-string or heredoc). That header may exist here; **`finding-pack` must refuse it**
 until a human masks it.
 
-**Outward command text is rendered from an allowlist.** The local header keeps the
-masker's text. Every copy that leaves the laptop (the header inside each bundle file, and
-the "Steps taken" notes in `submit.md`) is re-rendered: the command word, flag-shaped
-tokens, a short number after a flag, protocol words, IPv4 addresses / `ip:port` / CIDRs
-and `<CRED:…>` pointers survive; every other token becomes `<MASKED>`. A secret the masker
-did not recognise therefore still does not leave. As a separate layer, `finding-pack` and
-the gate run the secret detector over every bundled text file and over `submit.md`; a hit
+**Outward command text is rendered from an allowlist.** The local header keeps
+the masker's text. Every copy that leaves the laptop (the header inside each bundle file, and
+the "Steps taken" notes in `submit.md`) is re-rendered by `ev_build.render_outward`, and only
+these survive:
+
+- the command word of each simple command, and a wrapper's declared options
+  (`WRAPPER_BOOL_FLAGS`, `WRAPPER_ARG_FLAGS`; a wrapper option's argument is masked);
+- single-letter short flags, long flags, and the multi-character short flags declared for that
+  tool (`OUT_SHORT_FLAGS`);
+- a bare number of up to 5 digits, only right after a flag declared numeric for that tool
+  (`OUT_NUMERIC_FLAGS`);
+- protocol words, shell operators, and a redirection's fd number when it is one digit;
+- an IPv4 address, `ip:port` or CIDR, only as a whole token or a URL authority (after a
+  scheme, a leading `//` or `\\`, or a leading `user@`), and only when spelled canonically;
+- `<CRED:h:XXXXXXXX>` / `<CRED:?>` pointers. The masker mints these; a command whose text
+  already contains the pointer spelling is `cmd_masked: false`.
+
+A token holding whitespace is re-rendered as a nested command only at the two declared
+command-string positions: the argument right after a shell's own `-c`, and the remote command
+after an ssh destination. Every other token, or run inside a token, becomes `<MASKED>`, so a
+secret the masker did not recognise still does not leave. As a separate layer, `finding-pack`
+and the gate run the secret detector over every bundled text file and over `submit.md`; a hit
 refuses the pack and REJECTs the gate.
 
 Header values are one line each: CR, LF and control bytes are stripped and length is
-capped, and a header with a repeated key is treated as having no header.
+capped, and a header with a repeated key is treated as having no header. The
+**outward** header is rendered per key: a value survives only if its key is one `ev`
+writes and the value matches that key's grammar; otherwise the line reads `# <key>:
+<MASKED>` (an unknown key: `# <MASKED>: <MASKED>`), and the line count is unchanged so attest
+line numbers still hold. `-g` / `EV_AGENT` and `EV_OPERATOR` must match
+`[A-Za-z0-9._-]{1,32}`; a value outside it is not recorded (fault `bad-agent-label` /
+`bad-operator-label`), and the command still runs.
+
+Records follow a **closed schema**: `evlog.validate` declares a grammar for every key of every
+kind, and a record carrying an undeclared key, or a value outside its grammar, is
+record-invalid (spilled, never chained).
 
 `contains_secrets` is forced true for `cred_recovery` and `data_recovery`, and for any
 output over the 8 MiB scan cap (unscanned bytes count as secret); for other classes
@@ -250,12 +275,25 @@ python3 -I tools/evidence-check.py F30          # exit non-zero = do not submit
 - `finding-pack` writes `bundles/F30/` (the upload set, ≤20 files), `bundles/F30.submit.md`
   (portal fields in a machine block, plus notes) and one `bind` per claim, then runs the gate;
   its last line is the gate's verdict. It refuses a `cmd_masked:false` header. Every `out/` file,
-  whatever its class, is bundled as a derivative where every output token outside a fixed
-  allowlist (IPv4, ip:port, status glyphs, protocol names) is `<MASKED>`. An `out/` file
-  is copied verbatim only when the operator names its action record with `--verbatim`; the flag
-  is written into the bind, and both tools print it (`FINDING-PACK: VERBATIM …`, gate line
-  `VERBATIM by operator flag …`; with no flag the gate prints `verbatim: none`). The flag is
-  refused for `contains_secrets` or truncated output and for `cred_recovery`/`data_recovery`.
+  whatever its class, is bundled by default as the **masked derivative**: the outward
+  header, a note line saying what the derivative keeps, then the output with every token that is
+  not an IPv4 address, `ip:port`, status glyph or protocol name replaced by `<MASKED>`.
+- **What the scorer sees by default, and when to pass `--verbatim`.** With no flag the scorer
+  sees only addresses, ports, status glyphs and protocol names from your output, so the
+  lines that **prove** an access claim (the user, the privilege, the command result) arrive
+  masked. The gate still PASSes, because rule 0 is proven from the ledger, but a scorer may not
+  accept a fully masked proof. To show it, name the proof action with
+  `--verbatim <E…>[,<E…>]`. Only a record whose output is not secret is accepted: not
+  `contains_secrets`, not truncated, and not `cred_recovery`/`data_recovery`. That file is then
+  copied with its output unchanged (the header is still rendered outward). The flag is written
+  into every bind of the batch, and both tools print it: `FINDING-PACK: VERBATIM …`, and the gate
+  line `VERBATIM by operator flag (bind …, recorded operator (not authenticated) …)`. With no
+  flag the gate prints `verbatim: none`. Option names must be spelled in full: a prefix of
+  `--verbatim` is a usage refusal.
+- **Review the bundle before you submit.** Open every file in `bundles/F30/`, verbatim copies
+  and images especially: images leave as bytes, and nothing masks what is on screen in them.
+- `submit.md` is bound by digest: every bind records its sha256 and the gate requires a byte
+  match. Any edit after packing is a REJECT; re-pack instead.
 - `evidence-check` verifies the chain, re-hashes every cited file, re-runs the named parser,
   re-checks every attest, recomputes the masked derivative, enumerates the bundle itself,
   and prints every attest it relies on with its basis lines and `attests=<n>`. Exit 0 PASS,
