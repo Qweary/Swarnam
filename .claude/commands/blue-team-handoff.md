@@ -160,7 +160,82 @@ The following are never included in the handoff package, even if the operator re
 - **Jumpbox access credentials** — could enable unauthorized access to red team infrastructure
 - **Live C2 configurations with active endpoints** — the C2 infrastructure may still be running after the engagement
 - **Operator-identifying payload content** — respects individual operator TTP privacy
+- **Specifics of other red team members' tradecraft** — see the section below. This is a
+  standing constraint, not a per-engagement one.
 - **CREDENTIAL-INTEL.md** — contains red team intelligence methodology that is not educational for defensive teams in the handoff context
+
+## ⛔ Shared Red Team Tradecraft — Scrub Before Export (added 2026-10-03)
+
+The team maintains a shared TTP wiki (its host name is set locally as `TEAM_WIKI_HOST`;
+it is not stored in this repository). Techniques from it are
+**ours to use and we are expected to use them** — we are on that team. But the *specifics*
+of tradecraft belonging to **other** red team members do not go into a blue team report.
+Publishing a teammate's novel bypass or custom tooling burns their capability for every
+future event, and that is not ours to spend.
+
+**This does not mean documenting less.** It means filtering at export, not at capture.
+
+| | `OPERATION-LOG.md` (internal) | handoff package (to blue) |
+|---|---|---|
+| What we did, when, against which host | **full detail** | **full detail** |
+| Observable effects and artifacts blue could have caught | **full detail** | **full detail** |
+| Detection gaps, timing, what blue missed and why | **full detail** | **full detail** |
+| Generic technique name + ATT&CK ID | **yes** | **yes** |
+| A teammate's custom tooling, implant internals, novel bypass | **yes, tagged** | ⛔ **scrubbed** |
+| That a technique came from the shared wiki | **yes, tagged** | ⛔ **scrubbed** |
+
+**The mechanism — tag at capture.** INTEL-001 marks any log entry whose specifics came from
+the shared wiki and belong to another operator with the inline marker:
+
+    [TRADECRAFT:WIKI]
+
+Tag it when it is written, while the provenance is still known. Nobody can reconstruct that
+at export time from memory.
+
+**At handoff, scrub mechanically, then by eye:**
+
+```bash
+# 1. Find every tagged entry before assembling the package.
+grep -n 'TRADECRAFT:WIKI' coordination/*.md
+
+# 2. Nothing tagged, and no wiki host name, may reach the staged package.
+#    Verify after staging. TEAM_WIKI_HOST must be set (from your local notes);
+#    if it is unset or empty the check REFUSES to run and the package is NOT cleared.
+#    The match is case-insensitive. If the package directory is missing or any file
+#    cannot be read, the check reports NOT RUN: only "clean" (rc 0) clears the package.
+#    Compressed or archived members are not scanned: stage plain text only, or extract
+#    them before running this check.
+( if [ -z "${TEAM_WIKI_HOST:-}" ]; then
+    echo "⛔ NOT RUN — set TEAM_WIKI_HOST; the package is not cleared"; exit 2
+  fi
+  grep -rniF -e 'TRADECRAFT:WIKI' -e "$TEAM_WIKI_HOST" blue-team-handoff/; rc=$?
+  case $rc in
+    0) echo "⛔ STOP — tagged tradecraft or the wiki host is in the package"; exit 1 ;;
+    1) echo "clean"; exit 0 ;;
+    *) echo "⛔ NOT RUN — grep could not read the package (rc=$rc); not cleared"; exit 2 ;;
+  esac )
+```
+
+For each tagged entry, replace the specifics with the **generic technique and its effect**,
+which is the part blue actually learns from. The honest rewrite keeps the defensive lesson
+and drops the capability:
+
+> ✅ `2026-10-03 14:12 — Team NN — obtained SYSTEM on .12 via a Kerberos ticket attack
+>  (T1558). Blue had no 4769 alerting; the ticket request was visible in the DC security
+>  log and went unreviewed for 41 minutes.`
+>
+> ⛔ `... using <teammate>'s modified Rubeus build with <specific AMSI bypass>, available at
+>  <wiki page>.`
+
+Both tell blue what to fix. Only one hands over the toolkit.
+
+**If scrubbing would leave an entry meaningless**, keep the effect and the detection
+opportunity and say plainly that the method is withheld as team tradecraft. Do not invent a
+substitute technique — a fabricated attack path in an educational report is worse than an
+acknowledged gap.
+
+**Our own tradecraft is ours to disclose.** This constraint covers *other* operators' work.
+If in doubt about whose it is, ask the operator before exporting rather than guessing.
 
 ## Example Invocations
 

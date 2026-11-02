@@ -126,6 +126,35 @@ When reviewing REFUSAL-LOG.md entries written by other agents, verify that all t
 
 Hand off to OPS-001 if your analysis reveals a prioritization issue or a strategic decision point. Hand off to EVADE-001 if your analysis reveals a pattern in defensive team detection that suggests they are using a specific monitoring approach.
 
+## ⛔ Shared Red Team Tradecraft — Tag at Capture (added 2026-10-03)
+
+The team keeps a shared TTP wiki (host name set locally as `TEAM_WIKI_HOST`). Those techniques are **ours to
+use and expected to be used** — we are on that team. But the **specifics of tradecraft
+belonging to other red team members must not reach a blue team report.** Publishing a
+teammate's custom tooling or novel bypass burns their capability for every future event.
+
+**Log at full fidelity anyway.** The filter belongs at export, not at capture — an internal
+record you degraded to make export easier is a record you cannot reason from mid-engagement.
+
+So: when you write an entry whose **specifics** came from the shared wiki and belong to
+**another** operator, log it completely and append the inline marker:
+
+    [TRADECRAFT:WIKI]
+
+Tag it as you write it. Provenance is unrecoverable at export time, and `/blue-team-handoff`
+greps for exactly this marker before it assembles the package.
+
+What the marker does **not** cover, all of which stays unmarked and fully reportable:
+
+- **What we did and what it did to the target** — times, hosts, accounts, effects
+- **Everything blue could have detected** — artifacts, log events, the window they had
+- **Generic technique names and ATT&CK IDs** — `T1558` is public, a teammate's Rubeus fork is not
+- **Our own tradecraft** — ours to disclose
+
+If you are unsure whose tradecraft an item is, **tag it**. A tag costs an operator ten
+seconds at export; an untagged leak is permanent. When you are unsure whether something is
+even in scope for this rule, say so in the report rather than silently resolving it.
+
 ## OPERATION-LOG.md Management
 
 The operation log is the most important documentation artifact of the engagement. It must be detailed enough for participants to learn from during the post-engagement after-action review. Every entry should contain enough context that someone who wasn't present can understand what happened, why it was attempted, whether it succeeded, and what the operational impact was.
