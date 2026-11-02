@@ -753,6 +753,65 @@ def t_header_injection():
           clean, g.split_out(dup) is None, repr(hdr[:400]))
 
 
+def t_header_grammar():
+    """the outward header keeps a value only where its key has a grammar and the value
+    matches; caller fields outside it never leave. Record time refuses non-label agent/operator."""
+    sys.path.insert(0, TESTS)
+    import test_gate as G
+    g = G._load_gate()
+    d = newdir()
+    rc, _, _ = run_ev(d, ["-a", "verify", "-g", "fixture %s" % SECRET], "echo fixture",
+                      env={"EV_OPERATOR": "op %s" % SECRET})
+    r = ledger(d)[-1]
+    data = open(os.path.join(d, r["out"]["path"]), "rb").read()
+    sp = g.split_out(data)
+    outs = [g.mask_output(data), g.outward_verbatim(data)]
+    fc = subprocess.run([sys.executable, "-I", EVLOG, "--dir", d, "ev-commit", "--class", "verify", "--rc", "0",
+                         "--ts-start", evlog.utc_now(), "--ts-end", evlog.utc_now(), "--profile", "/nonexistent-profile",
+                         "--fault", "fault-%s" % SECRET.lower(), "--fault", "output-not-captured"],
+                        input=b"echo fixture", stdout=subprocess.PIPE, env=env_for(d))
+    rf = ledger(d)[-1] if ledger(d) else spill(d)[-1]
+    fault_ok = (SECRET.lower() not in json.dumps(rf)
+                and {"bad-fault", "output-not-captured"} <= set(rf.get("log_faults") or []))
+    rc2, _, _ = run_ev(d, ["-a", "verify", "-g", "fixture-agent"], "echo fixture", env={"EV_OPERATOR": "fixture-op"})
+    r2 = ledger(d)[-1]
+    d2 = open(os.path.join(d, r2["out"]["path"]), "rb").read()
+    check("a placeholder in -g, EV_OPERATOR or a caller --fault is refused at record time (fault, not recorded) and appears 0 "
+          "times in either derivative; the command still ran (control: plain labels are recorded and survive)",
+          rc == 0 and r.get("agent") is None and r.get("operator") is None
+          and {"bad-agent-label", "bad-operator-label"} <= set(r.get("log_faults") or [])
+          and all(o is not None and SECRET.encode() not in o for o in outs) and fault_ok,
+          rc2 == 0 and r2.get("agent") == "fixture-agent" and b"# agent: fixture-agent" in g.mask_output(d2)
+          and b"# operator: fixture-op" in g.outward_verbatim(d2), "%s %s" % (r, sp and sp[2]))
+    # header written by an older writer, or edited: every value outside its key's grammar, and every
+    # undeclared key, leaves as <MASKED>; the line count is unchanged
+    meta = {"ts_start": evlog.utc_now(), "ts_end": evlog.utc_now(), "operator": "op %s" % SECRET,
+            "agent": SECRET + " x", "action_class": "verify", "target_desc": ["t1.10=t1"], "interrupted": False,
+            "rc": 0, "parser": None, "cmd_masked": True, "cmd_text": "echo %s" % IP,
+            "faults": ["fault %s" % SECRET]}
+    hdr = ev_build._header({"batch_id": "B000001-20260101T000000Z", "ids": ["E000001-20260101T000000Z"],
+                            "seqs": [1]}, meta)
+    planted = hdr.replace(b"# --- output begins", b"# note: %s\n# --- output begins" % SECRET.encode())
+    oh = g.outward_header(planted)
+    ok_hdr = g.outward_header(ev_build._header({"batch_id": "B000001-20260101T000000Z",
+                                                "ids": ["E000001-20260101T000000Z"], "seqs": [1]},
+                                               dict(meta, operator="op", agent="manual", faults=["cmd-unmasked"])))
+    check("outward header: values outside their key's grammar and an undeclared key -> <MASKED>, line count kept "
+          "(control: in-grammar values survive)",
+          oh is not None and SECRET.encode() not in oh and oh.count(b"\n") == planted.count(b"\n")
+          and b"# <MASKED>: <MASKED>" in oh and b"# agent: <MASKED>" in oh,
+          b"# operator: op\n" in ok_hdr and b"# agent: manual\n" in ok_hdr and b"# log_faults: cmd-unmasked\n" in ok_hdr,
+          repr(oh))
+    # static: every key ev_build._header writes has a grammar (the command line is re-rendered)
+    keys = [l[2:].split(b": ", 1)[0].decode() for l in hdr.split(b"\n")[1:-2]]
+    missing = [k for k in keys if k != "cmd" and k not in g.HEADER_GRAMMAR]
+    planted_keys = keys + ["planted"]
+    check("static: every header key ev_build writes (%d) has an outward grammar, missing=%s "
+          "(control: a planted key is reported)" % (len(keys), missing),
+          not missing and len(keys) >= 14,
+          [k for k in planted_keys if k != "cmd" and k not in g.HEADER_GRAMMAR] == ["planted"], str(keys))
+
+
 # ───────────────────────────── UTC ─────────────────────────────
 
 def t_utc_and_clock():
@@ -1353,7 +1412,7 @@ EXPECTED_CHECKS = {
     "t_append_verify_and_tamper": 4, "t_chain_fields_and_claim_null": 4, "t_tail_invalid": 1,
     "t_symlink": 2, "t_lock_timeout": 1, "t_reconcile": 3, "t_single_impl": 2, "t_concurrency": 2,
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
-    "t_outward_default_deny": 9, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1,
+    "t_outward_default_deny": 9, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1, "t_header_grammar": 3,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
     "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_closed_schema": 1, "t_closed_schema_static": 1, "t_attest": 2, "t_evshot": 8, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
@@ -1421,6 +1480,7 @@ def main():
         guarded(t_team_and_secrets)
         guarded(t_team_hint)
         guarded(t_header_injection)
+        guarded(t_header_grammar)
         guarded(t_utc_and_clock)
         guarded(t_append_result_dedupe)
         guarded(t_forged_line)

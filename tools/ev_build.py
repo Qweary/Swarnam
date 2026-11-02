@@ -922,10 +922,22 @@ def _header(assign, meta):
     return ("\n".join(lines) + "\n").encode("ascii", "replace")
 
 
+# The --fault values tools/ev may pass. Anything else is replaced by bad-fault.
+EV_FAULTS = frozenset(["output-not-captured"])
+
+
 def commit(args):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     evdir = args.dir
-    faults = [f for f in args.fault if f]
+    faults = [f if f in EV_FAULTS else "bad-fault" for f in args.fault if f]
+    # agent (-g / EV_AGENT) and operator (EV_OPERATOR / USER) are labels. A value outside
+    # the grammar is refused (not recorded, a logging fault); the command has already run.
+    if args.agent and not evlog.LABEL_RE.match(args.agent):
+        args.agent = None
+        faults.append("bad-agent-label")
+    if args.operator and not evlog.LABEL_RE.match(args.operator):
+        args.operator = None
+        faults.append("bad-operator-label")
     cmd_text = sys.stdin.buffer.read(65536).decode("utf-8", "surrogateescape")
     interrupted = args.interrupted == "1"
     rc = None
@@ -1030,7 +1042,8 @@ def commit(args):
         rec = {
             "kind": "action", "action_class": action_class,
             "ts_start": args.ts_start, "ts_end": args.ts_end or None,
-            "operator": args.operator or None, "agent": args.agent or "manual",
+            "operator": args.operator or None,
+            "agent": None if "bad-agent-label" in faults else (args.agent or "manual"),
             "target": {"team": team, "host": host, "ip_ref": ip_ref,
                        "addr": val if kind != "none" else None, "service": None},
             "result": result, "indicator": pr["indicator"], "claim": claim,

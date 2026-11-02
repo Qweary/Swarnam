@@ -95,8 +95,8 @@ MASK_ALLOW = re.compile(
     rb"^(?:\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d{1,5})?(?:/\d{1,2})?"
     rb"|\[[+\-*!]\]|\(Pwn3d!\)"
     rb"|SMB|SSH|WINRM|LDAP|MSSQL|RDP|WMI|FTP|VNC|HTTP|HTTPS)$")
-MASK_NOTE = (b"# ev-v1 bundle derivative: output tokens outside a fixed allowlist are "
-             b"replaced by <MASKED> (contains_secrets)\n")
+MASK_NOTE = (b"# ev-v1 bundle derivative (the default for every out/ file): each output token that is "
+             b"not an IPv4 address, ip:port, status glyph or protocol name is replaced by <MASKED>\n")
 
 # Every rule must be marked evaluated for a PASS (a skipped rule is a REJECT).
 RULES = ("chain", "bind", "submit", "rehash", "0", "1", "2", "3", "4", "5", "6", "7", "8", "secrets")
@@ -209,23 +209,60 @@ def split_out(data):
             return None
 
 
+_HDR_FIRST = b"# ev-v1 out header"
+_ID_LIST = r"(?:E\d{6,}-\d{8}T\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})(?:,(?:E\d{6,}-\d{8}T\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26}))*"
+_UTC = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z"
+_TDESC = r"(?:t\d{1,4}\.\d{1,3}|\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?|-)=(?:t\d{1,4}|team\?)"
+# the outward header is rendered from a per-key grammar over the keys ev_build._header
+# writes. A key with no grammar, or a value outside its key's grammar, leaves as <MASKED>
+# (the line itself stays, so attest line numbers still hold). `cmd` is re-rendered.
+HEADER_GRAMMAR = {
+    "schema": re.compile(r"^%s$" % re.escape(evlog.SCHEMA)),
+    "batch_id": evlog.BATCH_ID_RE,
+    "event_ids": re.compile(r"^%s$" % _ID_LIST),
+    "seq": re.compile(r"^(?:\d+-\d+|provisional \(spilled; seq at reconcile\))$"),
+    "ts_start": re.compile(r"^(?:%s)?$" % _UTC),
+    "ts_end": re.compile(r"^(?:%s)?$" % _UTC),
+    "operator": re.compile(r"^(?:[A-Za-z0-9._-]{1,32})?$"),
+    "agent": re.compile(r"^(?:[A-Za-z0-9._-]{1,32})?$"),
+    "action_class": re.compile(r"^(?:%s)$" % "|".join(sorted(evlog.ACTION_CLASSES))),
+    "targets": re.compile(r"^(?:-|%s(?: %s)*)$" % (_TDESC, _TDESC)),
+    "rc": re.compile(r"^(?:-?\d{1,5}|None|null \(interrupted\))$"),
+    "parser": re.compile(r"^(?:[a-z0-9][a-z0-9-]{0,39}@[0-9]{1,4}|none \(result unknown unless attested\))$"),
+    "cmd_masked": re.compile(r"^(?:true|false)$"),
+    "log_faults": re.compile(r"^(?:-|[a-z0-9][a-z0-9_:.-]{0,63}(?:,[a-z0-9][a-z0-9_:.-]{0,63})*)$"),
+}   # the command line has no value grammar: outward_header re-renders it (render_outward)
+
+
 def outward_header(header):
-    """the ev header as it may leave the laptop. Every line is kept
-    (same line count, so attest line numbers still hold) except `cmd`, whose
-    command text is re-rendered through ev_build.render_outward (positive
-    allowlist). None if the cmd line is missing or unparseable."""
+    """the ev header as it may leave the laptop, rendered line by
+    line from HEADER_GRAMMAR (same line count, so attest line numbers still
+    hold). The fixed first and last lines are kept; `cmd` is re-rendered
+    through ev_build.render_outward (positive allowlist); every other line
+    keeps its value only if its key has a grammar and the value matches it,
+    else it becomes `# <key>: <MASKED>` (an undeclared key: `# <MASKED>:
+    <MASKED>`). None if the cmd line is missing or unparseable."""
     out = []
     seen_cmd = False
     for line in header.split(b"\n"):
-        if line.startswith(b"# cmd: "):
+        if line == b"" or line == _HDR_FIRST or line.startswith(HEADER_END):
+            out.append(line)
+            continue
+        k, sep, v = line[2:].decode("ascii", "replace").partition(": ") if line.startswith(b"# ") else ("", "", "")
+        if sep and k == "cmd":
             try:
-                cmd = json.loads(line[len(b"# cmd: "):].decode("ascii"))
-            except (ValueError, UnicodeDecodeError):
+                cmd = json.loads(v)
+            except ValueError:
                 return None
             if not isinstance(cmd, str):
                 return None
             line = b"# cmd: " + json.dumps(ev_build.render_outward(cmd)).encode("ascii")
             seen_cmd = True
+        elif sep and HEADER_GRAMMAR.get(k) is not None:
+            if not HEADER_GRAMMAR[k].match(v):
+                line = ("# %s: <MASKED>" % k).encode("ascii")
+        else:
+            line = b"# <MASKED>: <MASKED>"
         out.append(line)
     return b"\n".join(out) if seen_cmd else None
 
