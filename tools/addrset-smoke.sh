@@ -177,6 +177,20 @@ ok = (set(m._RECON_WRAPPERS) | m._RECON_PLUMBING | m._SHELL_KEYWORDS) <= m._TOOL
 sys.exit(0 if ok else 1)
 PY
 if [ $? = 0 ]; then echo "PASS"; else echo "***NAME ADDED***"; FAIL=$((FAIL+1)); fi
+NARMS=$((NARMS+1)); printf '%-66s ' "static: the recon wrapper, filter and keyword sets are exactly these"
+python3 - "$GATE" <<'PY' >/dev/null 2>&1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("roe_lint", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+wrappers = {"ssh": 1, "timeout": 1, "sudo": 0, "doas": 0, "env": 0, "time": 0,
+            "nohup": 0, "proxychains": 0, "proxychains4": 0}
+filters = {"tee", "cat", "echo", "printf", "tr", "grep", "head", "tail", "sort", "uniq", "wc"}
+keywords = {"then", "else", "fi", "do", "done", "while", "for", "if"}
+ok = (m._RECON_WRAPPERS == wrappers and set(m._RECON_PLUMBING) == filters
+      and set(m._SHELL_KEYWORDS) == keywords)
+sys.exit(0 if ok else 1)
+PY
+if [ $? = 0 ]; then echo "PASS"; else echo "***SET CHANGED: a member was added or removed***"; FAIL=$((FAIL+1)); fi
 
 echo; echo "## FAIL arms: multi-line parser error still ends on the verdict line"
 # The arm is only meaningful if the fixture really produces a multi-line
@@ -450,6 +464,71 @@ C ">grep bash -c 'nmap -sV \$T 192.0.2.20'"           2   # redirection first, s
 C "nmap -sV 192.0.2.20 | grep '\$1' scan.out 2>grep"  0   # control: fd redirection after the verb
 C "nmap -sV 192.0.2.20 | >out.txt grep '\$1' scan.out" 2   # a LOCAL verb behind a leading redirection is rescanned
 C "nmap -sV 192.0.2.20 | grep '\$1' scan.out >out.txt" 0   # control: the same redirection after the verb
+
+echo; echo "## out_of_scope: a declared address is read and enforced"
+sed 's/^scope:$/scope:\n  out_of_scope:\n    - "Scoring engine at 192.0.2.30."\n    - "Organizer systems"/' "$PROF" >"$TMPD/oos.yaml"
+sed 's/^scope:$/scope:\n  out_of_scope:\n    - "Scoring engine at 192.0.2.030"/' "$PROF" >"$TMPD/oosbad.yaml"
+sed 's/^scope:$/scope:\n  out_of_scope:\n    - 42/' "$PROF" >"$TMPD/oosint.yaml"
+NARMS=$((NARMS+1)); printf '%-66s ' "precondition: out_of_scope fixtures differ from the fixture"
+if cmp -s "$PROF" "$TMPD/oos.yaml" || cmp -s "$PROF" "$TMPD/oosbad.yaml" || cmp -s "$PROF" "$TMPD/oosint.yaml"; then echo "***FIXTURE NOT CHANGED***"; FAIL=$((FAIL+1)); else echo "PASS"; fi
+printf '192.0.2.30\n' >"$TMPD/oosset"
+R "--command, an address declared out_of_scope"         1 --profile-path "$TMPD/oos.yaml" --command "nmap -sV 192.0.2.30"
+R "control: the same command, no out_of_scope declared" 0 --profile-path "$PROF" --command "nmap -sV 192.0.2.30"
+R "--addr-set, an address declared out_of_scope"        1 --profile-path "$TMPD/oos.yaml" --addr-set "$TMPD/oosset"
+R "control: the same set, no out_of_scope declared"     0 --profile-path "$PROF" --addr-set "$TMPD/oosset"
+R "--command, CIDR spans the out_of_scope address"      1 --profile-path "$TMPD/oos.yaml" \
+   --command "nmap -sV 192.0.2.0/24 --exclude 192.0.2.0,192.0.2.1,192.0.2.255"
+R "control: the same CIDR excluding it as well"         0 --profile-path "$TMPD/oos.yaml" \
+   --command "nmap -sV 192.0.2.0/24 --exclude 192.0.2.0,192.0.2.1,192.0.2.30,192.0.2.255"
+R "control: another in-scope address under that profile" 0 --profile-path "$TMPD/oos.yaml" --command "nmap -sV 192.0.2.20"
+R "control: --profile with a readable out_of_scope"     0 --profile-path "$TMPD/oos.yaml" --profile
+R "--profile, out_of_scope holds a non-canonical spelling" 2 --profile-path "$TMPD/oosbad.yaml" --profile
+R "--command under that profile (nothing is evaluated)" 2 --profile-path "$TMPD/oosbad.yaml" --command "nmap -sV 192.0.2.20"
+R "--profile, an out_of_scope entry that is not text"   2 --profile-path "$TMPD/oosint.yaml" --profile
+python3 "$GATE" --profile-path "$TMPD/oos.yaml" --command "nmap -sV 192.0.2.30" </dev/null >"$TMPD/o" 2>/dev/null
+NARMS=$((NARMS+1)); n=$(grep -c 'DENY  192.0.2.30/32 is in scope.out_of_scope' "$TMPD/o")
+printf '%-66s ' "the DENY line names the list the operator used"
+if [ "$n" = 1 ]; then echo "lines=$n  PASS"; else echo "lines=$n  ***NOT NAMED***"; FAIL=$((FAIL+1)); fi
+
+echo; echo "## a spelling glued to an option is still read as an address"
+C 'nmap -sV 192.0.2.20 -I3325256754'               2   # integer glued to a one-letter option
+C 'nmap -sV 192.0.2.20 -I0xc6336432'               2   # hex integer glued to an option
+C 'nmap -sV 192.0.2.20 -I198.3367986'              2   # two-part form glued to an option
+C 'nmap -sV 192.0.2.20 -b3325256754'               2   # glued after an option letter that is a hex digit
+C 'nmap -sV 192.0.2.20 -p4242'                     0   # control: a short integer glued to an option
+C 'nmap -sV 192.0.2.20 -T4'                        0   # control: a one-digit option value
+
+echo; echo "## a run of dots alone is a path, not an address"
+C "curl -s 'http://192.0.2.37/page.php?file=../../../etc/passwd'" 0   # control: ../ segments pass
+C 'nmap -sV 192.0.2.20 ../198.51.100'              2   # a partial address after ../ is still read
+C 'nmap -sV 192.0.2.20 2001:db8:0:0:0:0:0:50'      2   # uncompressed IPv6 (documentation range)
+
+echo; echo "## the file-driven screenshot form inside another command is FAIL"
+C 'ssh 192.0.2.5 gowitness scan file -f urls.txt'  2   # behind an ssh hop with an in-scope address
+C 'sudo gowitness scan file -f urls.txt'           2   # behind a wrapper
+C 'nice gowitness scan file -f urls.txt 192.0.2.20' 2  # behind an unmodelled wrapper, beside a literal
+C 'ssh 192.0.2.5 nmap -sV 192.0.2.20'              0   # control: the same hop running a scan
+
+echo; echo "## --excludefile: only a regular file is read, and never by a blocking open"
+mkfifo "$TMPD/fifo" 2>/dev/null
+timeout 20 python3 "$GATE" --profile-path "$PROF" --command "nmap -sV 192.0.2.20 --excludefile $TMPD/fifo" </dev/null >"$TMPD/o" 2>/dev/null
+record "excludefile is a FIFO (FAIL, no hang)" 2 $? "$TMPD/o"
+R "excludefile is a directory"                       2 --profile-path "$PROF" --command "nmap -sV 192.0.2.20 --excludefile $TMPD"
+R "control: excludefile is a regular file"           0 --profile-path "$PROF" --command "nmap -sV 192.0.2.20 --excludefile $TMPD/excl.txt"
+
+echo; echo "## recon-only range: the verb is a bare name, never a path"
+C '/tmp/x/nmap -sV 203.0.113.12'                   1   # a path whose last part is a recon name
+C './nmap -sV 203.0.113.12'                        1   # a relative path
+C '/usr/bin/sudo nmap -sV 203.0.113.12'            1   # a path-qualified wrapper
+C 'nmap -sV 203.0.113.12'                          0   # control: the bare recon verb
+
+echo; echo "## documented forms (agent docs, with fixture addresses)"
+C 'nikto -h http://192.0.2.20 -o coordination/scans/192.0.2.20/nikto.txt' 0   # address as a directory
+C 'nikto -h http://192.0.2.20 -o coordination/scans/nikto-192.0.2.20.txt' 2    # control: glued into the file name
+C 'snmpwalk -v2c -c public 192.0.2.20 HOST-RESOURCES-MIB::hrSWRunName > coordination/scans/192.0.2.20/snmp-processes.txt' 0
+C 'snmpwalk -v2c -c public 192.0.2.20 .1.3.6.1.2.1.25.4.2.1.2'          2   # control: the numeric OID
+C "netexec smb 192.0.2.20 -u 'DC01\$' -p '' -d CORP --ntds"              0   # NetBIOS domain
+C "netexec smb 192.0.2.20 -u 'DC01\$' -p '' -d corp.example --ntds"      2   # control: a dotted domain
 
 echo; echo "## USAGE arms (exit 3, with a verdict line)"
 R "--addr-set - with --command"                3 --profile-path "$PROF" --addr-set - --command "nmap 192.0.2.20"

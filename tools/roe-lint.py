@@ -340,6 +340,64 @@ _PROFILE_SCHEMA = {
 }
 
 
+class _DeclaredNet(ipaddress.IPv4Network):
+    """A network from a profile list other than off_limits_addresses. It is
+    enforced exactly as an off-limits entry; `field` names where the operator
+    declared it, so the DENY line points at the right list."""
+    field = "off_limits_addresses"
+
+
+_OOS_FIELD = "scope.out_of_scope"
+
+
+def out_of_scope_networks(raw):
+    """The addresses an operator wrote into scope.out_of_scope, as networks.
+
+    Returns (networks, problems, descriptive_count). Every word of an entry is
+    read by the same address-word rules the command mode uses. A word holding
+    an address spelling that is not one whole canonical dotted quad (with an
+    optional prefix) is a problem: the exclusion was declared, and the gate
+    cannot honour what it cannot read. An entry that holds no address at all
+    is descriptive; it is counted so --profile can say it is not enforced
+    here."""
+    nets, problems, descriptive = [], [], 0
+    if raw is None:
+        return nets, problems, descriptive
+    if not isinstance(raw, list):
+        return nets, [f"{_OOS_FIELD} is not a list (got {type(raw).__name__})"], 0
+    for entry in raw:
+        if not isinstance(entry, str):
+            problems.append(f"{_OOS_FIELD} entry {str(entry)[:80]!r} is not text, "
+                            f"so the exclusion it declares cannot be read")
+            continue
+        found = 0
+        for w in entry.split():
+            core = w.strip("\"'()[]{}<>,;!?")
+            core = core[:-1] if core.endswith(".") else core
+            classes = _word_address_classes(core)
+            if classes:
+                problems.append(f"{_OOS_FIELD} entry {entry[:80]!r} holds {core[:40]!r} "
+                                f"({', '.join(dict.fromkeys(classes))}); write each "
+                                f"excluded address as one whole canonical dotted quad")
+                found += 1
+                continue
+            for m in IP_RE.finditer(core):
+                text = m.group(0)
+                try:
+                    n = _DeclaredNet(text, strict=False)
+                except ValueError:
+                    problems.append(f"{_OOS_FIELD} entry {entry[:80]!r} holds {text!r}, "
+                                    f"which is not a valid address or network")
+                    found += 1
+                    continue
+                n.field = _OOS_FIELD
+                nets.append(n)
+                found += 1
+        if not found:
+            descriptive += 1
+    return nets, problems, descriptive
+
+
 def schema_problems(data):
     """Unknown keys and wrong types under the closed maps."""
     problems = []
@@ -385,6 +443,9 @@ def build_policy(data):
     recon_only, p = _parse_v4_networks(roe.get("recon_only_ranges"),
                                        "roe_constraints.recon_only_ranges")
     problems += p
+    oos, p, _ = out_of_scope_networks(scope.get("out_of_scope"))
+    problems += p
+    off = off + oos
     roles = roe.get("off_limits_host_roles")
     if roles is None:
         roles = {}
@@ -402,6 +463,10 @@ def build_policy(data):
 
 
 # ─────────────────────── shared per-host evaluation ────────────────────────
+
+def _list_of(n):
+    return getattr(n, "field", "off_limits_addresses")
+
 
 def evaluate_host(net, ranges, floor, off_limits):
     """Scope verdict for ONE host (an IPv4 /32 network). Used by BOTH modes.
@@ -422,9 +487,9 @@ def evaluate_host(net, ranges, floor, off_limits):
     hit = next((r for n, r in floor if net.subnet_of(n)), None)
     if hit:
         return VERDICT_DENY, f"DENY  {net} hits the DERIVED deny floor: {hit}"
-    hit = next((str(n) for n in off_limits if net.subnet_of(n)), None)
-    if hit:
-        return VERDICT_DENY, f"DENY  {net} is in off_limits_addresses ({hit})"
+    hit = next((n for n in off_limits if net.subnet_of(n)), None)
+    if hit is not None:
+        return VERDICT_DENY, f"DENY  {net} is in {_list_of(hit)} ({hit})"
     return VERDICT_PASS, f"ok    {net} inside declared scope"
 
 
@@ -597,20 +662,47 @@ def _parse_exclude_value(val, out, problems):
 
 
 def _read_excludefile(path, out, problems):
+    """Credit exclusions only from a regular file. The open never blocks (a
+    FIFO or device would otherwise hold the gate open with no verdict), the
+    type is checked on the open descriptor, and the read is bounded. Anything
+    else is a problem, never a credit."""
     if not os.path.exists(path):
         problems.append(f"--excludefile {path!r} does not exist, so its "
                         f"exclusions cannot be verified")
         return
+    import stat
     try:
-        for line in open(path, encoding="utf-8"):
-            line = line.split("#")[0].strip()
-            if line:
-                try:
-                    out.add(ipaddress.ip_network(line, strict=False))
-                except ValueError:
-                    pass
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
     except OSError as e:
-        problems.append(f"--excludefile {path!r} unreadable: {e}")
+        problems.append(f"--excludefile {path!r} unreadable: {e.strerror or e}")
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            problems.append(f"--excludefile {path!r} is not a regular file, so its "
+                            f"exclusions cannot be verified")
+            return
+        raw = _read_bounded(fd)
+    except OSError as e:
+        problems.append(f"--excludefile {path!r} unreadable: {e.strerror or e}")
+        return
+    finally:
+        os.close(fd)
+    if len(raw) > ADDR_SET_MAX_BYTES:
+        problems.append(f"--excludefile {path!r} exceeds {ADDR_SET_MAX_BYTES} bytes")
+        return
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        problems.append(f"--excludefile {path!r} is not UTF-8 text")
+        return
+    for line in text.splitlines():
+        line = line.split("#")[0].strip()
+        if line:
+            try:
+                out.add(ipaddress.ip_network(line, strict=False))
+            except ValueError:
+                pass
 
 
 def segment_targets(cmd):
@@ -777,9 +869,8 @@ def _classify_leaf(leaf, recon_only):
     i = 0
     while i < len(words) and words[i] in _SHELL_KEYWORDS:
         i += 1
-    while i < len(words) and words[i] is not None \
-            and os.path.basename(words[i]) in _RECON_WRAPPERS:
-        wrapper = os.path.basename(words[i])
+    while i < len(words) and words[i] is not None and words[i] in _RECON_WRAPPERS:
+        wrapper = words[i]
         n = _RECON_WRAPPERS[wrapper]
         args = words[i + 1:i + 1 + n]
         if any(a is None or a.startswith("-") for a in args) or len(args) < n \
@@ -799,7 +890,10 @@ def _classify_leaf(leaf, recon_only):
         i += 1 + n
     if i >= len(words) or words[i] is None:
         return True, ""                   # no command of its own (a hop)
-    base = os.path.basename(words[i])
+    if "/" in words[i]:
+        return False, (f"{words[i][:60]!r} is a path, not a bare command name; the "
+                       f"gate cannot tell which program it runs")
+    base = words[i]
     text = " ".join(w for w in leaf.argv + leaf.redirs if w is not None)
     if base in RECON_TOOLS:
         if base in ("curl", "wget") and _WRITE_FETCH_RE.search(text):
@@ -1294,10 +1388,11 @@ _ADDR_NONCANON = "non-canonical address spelling"
 _ADDR_V6 = "IPv6 address (the profile cannot declare IPv6 scope)"
 _ADDR_GLOB = "glob metacharacter beside an address"
 _ADDR_DELIMS = frozenset("@/:[]=")
-_DOTRUN_RE = re.compile(r"[0-9.]+")
+_DOTRUN_RE = re.compile(r"[0-9.]*[0-9][0-9.]*")   # a run of dots alone (../) is not an address
 _V4_PIECE_SPLIT = re.compile(r"[\s,/@:=\[\]]")
 _V6_PIECE_SPLIT = re.compile(r"[\s,/@=]")
 _ADDRISH_RE = re.compile(r"\d\.|\.\d")
+_NUMRUN_RE = re.compile(r"[0-9A-Fa-fxX.]+")
 _GLOB_CHARS = frozenset("*?[")
 
 
@@ -1310,9 +1405,20 @@ def _canonical_quad(text):
         return False
 
 
+def _noncanon_spelling(piece):
+    """True when the resolver reads `piece` as an address it does not spell
+    canonically (integer of 2^24 or more, hex, fewer than four parts)."""
+    import socket
+    try:
+        canon = socket.inet_ntoa(socket.inet_aton(piece))
+    except (OSError, ValueError):
+        return False
+    return canon != piece and ("." in piece or piece.lower().startswith("0x")
+                               or (piece.isdigit() and int(piece) >= 2 ** 24))
+
+
 def _word_address_classes(w):
     """Address-spelling classes found in one word (see the rules above)."""
-    import socket
     found = []
     runs = [(m.start(), m.end(), m.group(0)) for m in _DOTRUN_RE.finditer(w)]
     whole = {(a, b) for a, b, t in runs if _canonical_quad(t)}
@@ -1329,14 +1435,15 @@ def _word_address_classes(w):
         if not (left_ok and right_ok):
             found.append(_ADDR_GLUED)
     for piece in _V4_PIECE_SPLIT.split(w):
-        if not piece:
-            continue
-        try:
-            canon = socket.inet_ntoa(socket.inet_aton(piece))
-        except (OSError, ValueError):
-            continue
-        if canon != piece and ("." in piece or piece.lower().startswith("0x")
-                               or (piece.isdigit() and int(piece) >= 2 ** 24)):
+        if piece and _noncanon_spelling(piece):
+            found.append(_ADDR_NONCANON)
+    # A spelling glued to other text (for example to a one-letter option, as
+    # in -I<integer>) is not a piece of its own. Every maximal run of address
+    # characters is therefore also tested from its first digit on.
+    for m in _NUMRUN_RE.finditer(w):
+        run = m.group(0)
+        k = next((i for i, ch in enumerate(run) if ch.isdigit()), None)
+        if k is not None and _noncanon_spelling(run[k:]):
             found.append(_ADDR_NONCANON)
     for piece in _V6_PIECE_SPLIT.split(w):
         for c in [piece] + re.findall(r"\[([^\]]*)\]", piece):
@@ -1502,7 +1609,7 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
             # first, as in address-set mode.
             hit = (next((r for n, r in ABSOLUTE_FLOOR if net.subnet_of(n)), None)
                    or next((r for n, r in floor if net.subnet_of(n)), None)
-                   or next((f"off_limits_addresses ({n})" for n in off_limits
+                   or next((f"{_list_of(n)} ({n})" for n in off_limits
                             if net.subnet_of(n)), None))
             if hit:
                 msgs.append(f"DENY  {tok} is jumpbox-local but reaches {hit}; "
@@ -1557,7 +1664,7 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
                 missing.append((n, why))
         for n in off_limits:
             if n.subnet_of(net) and not _covered(n, excluded):
-                missing.append((n, "enumerated off_limits_addresses"))
+                missing.append((n, f"enumerated {_list_of(n)}"))
         if missing:
             for n, why in missing:
                 msgs.append(f"DENY  target range {net} spans {n} ({why}) "
@@ -1618,6 +1725,23 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
                     f"recon output before running. An out-of-scope URL inside the "
                     f"file would NOT be denied here — this clearance is delegated, "
                     f"not verified.")
+
+    # 3g. the same form anywhere else (behind a wrapper or a hop, or beside
+    #     another command) was not delegated above, and its targets are still
+    #     in a file this gate does not read: FAIL, never a silent pass on some
+    #     other literal in the text.
+    if urlfile is None:
+        for leaf in leaf_segments(cmd):
+            ws = leaf.argv
+            if any(ws[k] is not None and os.path.basename(ws[k]) == _GOWITNESS_FILEFORM[0]
+                   and tuple(ws[k + 1:k + 3]) == _GOWITNESS_FILEFORM[1:]
+                   for k in range(len(ws))):
+                msgs.append("FAIL  the file-driven screenshot form is cleared only as "
+                            "the whole command `gowitness scan file -f <path>`; here "
+                            "it runs inside another command, and its targets are in "
+                            "a file this gate does not read")
+                bump(VERDICT_FAIL)
+                break
 
     # 4. hostnames cannot be proven in-scope without resolving them
     for m in HOSTNAME_RE.finditer(cmd):
@@ -1682,6 +1806,14 @@ def validate_profile(data, path):
         if not prob.startswith("scope.target_ranges"):
             msgs.append(f"FAIL  {prob}")
             bad = True
+
+    oos, _, n_desc = out_of_scope_networks(scope.get("out_of_scope"))
+    for n in oos:
+        msgs.append(f"ok    {_OOS_FIELD} address {n} is enforced as off-limits")
+    if n_desc:
+        msgs.append(f"note  {_OOS_FIELD}: {n_desc} entry(ies) hold no address; this "
+                    f"gate enforces only addresses, so those exclusions are the "
+                    f"operator's to keep")
 
     roe = scope.get("roe_constraints") or {}
     off = roe.get("off_limits_addresses")
