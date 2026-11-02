@@ -700,8 +700,9 @@ def classify_recon(cmd):
 # the command text does not show (a file, an environment it reads itself, a
 # configuration file: ROE-HOOK-SPEC.md R-2/R-3), and expansion forms that
 # begin with no `$`, backtick, `<(`/`>(`/`=(`, brace list or parenthesised
-# suffix (tilde, globbing and zsh `=cmd` path expansion are left unflagged,
-# below). Measured coverage is the arm set in tools/addrset-smoke.sh, not a
+# suffix (tilde, globbing away from an address and zsh `=cmd` path expansion
+# are left unflagged, below; a glob beside an address is an address-word
+# FAIL, see "address words"). Measured coverage is the arm set in tools/addrset-smoke.sh, not a
 # claim that every form is read.
 #
 # The scanner follows POSIX quoting: single-quoted text is literal, a
@@ -716,10 +717,10 @@ def classify_recon(cmd):
 # being indirection as such; they are judged on their literals, and FAIL only
 # when the text they would evaluate carries an expansion.
 #
-# Deliberately not flagged (they cannot invent an address): tilde, globbing
-# with no parenthesised qualifier (wildcard targets are policed above by
-# WILDCARD_PATTERNS), a `$` followed by whitespace or ending its word, and
-# `{}` / `{x}` with no comma or `..`.
+# Deliberately not flagged here: tilde, a glob in a path component holding
+# no address (a glob beside an address FAILs under "address words" below),
+# a `$` followed by whitespace or ending its word, and `{}` / `{x}` with no
+# comma or `..`.
 
 _EXP_VAR = "variable/parameter expansion"
 _EXP_CMDSUB = "command substitution $(...)"
@@ -1094,6 +1095,170 @@ def unresolved_reason(classes):
             f"literal addresses and re-lint")
 
 
+# ───────────── address words: the text must show the address that is used ─────────────
+#
+# A tool, a resolver or a glob reads an address word by its OWN grammar, not by
+# IP_RE: a padded octet is octal to the resolver, a range or list suffix is
+# expanded by the scanner, a letter-option glued to an address is split off by
+# getopt, a glob picks a file name. So in every word of every non-LOCAL simple
+# command, at every rescan level, an address may appear only as one whole
+# canonical dotted quad, bounded by a closed set of delimiters. Anything else
+# is FAIL: these rules state what an address word must be, they do not name
+# the spellings that are refused.
+#   - A run of digits and dots holding two or more dots must be exactly a
+#     canonical dotted quad ("partial, ranged or listed address").
+#   - Each side of such a run is the start or end of the word, or one of
+#     @ / : [ ] = ; a comma only when the run on its other side is itself a
+#     whole canonical address (a comma list of whole addresses, each read and
+#     linted). Anything else ("address glued to other text").
+#   - A piece (word split on whitespace , / @ : = [ ]) that the C resolver
+#     (inet_aton) accepts as a different dotted quad, and that holds a dot,
+#     starts 0x or is an integer of 2^24 or more ("non-canonical spelling").
+#   - A piece that parses as IPv6 (brackets and %zone stripped): the profile
+#     cannot declare IPv6 ranges, so it can never be verified.
+#   - A glob metacharacter (* ? [) in the same /-separated component as a
+#     digit-dot run: the shell may substitute a file name the text does not
+#     show. The word is checked whatever its quoting here, because the rescan
+#     rule assumes a non-LOCAL word may reach a shell.
+# Cost, owned: version-like strings and decimals (a.b, a.b.c) and integers of
+# 2^24 or more FAIL in non-LOCAL commands; respell or pass them via a file.
+
+_ADDR_PARTIAL = "partial, ranged or listed address"
+_ADDR_GLUED = "address glued to other text"
+_ADDR_NONCANON = "non-canonical address spelling"
+_ADDR_V6 = "IPv6 address (the profile cannot declare IPv6 scope)"
+_ADDR_GLOB = "glob metacharacter beside an address"
+_ADDR_DELIMS = frozenset("@/:[]=")
+_DOTRUN_RE = re.compile(r"[0-9.]+")
+_V4_PIECE_SPLIT = re.compile(r"[\s,/@:=\[\]]")
+_V6_PIECE_SPLIT = re.compile(r"[\s,/@=]")
+_ADDRISH_RE = re.compile(r"\d\.|\.\d")
+_GLOB_CHARS = frozenset("*?[")
+
+
+def _canonical_quad(text):
+    if not _DOTTED_QUAD_RE.fullmatch(text):
+        return False
+    try:
+        return str(ipaddress.IPv4Address(text)) == text
+    except ValueError:
+        return False
+
+
+def _word_address_classes(w):
+    """Address-spelling classes found in one word (see the rules above)."""
+    import socket
+    found = []
+    runs = [(m.start(), m.end(), m.group(0)) for m in _DOTRUN_RE.finditer(w)]
+    whole = {(a, b) for a, b, t in runs if _canonical_quad(t)}
+    for a, b, t in runs:
+        if t.count(".") < 2:
+            continue
+        if (a, b) not in whole:
+            found.append(_ADDR_PARTIAL)
+            continue
+        left_ok = a == 0 or w[a - 1] in _ADDR_DELIMS or (
+            w[a - 1] == "," and any(e == a - 1 for _, e in whole))
+        right_ok = b == len(w) or w[b] in _ADDR_DELIMS or (
+            w[b] == "," and any(st == b + 1 for st, _ in whole))
+        if not (left_ok and right_ok):
+            found.append(_ADDR_GLUED)
+    for piece in _V4_PIECE_SPLIT.split(w):
+        if not piece:
+            continue
+        try:
+            canon = socket.inet_ntoa(socket.inet_aton(piece))
+        except (OSError, ValueError):
+            continue
+        if canon != piece and ("." in piece or piece.lower().startswith("0x")
+                               or (piece.isdigit() and int(piece) >= 2 ** 24)):
+            found.append(_ADDR_NONCANON)
+    for piece in _V6_PIECE_SPLIT.split(w):
+        for c in [piece] + re.findall(r"\[([^\]]*)\]", piece):
+            c = c.strip("[]").split("%")[0]
+            if ":" not in c:
+                continue
+            try:
+                ipaddress.IPv6Address(c)
+            except ValueError:
+                continue
+            found.append(_ADDR_V6)
+    if any(ch in _GLOB_CHARS for ch in w):
+        for comp in w.split("/"):
+            if any(ch in _GLOB_CHARS for ch in comp) and _ADDRISH_RE.search(comp):
+                found.append(_ADDR_GLOB)
+    return found
+
+
+def _leaf_value(word):
+    """The value `word` keeps when rescanned as shell text, if it stays ONE
+    plain word (no split, no redirection, no comment); otherwise None."""
+    for _ in range(_EXP_MAX_DEPTH + 1):
+        segs = _split_shell(word, lambda c: None)
+        if len(segs) != 1 or len(segs[0]) != 1 or segs[0].redirs or segs.comment:
+            return None
+        if segs[0][0] == word:
+            return word
+        word = segs[0][0]
+    return None
+
+
+class _Leaf:
+    """One simple command at some rescan level. argv/redirs hold the plain
+    words; a position whose word was itself shell text holds None, and the
+    commands that text runs are separate leaves."""
+    __slots__ = ("depth", "argv", "redirs", "local")
+
+
+def leaf_segments(cmd, _depth=0):
+    """Every simple command `cmd` runs at any rescan level, as _Leaf objects.
+    LOCAL segments are not rescanned (they never hand an argument to a
+    shell) and keep every word as it is."""
+    out = []
+    if _depth > _EXP_MAX_DEPTH:
+        return out
+    for seg in _split_shell(cmd, lambda c: None):
+        leaf = _Leaf()
+        leaf.depth, leaf.local = _depth, _is_local_segment(seg)
+        if leaf.local:
+            leaf.argv, leaf.redirs = list(seg), list(seg.redirs)
+            out.append(leaf)
+            continue
+        nested = []
+
+        def plain(ws):
+            r = []
+            for w in ws:
+                v = _leaf_value(w)
+                if v is None:
+                    nested.extend(leaf_segments(w, _depth + 1))
+                r.append(v)
+            return r
+        leaf.argv, leaf.redirs = plain(seg), plain(seg.redirs)
+        out.append(leaf)
+        out.extend(nested)
+    return out
+
+
+def address_word_problems(cmd):
+    """Ordered address-spelling classes over every plain word of every
+    non-LOCAL simple command in `cmd`. Empty = none."""
+    found = []
+    for leaf in leaf_segments(cmd):
+        if leaf.local:
+            continue
+        for w in leaf.argv + leaf.redirs:
+            for c in ([] if w is None else _word_address_classes(w)):
+                if c not in found:
+                    found.append(c)
+    return found
+
+
+def address_reason(classes):
+    return (f"address the consumer may read differently ({', '.join(classes)}); "
+            f"write each target as one whole canonical dotted-quad word")
+
+
 def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
                  recon_only=None):
     """Returns (verdict, [messages]). Permissive in what it scans, strict in
@@ -1116,6 +1281,9 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
     opaque = unresolved_expansions(cmd)
     if opaque:
         return VERDICT_FAIL, [f"FAIL  {unresolved_reason(opaque)}"]
+    spelled = address_word_problems(cmd)
+    if spelled:
+        return VERDICT_FAIL, [f"FAIL  {address_reason(spelled)}"]
 
     # Address literals and exclusions are read from the quote-removed words
     #, not the raw text; step 0 has already FAILed any command whose
@@ -1153,6 +1321,10 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
             net = (ipaddress.ip_network(f"{tok}/{plen}", strict=False) if plen is not None
                    else ipaddress.ip_network(f"{tok}/32"))
         except ValueError:
+            # an address-shaped run the parser rejects is never skipped.
+            msgs.append(f"FAIL  {m.group(0)!r} is address-shaped but is not a "
+                        f"valid address or network")
+            bump(VERDICT_FAIL)
             continue
         if str(net) in seen:
             continue
@@ -1232,7 +1404,7 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
                 net = (ipaddress.ip_network(f"{tok}/{plen}", strict=False)
                        if plen is not None else ipaddress.ip_network(f"{tok}/32"))
             except ValueError:
-                continue
+                continue                  # already FAILed in step 3
             if net in excluded or (net.prefixlen == 32 and _covered(net, excluded)):
                 continue
             for ro in recon_only:
@@ -1492,6 +1664,9 @@ def main(argv=None):
         opaque = unresolved_expansions(cmd.strip())
         if opaque:
             finish(verdict, unresolved_reason(opaque))
+        spelled = address_word_problems(cmd.strip())
+        if spelled:
+            finish(verdict, address_reason(spelled))
     finish(verdict, "" if verdict == VERDICT_PASS
            else "— do not run this command as written")
 

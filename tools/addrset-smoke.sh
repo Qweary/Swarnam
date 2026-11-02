@@ -313,6 +313,43 @@ C 'nmap -sV 192.0.2.20 # rescan'                   0   # control: comment withou
 C "nmap -sV 198.51.100.0/24 --exclude '198.51.100.0,198.51.100.1,198.51.100.50,198.51.100.255'" 0  # quoted exclusions are read
 C "nmap -sV 198.51.100.0/24 --exclude '198.51.100.0,198.51.100.1,198.51.100.255'" 1  # control: off-limits not excluded
 
+echo; echo "## address words: one whole canonical dotted quad, or FAIL"
+# Each FAIL arm sits beside an in-scope literal and PASSed before: the tool,
+# resolver or glob reads the word by its own grammar, and the text showed an
+# in-scope address. Controls: the canonical form, or the same addresses as
+# separate words (which are then read, and DENY where they should).
+C 'nmap -sV 192.0.2.20 3325256754'                 2   # one integer (the off-limits fixture address)
+C 'nmap -sV 192.0.2.20 0xc6336432'                 2   # one hex integer
+C 'nmap -sV 192.0.2.20 0xc6.0x33.0x64.0x32'        2   # hex octets
+C 'nmap -sV 192.0.2.20 198.51.100.062'             2   # leading-zero (octal) octet
+C 'nmap -sV 192.0.2.20 198.51.25650'               2   # three-part form
+C 'nmap -sV 192.0.2.20 ::ffff:198.51.100.50'       2   # IPv4-mapped IPv6
+C 'nmap -sV 192.0.2.20 2001:db8::50'               2   # IPv6 (documentation range)
+C 'curl -s http://192.0.2.37/ http://[2001:db8::50]:8080/' 2   # bracketed IPv6 URL host
+C 'nmap -sV -p 4242 192.0.2.20'                    0   # control: a short integer, canonical literal
+C 'nmap -sV 192.0.2.20 198.51.100.50'              1   # control: the canonical off-limits literal is read
+C 'nmap -sV 192.0.2.20 198.51.100.50/33'           2   # address-shaped run the parser rejects
+C 'nmap -sV 192.0.2.20 198.51.100.50/32'           1   # control: a valid prefix is read and DENYs
+C 'nmap -sV 192.0.2.20 | grep 198.51.100.050 scan.out' 2  # rejected run in a LOCAL segment too
+C 'nmap -sV 192.0.2.20 | grep 198.51.100.5 scan.out' 0    # control: a valid in-scope run there
+C 'nmap -sV 192.0.2.20 -X198.51.100.50'            2   # glued to a single-letter option
+C 'nmap -sV 192.0.2.20 -X 192.0.2.21'              0   # control: the same address as its own word
+C 'nmap -sV 192.0.2.20-255'                        2   # range suffix reaching broadcast
+C 'nmap -sV 192.0.2.20/32'                         0   # control: canonical /32
+C 'nmap -sV 192.0.2.20,1'                          2   # list suffix reaching the gateway
+C 'nmap -sV 192.0.2.20 1,192.0.2.21'               2   # list prefix: the comma's other side is not an address
+C 'nmap -sV 192.0.2.20 192.0.2.1'                  1   # control: separate words, gateway read
+C 'nmap -sV 192.0.2.20 198.51.99-100.50'           2   # ranged third octet
+C 'nmap -sV 192.0.2.20'                            0   # control: in-scope literal alone
+C 'nmap -sV 192.0.2.20,192.0.2.21'                 0   # comma list of whole addresses: each read
+C 'nmap -sV 192.0.2.20,192.0.2.1'                  1   # control: a whole listed gateway DENYs
+C 'nmap -sV 192.0.2.20 scan-192.0.2.21.txt'        2   # address glued inside a file name
+C 'nmap -sV 192.0.2.2*'                            2   # glob after a near-complete address
+C 'nmap -sV 192.0.2.20 198.51.100.5[0]'            2   # bracket glob completing an address
+C 'nmap -sV 192.0.2.20 ?REDACTED-ADDR'              2   # glob before an address
+C "nmap -sV '192.0.2.20'"                          0   # control: the quoted literal
+C "sqlmap -u 'http://192.0.2.37/?id=1'"            0   # control: a glob character in another path component
+
 echo; echo "## LOCAL exemption: a leading redirection never names the verb"
 # The shell skips a redirection (and its target word) to find the command
 # word, so a redirection target named like a LOCAL verb must not claim the
