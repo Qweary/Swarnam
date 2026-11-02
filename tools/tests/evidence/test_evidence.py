@@ -1419,11 +1419,11 @@ EXPECTED_CHECKS = {
     # consumer side (test_gate.run_all)
     "t_rule0": 14, "t_attest_conditions": 1, "t_images": 5, "t_change_and_render": 3, "t_bundle": 10,
     "t_pack_secrets": 7, "t_s4_consumer": 10, "t_n31_e2e": 1, "t_n32_default_masked": 8,
-    "t_n37_hint_note": 1, "t_alias_and_errors": 5, "t_mutation": 1, "t_outward_writers_static": 1, "t_parity_and_static": 2,
+    "t_n37_hint_note": 1, "t_verbatim_bind_arms": 2, "t_alias_and_errors": 5, "t_mutation": 1, "t_outward_writers_static": 1, "t_parity_and_static": 2,
 }
 GATE_FUNCS = ("t_rule0", "t_attest_conditions", "t_images", "t_change_and_render", "t_bundle",
               "t_pack_secrets", "t_s4_consumer", "t_n31_e2e", "t_n32_default_masked",
-              "t_n37_hint_note", "t_alias_and_errors", "t_mutation", "t_outward_writers_static", "t_parity_and_static")
+              "t_n37_hint_note", "t_verbatim_bind_arms", "t_alias_and_errors", "t_mutation", "t_outward_writers_static", "t_parity_and_static")
 _ran = {}       # function name -> checks it produced (or was charged)
 
 

@@ -204,7 +204,7 @@ def bundle_of(d, refs, verbatim=()):
     return files
 
 
-def manual_pack(d, F, claims, teams, refs, files=(), auto_out=False, verbatim=()):
+def manual_pack(d, F, claims, teams, refs, files=(), auto_out=False, verbatim=(), verbatim_second=None):
     """Bind + submit.md + bundle without finding-pack (for gate-only fixtures).
     auto_out=True adds the outward copies of the referenced actions' out/
     files (the gate requires the relied-on records' files)."""
@@ -212,10 +212,12 @@ def manual_pack(d, F, claims, teams, refs, files=(), auto_out=False, verbatim=()
         names = {n for n, _ in files}
         files = list(files) + [(n, b) for n, b in bundle_of(d, [r for r in refs], verbatim)
                                if n not in names and not n.endswith((".png", ".jpg"))]
-    res = evlog.append([dict({"kind": "bind", "finding": F, "claim": c, "refs": list(refs),
-                              "affected_teams": sorted(teams), "ts": evlog.utc_now()},
-                             **({"verbatim": sorted(verbatim)} if verbatim else {})) for c in sorted(claims)],
-                       evdir=d, batch=True)
+    binds = [dict({"kind": "bind", "finding": F, "claim": c, "refs": list(refs),
+                   "affected_teams": sorted(teams), "ts": evlog.utc_now(), "operator": "fixture-op"},
+                  **({"verbatim": sorted(verbatim)} if verbatim else {})) for c in sorted(claims)]
+    if verbatim_second is not None:     # a second bind for the same claim, with its own flag
+        binds.append(dict(binds[0], verbatim=sorted(verbatim_second)))
+    res = evlog.append(binds, evdir=d, batch=True)
     assert res.status == "ledger", res
     g = _load_gate()
     bdir = os.path.join(d, "bundles")
@@ -947,7 +949,8 @@ def t_n32_default_masked():
            % (name, n0, n1),
            passed(r0) and n0 == 0 and "verbatim: none" in g0[1],
            passed(r1) and n1 >= 1 and "FINDING-PACK: VERBATIM" in r1[1]
-           and "VERBATIM by operator flag" in g1[1] and "operator fixture-op" in g1[1], r0[1] + r1[1])
+           and "VERBATIM by operator flag" in g1[1] and "recorded operator (not authenticated) fixture-op" in g1[1],
+           r0[1] + r1[1])
     # gate side, independent of the pack: a planted verbatim copy with no flag is refused
     g = _load_gate()
     res = {}
@@ -986,6 +989,39 @@ def t_n32_default_masked():
     manual_pack(e, "F01", ["root_access"], [1], [ea["event_id"]], auto_out=True)
     ck("verbatim flag naming an unbound record -> REJECT (control: no flag -> PASS)",
        rejected(rn, "does not reference"), passed(gate(e)), rn[1])
+
+
+def _two_binds(d, F, refs, verb_a, verb_b):
+    """Bind batch of two binds for the same claim whose verbatim flags are `verb_a` and `verb_b`."""
+    return manual_pack(d, F, ["root_access"], [1], refs, auto_out=True, verbatim=verb_a,
+                       verbatim_second=verb_b)
+
+
+def t_verbatim_bind_arms():
+    # two binds of one batch that disagree on the verbatim flag
+    r = {}
+    for agree in (False, True):
+        d = T.newdir()
+        a = attested(d, output="status ok\nplain words\n", contains_secrets=False)
+        _two_binds(d, "F01", [a["event_id"]], [a["event_id"]], [a["event_id"]] if agree else [])
+        r[agree] = gate(d)
+    ck("verbatim: two binds in one batch disagree on the flag -> REJECT (control: they agree -> PASS, printed "
+       "as the recorded operator, not authenticated)",
+       rejected(r[False], "disagree on the verbatim flag"),
+       passed(r[True]) and "recorded operator (not authenticated)" in r[True][1], r[False][1] + r[True][1])
+    # the flag names a bound record that is not an action (a capture)
+    v = {}
+    for on_action in (False, True):
+        d = T.newdir()
+        a = attested(d, output="status ok\nplain words\n", contains_secrets=False)
+        cap = mk_capture(d, a["event_id"])
+        flag = [a["event_id"]] if on_action else [cap["event_id"]]
+        files = [(n, b) for n, b in bundle_of(d, [a["event_id"], cap["event_id"]], verbatim=flag)]
+        manual_pack(d, "F01", ["root_access"], [1], [a["event_id"], cap["event_id"]], files=files, verbatim=flag)
+        v[on_action] = gate(d)
+    ck("verbatim: the flag names a bound capture (not an action) -> REJECT at the action-level check "
+       "(control: the flag names the action -> PASS)",
+       rejected(v[False], "is not a bound action with an out/ file"), passed(v[True]), v[False][1] + v[True][1])
 
 
 def t_n37_hint_note():
@@ -1149,6 +1185,7 @@ def run_all(test_module, guarded=None):
     g(t_n31_e2e)
     g(t_n32_default_masked)
     g(t_n37_hint_note)
+    g(t_verbatim_bind_arms)
     g(t_alias_and_errors)
     g(t_mutation)
     g(t_outward_writers_static)

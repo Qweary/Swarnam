@@ -1183,7 +1183,7 @@ class Gate(object):
         self.out.append("  bundle: %d file(s)" % len(files))
         if flagged:
             for path, eid in sorted(flagged.items()):
-                self.out.append("  VERBATIM by operator flag (bind %s, operator %s): %s %s"
+                self.out.append("  VERBATIM by operator flag (bind %s, recorded operator (not authenticated) %s): %s %s"
                                 % (self.bind_batch, clean(self.verbatim_by or "-", 64), eid, clean(path, 80)))
         else:
             self.out.append("  verbatim: none (every out/ file is the masked derivative)")
