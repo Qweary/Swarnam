@@ -922,6 +922,9 @@ class Gate(object):
         url = img.get("url")
         if not isinstance(url, str) or fu is None:
             return "url or final_url missing"
+        # the gate re-applies the capture writer's positive URL grammar; it does not rely on the writer
+        if not ev_build.AUTH_URL_RE.match(url) or not ev_build.AUTH_URL_RE.match(img.get("final_url") or ""):
+            return "url or final_url is outside the accepted grammar (bare host[:port], no userinfo, no backslash)"
         u = urlsplit(url)
         if (u.hostname or "").lower() != (fu.hostname or "").lower() or not u.hostname:
             return "final_url host differs from the requested host (redirect)"

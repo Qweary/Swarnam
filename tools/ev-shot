@@ -64,11 +64,8 @@ import ev_build       # noqa: E402
 
 IMG_CAP = 50 * 1024 * 1024
 URL_RE = re.compile(r"^https?://[^\s/?#]+[^\s]*$")
-# an --auth URL must match this POSITIVE grammar: scheme, an authority that is a
-# bare host[:port] (no userinfo), then an optional path/query of ordinary URL characters.
-# A backslash or an '@' anywhere fails it, so a URL a browser and a parser could read as
-# two different hosts never binds to a session.
-AUTH_URL_RE = re.compile(r"^https?://[A-Za-z0-9.-]+(?::\d{1,5})?(?:[/?#][A-Za-z0-9._~!$&'()*+,;=:/?#%-]*)?$")
+# an --auth URL must match ev_build.AUTH_URL_RE (the one copy; the gate re-applies it).
+AUTH_URL_RE = ev_build.AUTH_URL_RE
 
 # ─────────────────────────── perceptual hash (caps) ────────────
 PHASH_MAX_PIXELS = 40 * 1000 * 1000      # any decoder: refuse above this (header check first)

@@ -414,6 +414,13 @@ def _mask_argv(argv, key, mr, jump_hosts, depth):
     return out
 
 
+# the POSITIVE URL grammar for a page bound to a host: scheme, an authority that is a
+# bare host[:port] (no userinfo), then an optional path/query of ordinary URL characters.
+# A backslash or an '@' anywhere fails it, so a URL a browser and a parser could read as
+# two different hosts never binds. ev-shot applies it at capture; the gate re-applies it.
+AUTH_URL_RE = re.compile(r"^https?://[A-Za-z0-9.-]+(?::\d{1,5})?(?:[/?#][A-Za-z0-9._~!$&'()*+,;=:/?#%-]*)?$")
+
+
 # ─────────────────────────────── targets ──────────────────────────────────
 
 IPV4_TOKEN_RE = re.compile(r"(?<![\d.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(/\d{1,2})?(?![\d.])")

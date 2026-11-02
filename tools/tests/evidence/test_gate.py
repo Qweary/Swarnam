@@ -1024,6 +1024,19 @@ def t_verbatim_bind_arms():
        rejected(v[False], "is not a bound action with an out/ file"), passed(v[True]), v[False][1] + v[True][1])
 
 
+def t_capture_url_grammar():
+    r = {}
+    for url in ("http://fixture-user@%s/admin/" % A1, "http://%s/admin/" % A1):
+        d = T.newdir()
+        a = attested(d)
+        cap = mk_capture(d, a["event_id"], url=url, final_url=url)
+        r[url] = pack(d, "F01", ["root_access"], [a["event_id"], cap["event_id"]])
+    bad, good = r["http://fixture-user@%s/admin/" % A1], r["http://%s/admin/" % A1]
+    ck("rule 2: a capture whose url/final_url carries userinfo -> REJECT; the gate re-applies the capture "
+       "writer's URL grammar (control: the writer-shaped capture -> PASS)",
+       rejected(bad, "outside the accepted grammar"), passed(good), bad[1] + good[1])
+
+
 def t_n37_hint_note():
     """an attested record with no address whose team came from the hint
     is printed as not re-derivable."""
@@ -1186,6 +1199,7 @@ def run_all(test_module, guarded=None):
     g(t_n32_default_masked)
     g(t_n37_hint_note)
     g(t_verbatim_bind_arms)
+    g(t_capture_url_grammar)
     g(t_alias_and_errors)
     g(t_mutation)
     g(t_outward_writers_static)
