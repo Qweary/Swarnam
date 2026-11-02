@@ -542,7 +542,6 @@ def contains_secrets(action_class, raw):
 
 OUT_MASK = "<MASKED>"
 CRED_TOKEN_RE = re.compile(r"<CRED:[^<>\s]*>")
-_OUT_FLAG = re.compile(r"^(?:-[A-Za-z0-9]{1,4}|--[a-z][a-z0-9-]{1,30})$")
 _OUT_WORD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$")
 _OUT_PROTO = frozenset(["smb", "ssh", "winrm", "ldap", "ldaps", "mssql", "rdp", "wmi", "ftp", "vnc",
                         "http", "https", "nfs", "mysql", "postgres", "redis", "snmp", "telnet"])
@@ -570,15 +569,81 @@ def _out_fragment(tok, refs):
     return "".join(out)
 
 
+# DECLARED tables for the outward renderer. Anything not declared here is
+# masked: these are positive lists of what may survive, never lists of what to hide.
+# A bare number survives only right after a flag declared numeric for that tool.
+OUT_NUMERIC_FLAGS = {
+    "nmap": {"-p", "--top-ports", "--min-rate", "--max-rate", "--max-retries", "--min-parallelism"},
+    "masscan": {"-p", "--rate", "--ports"}, "rustscan": {"-p", "-b", "-t", "--ports", "--batch-size"},
+    "naabu": {"-p", "-rate"}, "nc": {"-p", "-w"}, "ncat": {"-p", "-w"}, "ssh": {"-p"}, "scp": {"-P"},
+    "sftp": {"-P"}, "nxc": {"--port", "-t", "--timeout"}, "netexec": {"--port", "-t", "--timeout"},
+    "crackmapexec": {"--port", "-t", "--timeout"}, "cme": {"--port", "-t", "--timeout"},
+    "evil-winrm": {"-P", "--port"}, "smbclient": {"-p", "--port"}, "curl": {"-m", "--max-time", "--connect-timeout"},
+    "hydra": {"-s", "-t"}, "ping": {"-c", "-W", "-w"}, "hping3": {"-p", "-c"}, "gowitness": {"-p"},
+}
+# A short flag longer than one letter (a cluster such as -sV, or an attached value such
+# as -T4) survives only when declared for that tool. A single-letter flag always survives.
+OUT_SHORT_FLAGS = {
+    "nmap": {"-sV", "-sC", "-sS", "-sT", "-sU", "-sn", "-Pn", "-oN", "-oA", "-oG", "-oX", "-T2", "-T3", "-T4", "-T5"},
+    "ssh": {"-tt", "-vv", "-vvv", "-NT", "-fN"}, "curl": {"-sk", "-skL", "-sL", "-kL"},
+}
+# Wrapper options: boolean ones keep the command position; those taking an argument
+# consume (and mask) it. An UNDECLARED wrapper option ends the command position, so the
+# word after it can never survive as a "command word".
+WRAPPER_BOOL_FLAGS = {
+    "sudo": {"-S", "-E", "-H", "-n", "-k", "-K", "-b", "-i", "-s", "-A", "-P", "--"},
+    "env": {"-i", "-0", "--ignore-environment", "--null", "-"}, "nohup": set(), "time": {"-p", "-v"},
+    "proxychains": {"-q"}, "proxychains4": {"-q"}, "timeout": {"-v", "--foreground", "--preserve-status"},
+    "stdbuf": set(),
+}
+WRAPPER_ARG_FLAGS = {
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-U", "-r", "-t", "-T"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}, "nohup": set(), "time": {"-o", "-f"},
+    "proxychains": {"-f"}, "proxychains4": {"-f"}, "timeout": {"-s", "-k", "--signal", "--kill-after"},
+    "stdbuf": {"-i", "-o", "-e"},
+}
+# ssh: options that take an argument, and boolean options. Parsing these is how the
+# renderer finds the destination, after which the remote command is a declared
+# command-string position. An undeclared ssh option ends that: nothing after it recurses.
+SSH_ARG_LETTERS = frozenset("BbcDEeFIiJLlmOopQRSWw")
+SSH_BOOL_LETTERS = frozenset("46AaCfGgKkMNnqsTtVvXxYy")
+_OUT_SHORT1 = re.compile(r"^-[A-Za-z0-9]$")
+_OUT_LONG = re.compile(r"^--[a-z][a-z0-9-]{1,30}$")
+
+
+def _out_flag_ok(tool, t):
+    """a flag-shaped token survives only if it is a single-letter short flag,
+    a long flag, or a multi-character short form declared for this tool."""
+    return bool(_OUT_SHORT1.match(t) or _OUT_LONG.match(t) or t in OUT_SHORT_FLAGS.get(tool, ()))
+
+
+def _ssh_opt(t):
+    """-> 'bool' | 'arg' (next token is the option's argument) | 'attached' | None (undeclared)."""
+    if t == "--" or not t.startswith("-") or t.startswith("--") or len(t) < 2:
+        return None
+    for n, ch in enumerate(t[1:]):
+        if ch in SSH_BOOL_LETTERS:
+            continue
+        if ch in SSH_ARG_LETTERS:
+            return "arg" if n == len(t) - 2 else "attached"
+        return None
+    return "bool"
+
+
 def render_outward(cmd_text, depth=0):
     """the command text for an OUTWARD artifact (bundle header,
     submit.md notes), rendered from a POSITIVE allowlist, the way the output
     derivative is. Survivors: the command word of each simple command and
-    its wrappers, flag-shaped tokens, a short number right after a flag
-    (ports, levels), protocol words, IPv4 addresses / ip:port / CIDRs,
-    <CRED:...> pointers, shell operators and fd redirections. Every other
-    token, or run inside a token, becomes <MASKED>. Input is the LOCAL
-    (already masked) command text."""
+    its declared wrapper options, single-letter and long flags and the
+    multi-character short flags declared per tool (OUT_SHORT_FLAGS), a bare
+    number right after a flag declared numeric for that tool
+    (OUT_NUMERIC_FLAGS), protocol words, IPv4 addresses / ip:port / CIDRs,
+    <CRED:...> pointers, shell operators and fd redirections. A token holding
+    whitespace is re-rendered as a nested command ONLY at a declared
+    command-string position: the argument right after a shell's -c, and the
+    remote command after an ssh destination. Every other token, or run
+    inside a token, becomes <MASKED> (a whitespace-bearing one whole). Input
+    is the LOCAL (already masked) command text."""
     if not isinstance(cmd_text, str) or depth > 3:
         return OUT_MASK
     refs = []
@@ -594,6 +659,9 @@ def render_outward(cmd_text, depth=0):
     out = []
     cmd_pos = True          # next token is a command word
     prev_wrapper = None     # the wrapper whose options may follow at command position
+    wrap_arg = False        # next token is the argument of a declared wrapper option
+    tool = None             # command word of the current simple command
+    ssh = None              # ssh parse state: "opts" | "optarg" | "remote" | None (no position)
     prev = None
     i = 0
     while i < len(toks):
@@ -615,12 +683,43 @@ def render_outward(cmd_text, depth=0):
             out.append(t)
             cmd_pos = True
             prev_wrapper = None
+            wrap_arg = False
+            tool = None
+            ssh = None
             prev = None
             i += 1
             continue
+        cmd_string = False      # is THIS token at a declared command-string position?
+        if tool in SHELLS and prev == "-c":
+            cmd_string = True
+        if tool == "ssh" and not cmd_pos:
+            if ssh == "optarg":
+                ssh = "opts"                    # this token is an option's argument
+            elif ssh == "opts":
+                kind = _ssh_opt(t)
+                if kind == "arg":
+                    ssh = "optarg"
+                elif kind in ("bool", "attached"):
+                    pass
+                elif t.startswith("-"):
+                    ssh = None                  # undeclared option: no remote position at all
+                else:
+                    ssh = "dest"                # this token is the destination
+            elif ssh == "dest":
+                ssh = None
+                if re.search(r"\s", t):
+                    cmd_string = True           # the remote command string
+                else:
+                    cmd_pos = True              # the remote command's own command word
+                    prev_wrapper = None
+                    tool = None
         m = re.match(r"^\x02(\d+)\x03$", t)
         if m:
             r = refs[int(m.group(1))]
+            wrap_arg = False
+        elif wrap_arg:
+            r = _out_fragment(t, refs) if _OUT_IP_OR_REF.search(t) and not re.search(r"\s", t) else OUT_MASK
+            wrap_arg = False                    # a wrapper option's argument; command position holds
         elif cmd_pos and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
             name, _, val = t.partition("=")
             r = name + "=" + (_out_fragment(val, refs) if _OUT_IP_OR_REF.search(val) else OUT_MASK)
@@ -628,25 +727,39 @@ def render_outward(cmd_text, depth=0):
             out.append(r)
             i += 1
             continue
-        elif cmd_pos and prev_wrapper and (_OUT_FLAG.match(t) or (prev_wrapper == "timeout" and
-                                                                  re.match(r"^\d{1,5}[smh]?$", t))):
-            r = t                               # a wrapper's own option; still at command position
+        elif cmd_pos and prev_wrapper and t.startswith("-"):
+            if t in WRAPPER_BOOL_FLAGS.get(prev_wrapper, ()):
+                r = t                           # a wrapper's own boolean option; still at command position
+            elif t in WRAPPER_ARG_FLAGS.get(prev_wrapper, ()):
+                r = t
+                wrap_arg = True
+            else:
+                r = OUT_MASK                    # undeclared wrapper option: the command position ends
+                cmd_pos = False
+                prev_wrapper = None
+        elif cmd_pos and prev_wrapper == "timeout" and re.match(r"^\d{1,5}[smh]?$", t):
+            r = t                               # timeout's duration; still at command position
         elif cmd_pos:
             base = os.path.basename(t)
             r = base if _OUT_WORD.match(base) else OUT_MASK
             cmd_pos = base in WRAPPERS
             prev_wrapper = base if cmd_pos else None
-        elif _OUT_FLAG.match(t):
+            if not cmd_pos:
+                tool = base
+                ssh = "opts" if base == "ssh" else None
+        elif cmd_string:
+            r = "'" + render_outward(_unref(t, refs), depth + 1) + "'"   # declared nested command string
+        elif re.search(r"\s", t):
+            r = OUT_MASK                        # any other whitespace-bearing token, whole
+        elif t.isdigit() and len(t) <= 5 and prev is not None and prev in OUT_NUMERIC_FLAGS.get(tool, ()):
             r = t
-        elif t.startswith("--") and "=" in t and _OUT_FLAG.match(t.split("=", 1)[0]):
+        elif _out_flag_ok(tool, t):
+            r = t
+        elif t.startswith("--") and "=" in t and _OUT_LONG.match(t.split("=", 1)[0]):
             f, _, v = t.partition("=")
             r = f + "=" + (_out_fragment(v, refs) if _OUT_IP_OR_REF.search(v) else OUT_MASK)
-        elif t.isdigit() and len(t) <= 5 and prev is not None and _OUT_FLAG.match(prev):
-            r = t
         elif t.lower() in _OUT_PROTO and t.isalpha():
             r = t
-        elif re.search(r"\s", t):
-            r = "'" + render_outward(_unref(t, refs), depth + 1) + "'"   # nested command string
         elif _OUT_IP_OR_REF.search(t):
             r = _out_fragment(t, refs)
         else:

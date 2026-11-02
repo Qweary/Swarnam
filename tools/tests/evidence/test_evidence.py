@@ -566,6 +566,49 @@ def t_outward_shapes():
           ev_build.contains_secrets("verify", big + b"\n"), not ev_build.contains_secrets("verify", b"A" * 64 + b"\n"))
 
 
+# ───────────────────────────── outward renderer, default-deny ─────────
+
+W = "fixtureword"     # a placeholder that WOULD pass the command-word allowlist if it got there
+# (shape, leaking text, opposite-verdict control, what the control must render)
+N31_SHAPES = [
+    ("multi-word positional inside a remote command",
+     "ssh admin@%s \"tool '%s second'\"" % (IP, W),
+     "ssh admin@%s '%s second'" % (IP, W), "'%s <MASKED>'" % W),
+    ("multi-word value inside a quoted sub-command option (not a shell -c)",
+     "smbclient //%s/share -U admin -c '%s second'" % (IP, W),
+     "bash -c '%s second'" % W, "bash -c '%s <MASKED>'" % W),
+    ("free-text option value",
+     "sometool --note '%s second third' %s" % (W, IP),
+     "ssh admin@%s '%s second third'" % (IP, W), "'%s <MASKED> <MASKED>'" % W),
+    ("multi-word remote command after an UNDECLARED ssh option",
+     "ssh -Z admin@%s '%s second'" % (IP, W),
+     "ssh -p 22 admin@%s '%s second'" % (IP, W), "ssh -p 22 <MASKED>@%s '%s <MASKED>'" % (IP, W)),
+    ("short number after an undeclared flag",
+     "sometool -x 4242 %s" % IP, "nmap -p 4242 %s" % IP, "nmap -p 4242 %s" % IP),
+    ("attached short-flag value on an undeclared form",
+     "sometool -k424 %s" % IP, "nmap -T4 %s" % IP, "nmap -T4 %s" % IP),
+    ("argument of a declared wrapper option",
+     "sudo -u %s id" % W, "sudo -S id", "sudo -S id"),
+    ("word after an undeclared wrapper option",
+     "sudo -Z %s id" % W, "sudo -S id", "sudo -S id"),
+]
+
+
+def t_outward_default_deny():
+    key = b"k" * 32
+    for name, bad, good, want in N31_SHAPES:
+        ob = ev_build.render_outward(ev_build.mask_command(bad, key).text)
+        og = ev_build.render_outward(ev_build.mask_command(good, key).text)
+        leak = [x for x in (W, "4242", "-k424") if x in ob]
+        check("%s -> no value word in the outward text (control: declared form renders %r)" % (name, want),
+              not leak and "<MASKED>" in ob, want in og, "%s | %s" % (ob, og))
+    # single-word controls the reviewer measured: value count 0 there too
+    one = [ev_build.render_outward(ev_build.mask_command(c, key).text)
+           for c in ("ssh admin@%s 'tool %s'" % (IP, W), "sometool --note %s %s" % (W, IP))]
+    check("single-word positional / option value -> masked (control: remote command word 'tool' survives)",
+          all(W not in o for o in one), "'tool <MASKED>'" in one[0], str(one))
+
+
 # ───────────────────────────── team hint ─────────────────────────────
 
 def _commit_inproc(d, cmd, output, team_hint, claim="root_access"):
@@ -1139,6 +1182,7 @@ def main():
         guarded(t_interrupt)
         guarded(t_masking_and_hmac)
         guarded(t_outward_shapes)
+        guarded(t_outward_default_deny)
         guarded(t_team_and_secrets)
         guarded(t_team_hint)
         guarded(t_header_injection)

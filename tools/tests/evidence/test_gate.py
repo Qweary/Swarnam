@@ -903,6 +903,19 @@ def t_s4_consumer():
        pp["png"][0][1] + pp["junk"][0][1])
 
 
+def t_n31_e2e():
+    """end to end: a multi-word positional inside a remote command never
+    reaches the bundle or submit.md (the reviewer measured it in 2 files)."""
+    W = "fixtureword"
+    d = T.newdir()
+    a = attested(d, cmd="ssh admin@%s \"tool '%s second'\"" % (A1, W))
+    r = pack(d, "F01", ["root_access"], [a["event_id"]])
+    leak = _count_in_tree(os.path.join(d, "bundles"), W)
+    local = W in open(os.path.join(d, a["out"]["path"])).read()
+    ck("end to end: multi-word positional in a remote command -> bundle + submit.md count %d, gate PASS "
+       "(control: the local out/ header does carry it)" % leak, passed(r) and leak == 0, local, r[1])
+
+
 def t_alias_and_errors():
     # provisional-id alias: spilled action, attest via provisional id after reconcile
     d = T.newdir()
@@ -1009,6 +1022,7 @@ def run_all(test_module, guarded=None):
     g(t_bundle)
     g(t_pack_secrets)
     g(t_s4_consumer)
+    g(t_n31_e2e)
     g(t_alias_and_errors)
     g(t_mutation)
     g(t_parity_and_static)
