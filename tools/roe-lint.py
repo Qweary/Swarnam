@@ -341,7 +341,7 @@ _PROFILE_SCHEMA = {
 
 
 def schema_problems(data):
-    """Unknown keys and wrong types under the closed maps (class)."""
+    """Unknown keys and wrong types under the closed maps."""
     problems = []
     for path, keys in _PROFILE_SCHEMA.items():
         cur = data
@@ -755,7 +755,7 @@ _ATTACK_LABELS = ("hydra", "medusa", "patator", "ncrack", "sqlmap",
 # The ATTACK list above only words the refusal message; it grants and denies
 # nothing (any verb not on RECON_TOOLS is denied whether listed or not).
 #
-# Per-command classification (class): on a recon-only range EVERY simple
+# Per-command classification: on a recon-only range EVERY simple
 # command the text runs, at every rescan level, is judged by its own verb; a
 # recon name elsewhere in the text grants nothing. The verb is found after
 # the modelled wrappers; each set below is a subset of _TOOL_NOISE (checked
@@ -1486,7 +1486,7 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
             net = (ipaddress.ip_network(f"{tok}/{plen}", strict=False) if plen is not None
                    else ipaddress.ip_network(f"{tok}/32"))
         except ValueError:
-            # an address-shaped run the parser rejects is never skipped.
+            # An address-shaped run the parser rejects is never skipped.
             msgs.append(f"FAIL  {m.group(0)!r} is address-shaped but is not a "
                         f"valid address or network")
             bump(VERDICT_FAIL)

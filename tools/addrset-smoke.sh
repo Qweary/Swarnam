@@ -378,7 +378,7 @@ C 'nmap -sV 192.0.2.20,192.0.2.1'                  1   # control: a whole listed
 C 'nmap -sV 192.0.2.20 scan-192.0.2.21.txt'        2   # address glued inside a file name
 C 'nmap -sV 192.0.2.2*'                            2   # glob after a near-complete address
 C 'nmap -sV 192.0.2.20 198.51.100.5[0]'            2   # bracket glob completing an address
-C 'nmap -sV 192.0.2.20 ?REDACTED-ADDR'              2   # glob before an address
+C 'nmap -sV 192.0.2.20 198.51.100.5[0-9]'         2   # bracket range glob after an address
 C "nmap -sV '192.0.2.20'"                          0   # control: the quoted literal
 C "sqlmap -u 'http://192.0.2.37/?id=1'"            0   # control: a glob character in another path component
 
@@ -391,8 +391,8 @@ C 'curl -s http://192.0.2.37/ http://192.0.2.38/'                0   # control: 
 echo; echo "## a jumpbox-local address never outranks off-limits or the floor"
 R "--self off-limits address beside an in-scope literal" 1 \
    --profile-path "$PROF" --self 198.51.100.50 --command "nmap -sV 192.0.2.20 198.51.100.50"
-R "control: --self a non-scope address beside an in-scope literal" 0 \
-   --profile-path "$PROF" --self 198.18.0.77 --command "nmap -sV 192.0.2.20 198.18.0.77"
+R "control: --self an address on neither floor nor off-limits" 0 \
+   --profile-path "$PROF" --self 203.0.113.77 --command "nmap -sV 192.0.2.20 203.0.113.77"
 R "--self derived gateway beside an in-scope literal" 1 \
    --profile-path "$PROF" --self 192.0.2.1 --command "nmap -sV 192.0.2.20 192.0.2.1"
 
