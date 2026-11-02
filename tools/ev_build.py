@@ -610,6 +610,9 @@ WRAPPER_ARG_FLAGS = {
 SSH_ARG_LETTERS = frozenset("BbcDEeFIiJLlmOopQRSWw")
 SSH_BOOL_LETTERS = frozenset("46AaCfGgKkMNnqsTtVvXxYy")
 _OUT_SHORT1 = re.compile(r"^-[A-Za-z0-9]$")
+# A redirection's fd number is ONE ASCII digit. The tokenizer cannot tell `N >f` from `N>f`,
+# so a longer digit run before a redirect is an ordinary word (and masked), not an fd.
+_OUT_FD = re.compile(r"^[0-9]\Z")
 _OUT_LONG = re.compile(r"^--[a-z][a-z0-9-]{1,30}$")
 
 
@@ -668,8 +671,8 @@ def render_outward(cmd_text, depth=0):
     i = 0
     while i < len(toks):
         t = toks[i]
-        if t.isdigit() and i + 1 < len(toks) and toks[i + 1] in REDIRECTS:
-            out.append(t)                       # fd number of a redirection
+        if _OUT_FD.match(t) and i + 1 < len(toks) and toks[i + 1] in REDIRECTS:
+            out.append(t)                       # fd number of a redirection: one digit, no more
             prev = t
             i += 1
             continue
@@ -677,7 +680,7 @@ def render_outward(cmd_text, depth=0):
             out.append(t)
             if i + 1 < len(toks):
                 tgt = toks[i + 1]
-                out.append(tgt if (t in (">&", "<&") and (tgt.isdigit() or tgt == "-")) else OUT_MASK)
+                out.append(tgt if (t in (">&", "<&") and (_OUT_FD.match(tgt) or tgt == "-")) else OUT_MASK)
             prev = None
             i += 2
             continue

@@ -610,6 +610,21 @@ def t_outward_default_deny():
           all(W not in o for o in one), "'tool <MASKED>'" in one[0], str(one))
 
 
+def t_outward_fd_digit():
+    """An fd number survives only as one digit; a digit run before a redirect is a value."""
+    key = b"k" * 32
+    val = "4242424242"
+    bad = [ev_build.render_outward(ev_build.mask_command("sometool -x %s %s %s out.txt" % (val, op, IP), key).text)
+           for op in (">", ">>", "<")]
+    bad.append(ev_build.render_outward("sometool %s >&%s" % (IP, val)))
+    good = [ev_build.render_outward(ev_build.mask_command(c, key).text)
+            for c in ("nmap %s 2>&1" % IP, "nmap %s 2>/dev/null" % IP)]
+    check("outward fd number: a digit run before > >> < (or after >&) -> 0 occurrences "
+          "(control: 2>&1 and 2>/dev/null keep their 2)",
+          all(val not in o for o in bad) and all("<MASKED>" in o for o in bad),
+          good[0].endswith("2 >& 1") and "2 > <MASKED>" in good[1], "%s | %s" % (bad, good))
+
+
 # ───────────────────────────── team hint ─────────────────────────────
 
 def _commit_inproc(d, cmd, output, team_hint, claim="root_access"):
@@ -1287,7 +1302,7 @@ EXPECTED_CHECKS = {
     "t_append_verify_and_tamper": 4, "t_chain_fields_and_claim_null": 4, "t_tail_invalid": 1,
     "t_symlink": 2, "t_lock_timeout": 1, "t_reconcile": 3, "t_single_impl": 2, "t_concurrency": 2,
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
-    "t_outward_default_deny": 9, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1,
+    "t_outward_default_deny": 9, "t_outward_fd_digit": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_header_injection": 1,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
     "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_closed_schema": 1, "t_closed_schema_static": 1, "t_attest": 2, "t_evshot": 8, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
@@ -1349,6 +1364,7 @@ def main():
         guarded(t_masking_and_hmac)
         guarded(t_outward_shapes)
         guarded(t_outward_default_deny)
+        guarded(t_outward_fd_digit)
         guarded(t_team_and_secrets)
         guarded(t_team_hint)
         guarded(t_header_injection)
