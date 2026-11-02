@@ -500,8 +500,10 @@ WILDCARD_PATTERNS = [
     (re.compile(r"FILL_IN"), "unresolved FILL_IN placeholder in command"),
     (re.compile(r"<[A-Za-z_-]+>"), "unexpanded <placeholder> target"),
 ]
+# A dotted name after `@` (user@host) or `/` (a URL authority) is a name the
+# resolver reads like any other, so neither character exempts it.
 HOSTNAME_RE = re.compile(
-    r"(?<![\w.@/-])((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+"
+    r"(?<![\w.-])((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+"
     r"(?:local|lan|corp|internal|[a-zA-Z]{2,24}))(?![\w.-])")
 # Tokens that look like hostnames but are tool/flag vocabulary, not targets.
 HOSTNAME_IGNORE = re.compile(

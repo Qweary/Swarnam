@@ -350,6 +350,12 @@ C 'nmap -sV 192.0.2.20 ?REDACTED-ADDR'              2   # glob before an address
 C "nmap -sV '192.0.2.20'"                          0   # control: the quoted literal
 C "sqlmap -u 'http://192.0.2.37/?id=1'"            0   # control: a glob character in another path component
 
+echo; echo "## names after @ or / are names: unverifiable, FAIL"
+C 'ssh jumpbox nmap -sV 192.0.2.20 && ssh user@host1.example id' 2   # dotted name after user@
+C 'ssh jumpbox nmap -sV 192.0.2.20 && ssh user@192.0.2.21 id'    0   # control: user@ an in-scope literal
+C 'curl -s http://192.0.2.37/ http://www.example.org/'           2   # dotted name as a URL authority
+C 'curl -s http://192.0.2.37/ http://192.0.2.38/'                0   # control: literal URL authority
+
 echo; echo "## LOCAL exemption: a leading redirection never names the verb"
 # The shell skips a redirection (and its target word) to find the command
 # word, so a redirection target named like a LOCAL verb must not claim the
