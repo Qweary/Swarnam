@@ -16,3 +16,18 @@ ENGAGEMENT-AUTHORIZATION.md
 .venv/
 __pycache__/
 *.pyc
+
+# ─── Retired credential-bearing screenshot-loop artifacts (s4a) ───
+# These two names carried cleartext credentials and were neither tracked nor
+# ignored, so `git add -A` would have staged them. Ignored by NAME, anywhere in
+# the tree, so a copy in any directory stays unstageable. Do not re-create them;
+# the screenshot-loop workflow is retired (evidence lane, debrief §3.6).
+auto-screenshot.sh
+SCREENSHOT-COMMANDS.md
+# Per-event report and archive trees hold findings, target data and credential
+# material. They are engagement-sensitive, beside scans/ loot/ captures/ above.
+# Anything that must be tracked from here is added deliberately with `git add -f`.
+/coordination/reports/Inv2/
+/coordination/reports/inv2/
+/archive/*
+!/archive/COMPETITION-AUTHORIZATION.md

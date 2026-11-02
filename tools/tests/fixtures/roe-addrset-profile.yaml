@@ -1,0 +1,28 @@
+# Synthetic ROE profile for tools/addrset-smoke.sh. NOT an engagement profile.
+# Documentation/test ranges only (RFC 5737), so no arm depends on the live
+# engagement-profile.yaml and no arm names a real target.
+#   192.0.2.0/24     team range A      (derived floor: .0 .1 .255)
+#   198.51.100.0/24  team range B      (198.51.100.50 enumerated off-limits)
+#   203.0.113.0/24   recon-only range  (in scope for recon verbs in command mode)
+engagement:
+  name: "addr-set smoke fixture"
+  type: competition
+authorization:
+  authorizing_party: "synthetic test fixture"
+  authorization_method: "fixture for gate tests; authorizes nothing"
+scope:
+  target_ranges:
+    - 192.0.2.0/24
+    - 198.51.100.0/24
+    - 203.0.113.0/24
+  roe_constraints:
+    no_resource_consumption: true
+    no_file_deletion: true
+    forbid_wildcard_targets: true
+    off_limits_addresses:
+      - 198.51.100.50
+    off_limits_host_roles:
+      network_gateway: true
+      broadcast: true
+    recon_only_ranges:
+      - 203.0.113.0/24

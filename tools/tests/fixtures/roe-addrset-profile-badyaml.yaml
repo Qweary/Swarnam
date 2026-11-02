@@ -1,0 +1,6 @@
+# NOT VALID YAML, on purpose (fixture). The parser's error for
+# this file spans several lines; roe-lint must still end stdout on its single
+# verdict line. Documentation/test ranges only (RFC 5737).
+scope:
+  target_ranges: [192.0.2.0/24
+  roe_constraints: : :

@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+# Address-set mode smoke test for roe-lint.py (design §2.4).
+# Called by tools/gate-smoke.sh; runnable alone. Uses ONLY the synthetic
+# fixture profile under tools/tests/fixtures/ (RFC 5737 documentation ranges),
+# so no arm depends on the live engagement-profile.yaml.
+#
+# Every arm checks THREE things: the exit status, that exactly one `ROE-LINT:`
+# line was printed, and that it is the last stdout line with the label that
+# matches the exit status. Arms are paired so each verdict has an opposite-
+# verdict control in the same run. A gate you have not watched produce DENY
+# has not been checked.
+#
+#   usage: tools/addrset-smoke.sh            (exit = number of mismatches)
+#   ROE_LINT=<path> tools/addrset-smoke.sh   (aim at a mutated copy to prove
+#                                             the arms bite)
+cd "$(dirname "$0")/.." || exit 3
+GATE=${ROE_LINT:-tools/roe-lint.py}
+FX=tools/tests/fixtures
+PROF=$FX/roe-addrset-profile.yaml
+BADPROF=$FX/roe-addrset-profile-malformed.yaml
+BADYAML=$FX/roe-addrset-profile-badyaml.yaml
+TMPD=$(mktemp -d) || exit 3
+trap 'rm -rf "$TMPD"' EXIT
+FAIL=0
+NARMS=0
+
+label_for() { case "$1" in 0) echo PASS;; 1) echo DENY;; 2) echo FAIL;; 3) echo USAGE;; *) echo "?";; esac; }
+
+# check_agreement <rc> <stdout-file> -> prints problem text, returns 1 on disagreement
+check_agreement() {
+  local rc=$1 out=$2 n last want
+  n=$(grep -c '^ROE-LINT:' "$out")
+  last=$(tail -n 1 "$out")
+  want=$(label_for "$rc")
+  if [ "$n" != 1 ]; then echo "verdict lines=$n (want 1)"; return 1; fi
+  case "$last" in
+    "ROE-LINT: $want"|"ROE-LINT: $want "*) return 0;;
+    *) echo "last line '${last:0:60}' does not carry label $want for rc=$rc"; return 1;;
+  esac
+}
+
+# record <desc> <want> <rc> <outfile>
+record() {
+  local desc=$1 want=$2 rc=$3 out=$4 why
+  NARMS=$((NARMS+1))
+  printf '%-66s ' "$desc"
+  if [ "$rc" != "$want" ]; then
+    echo "rc=$rc  ***MISMATCH, want $want***"; FAIL=$((FAIL+1)); return
+  fi
+  if ! why=$(check_agreement "$rc" "$out"); then
+    echo "rc=$rc  ***VERDICT/EXIT DISAGREE: $why***"; FAIL=$((FAIL+1)); return
+  fi
+  echo "rc=$rc  PASS"
+}
+
+# A <desc> <want> <printf-format-of-set> [extra args]   -- set on stdin via `-`
+A() { local desc=$1 want=$2 set=$3; shift 3
+      printf "$set" | python3 "$GATE" --profile-path "$PROF" --addr-set - "$@" >"$TMPD/o" 2>/dev/null
+      record "stdin: $desc" "$want" $? "$TMPD/o"; }
+# F <desc> <want> <printf-format-of-set> [extra args]   -- set in a regular file
+F() { local desc=$1 want=$2 set=$3; shift 3
+      printf "$set" >"$TMPD/set"
+      python3 "$GATE" --profile-path "$PROF" --addr-set "$TMPD/set" "$@" </dev/null >"$TMPD/o" 2>/dev/null
+      record "file:  $desc" "$want" $? "$TMPD/o"; }
+# AF: the same arm through both channels
+AF() { A "$@"; F "$@"; }
+# R <desc> <want> <args...>   -- raw invocation, stdin from /dev/null
+R() { local desc=$1 want=$2; shift 2
+      python3 "$GATE" "$@" </dev/null >"$TMPD/o" 2>/dev/null
+      record "$desc" "$want" $? "$TMPD/o"; }
+
+echo "## self-test: the agreement checker itself must catch a disagreement"
+printf 'ROE-LINT: DENY  planted\n' >"$TMPD/fake"
+NARMS=$((NARMS+1)); printf '%-66s ' "checker flags rc=0 with a DENY line (positive control)"
+if check_agreement 0 "$TMPD/fake" >/dev/null; then echo "***CHECKER BLIND***"; FAIL=$((FAIL+1)); else echo "flagged  PASS"; fi
+printf 'ROE-LINT: PASS\nROE-LINT: PASS\n' >"$TMPD/fake"
+NARMS=$((NARMS+1)); printf '%-66s ' "checker flags two verdict lines (positive control)"
+if check_agreement 0 "$TMPD/fake" >/dev/null; then echo "***CHECKER BLIND***"; FAIL=$((FAIL+1)); else echo "flagged  PASS"; fi
+
+echo; echo "## PASS arms (controls for every DENY/FAIL below)"
+AF "one in-scope address"                      0 '192.0.2.20\n'
+AF "in-scope set across two ranges + duplicate" 0 '192.0.2.20\n198.51.100.20\n192.0.2.20\n'
+AF "no trailing newline at EOF"                0 '192.0.2.20'
+AF "jumpbox-local control: same addr, no --self" 0 '192.0.2.77\n'
+
+echo; echo "## DENY arms"
+AF "enumerated off-limits 198.51.100.50"       1 '198.51.100.50\n'
+AF "recon-only range 203.0.113.20 (unconditional)" 1 '203.0.113.20\n'
+AF "out of every declared range 198.18.0.5"    1 '198.18.0.5\n'
+AF "derived floor .1 (gateway)"                1 '192.0.2.1\n'
+AF "derived floor .0 (network)"                1 '192.0.2.0\n'
+AF "derived floor .255 (broadcast)"            1 '192.0.2.255\n'
+AF "absolute floor loopback"                   1 '127.0.0.1\n'
+AF "absolute floor link-local/metadata"        1 '169.254.169.254\n'
+AF "mixed in-scope + derived floor"            1 '192.0.2.20\n192.0.2.1\n'
+AF "jumpbox-local address (--self) is DENY"    1 '192.0.2.77\n' --self 192.0.2.77
+R  "control: recon-only addr PASSes a recon VERB in command mode" 0 \
+   --profile-path "$PROF" --command "nmap -sV 203.0.113.20"
+
+echo; echo "## FAIL arms: empty / malformed set"
+AF "empty set"                                 2 ''
+AF "blank-only set (one newline)"              2 '\n'
+AF "two newlines"                              2 '\n\n'
+AF "valid then a trailing blank line"          2 '192.0.2.20\n\n'
+AF "CIDR"                                      2 '192.0.2.0/24\n'
+AF "hostname"                                  2 'host.example\n'
+AF "IPv6"                                      2 '2001:db8::1\n'
+AF "leading zero octet"                        2 '192.0.2.020\n'
+AF "leading whitespace"                        2 ' 192.0.2.20\n'
+AF "trailing whitespace"                       2 '192.0.2.20 \n'
+AF "CR line ending"                            2 '192.0.2.20\r\n'
+AF "comment line"                              2 '# targets\n192.0.2.20\n'
+AF "wildcard octet"                            2 '192.0.2.*\n'
+AF "octet out of range 256"                    2 '192.0.2.256\n'
+AF "three octets"                              2 '192.0.2\n'
+AF "two addresses on one line"                 2 '192.0.2.20 192.0.2.21\n'
+AF "mixed valid + malformed"                   2 '192.0.2.20\nnot-an-address\n'
+AF "valid + off-limits + malformed (FAIL, nothing evaluated)" 2 '192.0.2.20\n198.51.100.50\n192.0.2\n'
+
+echo; echo "## FAIL arms: line cap (4096) with its control"
+for i in $(seq 1 4096); do echo 192.0.2.20; done >"$TMPD/cap"
+python3 "$GATE" --profile-path "$PROF" --addr-set "$TMPD/cap" </dev/null >"$TMPD/o" 2>/dev/null
+record "file:  4096 lines (at cap, control)" 0 $? "$TMPD/o"
+echo 192.0.2.20 >>"$TMPD/cap"
+python3 "$GATE" --profile-path "$PROF" --addr-set "$TMPD/cap" </dev/null >"$TMPD/o" 2>/dev/null
+record "file:  4097 lines (over cap)" 2 $? "$TMPD/o"
+
+echo; echo "## FAIL arms: channel and file safety"
+printf '192.0.2.20\n' >"$TMPD/good"; ln -s "$TMPD/good" "$TMPD/link"
+R "regular file (control for the symlink arm)" 0 --profile-path "$PROF" --addr-set "$TMPD/good"
+R "symlinked set file is refused"              2 --profile-path "$PROF" --addr-set "$TMPD/link"
+R "missing set file"                           2 --profile-path "$PROF" --addr-set "$TMPD/nope"
+R "directory as set file"                      2 --profile-path "$PROF" --addr-set "$TMPD"
+: >"$TMPD/empty"
+printf 'nmap -sV 192.0.2.20' | python3 "$GATE" --profile-path "$PROF" --addr-set "$TMPD/empty" >"$TMPD/o" 2>/dev/null
+record "stdin holds a passing COMMAND; empty set file -> FAIL" 2 $? "$TMPD/o"
+printf 'nmap -sV 192.0.2.20' | python3 "$GATE" --profile-path "$PROF" >"$TMPD/o" 2>/dev/null
+record "control: that same stdin command, no --addr-set -> PASS" 0 $? "$TMPD/o"
+
+echo; echo "## FAIL arms: profile fitness gates the set in every mode"
+R "addr-set, malformed off_limits entry"       2 --profile-path "$BADPROF" --addr-set "$TMPD/good"
+R "control: same set, clean profile"           0 --profile-path "$PROF"    --addr-set "$TMPD/good"
+R "--command, malformed off_limits entry"      2 --profile-path "$BADPROF" --command "nmap -sV 192.0.2.20"
+R "control: same command, clean profile"       0 --profile-path "$PROF"    --command "nmap -sV 192.0.2.20"
+R "--profile, malformed off_limits entry"      2 --profile-path "$BADPROF" --profile
+R "control: --profile, clean profile"          0 --profile-path "$PROF"    --profile
+R "missing profile"                            2 --profile-path "$TMPD/none.yaml" --addr-set "$TMPD/good"
+
+echo; echo "## FAIL arms: multi-line parser error still ends on the verdict line"
+# The arm is only meaningful if the fixture really produces a multi-line
+# detail; the first record proves that (it fails if the detail collapses to
+# one line, so the malformed-profile arms below cannot pass vacuously).
+python3 "$GATE" --profile-path "$BADYAML" --command "nmap -sV 192.0.2.20" </dev/null >"$TMPD/o" 2>/dev/null
+NARMS=$((NARMS+1)); nl=$(wc -l <"$TMPD/o")
+printf '%-66s ' "precondition: YAML-error fixture yields multi-line detail"
+if [ "$nl" -ge 4 ]; then echo "lines=$nl  PASS"; else echo "lines=$nl  ***FIXTURE NOT MULTI-LINE***"; FAIL=$((FAIL+1)); fi
+R "--command, YAML parse error (multi-line detail)" 2 --profile-path "$BADYAML" --command "nmap -sV 192.0.2.20"
+R "--profile, YAML parse error (multi-line detail)" 2 --profile-path "$BADYAML" --profile
+R "--addr-set, YAML parse error (multi-line detail)" 2 --profile-path "$BADYAML" --addr-set "$TMPD/good"
+R "--quiet --command, YAML parse error"            2 --profile-path "$BADYAML" --quiet --command "nmap -sV 192.0.2.20"
+R "control: same command, clean profile"           0 --profile-path "$PROF" --command "nmap -sV 192.0.2.20"
+
+echo; echo "## command mode on the fixture profile (gate-smoke's command set, re-aimed)"
+# Mapping from tools/gate-smoke.sh: team range 1 -> 192.0.2.0/24, team range 2
+# -> 198.51.100.0/24, recon-only -> 203.0.113.0/24, out-of-range and
+# non-jumpbox hosts -> 198.18.0.0/15, hostname -> a reserved .example name.
+# These arms pin command-mode behaviour whatever state the live profile is in.
+# C <command> <want-rc>
+C() { python3 "$GATE" --profile-path "$PROF" --command "$1" </dev/null >"$TMPD/o" 2>/dev/null
+      record "cmd: $1" "$2" $? "$TMPD/o"; }
+C "nmap -sV 192.0.2.20" 0;  C "nmap -sV 198.51.100.20" 0; C "nmap -sV 203.0.113.20" 0
+C "nmap -sV 192.0.2.1"  1;  C "nmap -sV 198.18.0.20" 1;   C "nmap -sV 198.18.0.8" 1
+C "nmap -sV 198.51.100.50" 1
+C "nmap -sV dc01.team1.example" 2
+C "ssh jumpbox 'nmap -sV -T2 -p 22,445 192.0.2.20'" 0
+C "ssh jumpbox 'nmap -sV 192.0.2.1'"                1
+C "ssh 198.18.0.85 'nmap -sV 192.0.2.20'"           1
+C "nmap -sV 192.0.2.0/24"                           1
+C "nmap -sV 192.0.2.0/24 --exclude 192.0.2.0,192.0.2.1,192.0.2.255" 0
+C "nmap -sV 198.18.0.85"                            1
+# recon-only range: recon permitted
+C "nmap -sV 203.0.113.12" 0; C "curl -s http://203.0.113.37/" 0
+C "whatweb http://203.0.113.37" 0; C "smbclient -L //203.0.113.12 -N" 0
+C "ldapsearch -x -H ldap://203.0.113.12 -s base" 0
+C "ssh jumpbox 'nmap -sV -T2 -p 445 203.0.113.12'" 0
+# recon-only range: action denied
+C "hydra -L u -P p 203.0.113.12 smb" 1; C "netexec smb 203.0.113.12 -u a -p b" 1
+C "sqlmap -u http://203.0.113.37/?id=1" 1; C "nikto -h 203.0.113.37" 1
+C "evil-winrm -i 203.0.113.12 -u Administrator -p pw" 1
+C "curl -X POST -d 'a=1' http://203.0.113.103:8080/realms/master" 1
+C "smbclient //203.0.113.12/C\$ -N" 1; C "weirdtool 203.0.113.12" 1
+C "ssh jumpbox 'hydra -L u -P p 203.0.113.12 smb'" 1
+C "hydra -L u -P p 203.0.113.12 192.0.2.12 smb" 1
+# team ranges unaffected by the recon-only rule (controls for the block above)
+C "hydra -L u -P p 192.0.2.12 smb" 0; C "netexec smb 198.51.100.12 -u a -p b" 0
+C "sqlmap -u http://192.0.2.37/?id=1" 0; C "nikto -h 192.0.2.37" 0
+C "evil-winrm -i 192.0.2.12 -u Administrator -p pw" 0
+C "curl -X POST -d 'a=1' http://192.0.2.103:8080/realms/master" 0
+
+echo; echo "## FAIL arms: unresolved expansion beside an in-scope literal (target set unknown)"
+# Every FAIL arm here PASSed before the detector existed (an in-scope literal
+# sits beside the expansion, and the out-of-scope text the expansion would
+# produce is not a literal the scanner can see), so each one bites a mutant
+# with the detector disabled. Each class has a PASS control in the next block.
+C 'nmap -sV $T 192.0.2.20'                        2   # variable
+C 'nmap -sV ${T} 192.0.2.20'                      2   # parameter expansion
+C 'nmap -sV "$T" 192.0.2.20'                      2   # variable inside double quotes
+C 'nmap -sV $1 192.0.2.20'                        2   # positional parameter
+C 'nmap -sV $(cat hosts.txt) 192.0.2.20'          2   # command substitution
+C 'nmap -sV "$(cat hosts.txt)" 192.0.2.20'        2   # ... inside double quotes
+C 'nmap -sV `cat hosts.txt` 192.0.2.20'           2   # backticks
+C 'nmap -sV 192.0.2.20 > >(tee scan.out)'         2   # process substitution
+C 'nmap -sV 192.0.2.20 198.18.0.$((1+1))'         2   # arithmetic expansion
+C 'nmap -sV 192.0.2.20 198.18.0.$[1+1]'           2   # legacy arithmetic
+C 'nmap -sV 192.0.2.20 198.18.0.{1,2}'            2   # brace list
+C 'nmap -sV 192.0.2.20 198.18.0.{1..2}'           2   # brace sequence
+C "nmap -sV 192.0.2.20 \$'\\x31\\x39\\x38.18.0.5'" 2  # ANSI-C quoting
+C "nmap -sV 192.0.2.20 'unterminated"             2   # unparseable quoting
+C 'ssh jumpbox '"'"'nmap -sV $T 192.0.2.20'"'"     2   # remote shell expands it
+C 'ssh jumpbox "nmap -sV \$T 192.0.2.20"'          2   # escaped locally, live remotely
+C 'sudo ssh -p 22 jumpbox '"'"'nmap -sV $T 192.0.2.20'"'" 2  # wrapper + ssh opts
+C 'eval '"'"'nmap -sV $T 192.0.2.20'"'"            2   # eval-family indirection
+C 'bash -c '"'"'nmap -sV $(cat h) 192.0.2.20'"'"   2   # shell-in-shell
+C 'ssh jumpbox '"'"'bash -c "nmap -sV \$T 192.0.2.20"'"'" 2  # two levels deep
+C 'gowitness scan file -f $F'                      2   # gowitness file form, unread path
+
+echo; echo "## PASS controls for the expansion arms (same shapes, nothing left to expand)"
+C 'nmap -sV 192.0.2.21 192.0.2.20'                0   # literal in place of $T
+C 'nmap -sV 192.0.2.20 | awk '"'"'{print $1}'"'"   0   # single-quoted $ is literal locally
+C 'nmap -sV 192.0.2.20 --script-args pass=a\$b'   0   # escaped \$
+C 'nmap -sV "--script-args=pass=a\$b" 192.0.2.20' 0   # escaped \$ in double quotes
+C 'nmap -sV 192.0.2.20 -p 22,80 '"'"'{1,2}'"'"     0   # quoted braces, bare commas
+C 'nmap -sV 192.0.2.20 | tee scan.out'            0   # plain pipe, no substitution
+C 'nmap -sV 192.0.2.20 2>&1 | tee scan.out'       0   # redirection is not substitution
+C 'nmap -sV 192.0.2.20 # $T'                      0   # $ inside a comment
+C 'ssh jumpbox '"'"'nmap -sV 192.0.2.20 | awk "{print \$1}"'"'" 0  # escaped for the remote shell
+C 'ssh jumpbox '"'"'nmap -sV 192.0.2.20'"'"' | awk '"'"'{print $1}'"'" 0  # local quoted $, outside ssh
+C 'eval '"'"'nmap -sV 192.0.2.20'"'"               0   # eval judged on literals (R-1)
+C 'bash -c '"'"'nmap -sV 192.0.2.20'"'"            0   # shell-in-shell judged on literals (R-1)
+C 'gowitness scan file -f urls.txt'                0   # gowitness file form, literal path
+
+echo; echo "## USAGE arms (exit 3, with a verdict line)"
+R "--addr-set - with --command"                3 --profile-path "$PROF" --addr-set - --command "nmap 192.0.2.20"
+R "--addr-set with --profile"                  3 --profile-path "$PROF" --addr-set - --profile
+R "--addr-set with no value"                   3 --profile-path "$PROF" --addr-set
+R "unknown flag"                               3 --profile-path "$PROF" --bogus-flag
+R "--help is USAGE, never exit 0"              3 --help
+R "--help --quiet still ends on the verdict"   3 --quiet --help
+
+echo; echo "## internal error -> FAIL (2), never DENY's 1"
+for mode in raise control; do
+  python3 - "$GATE" "$PROF" "$TMPD/good" "$mode" >"$TMPD/o" 2>/dev/null <<'PY'
+import importlib.util, sys
+gate, prof, setf, mode = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("roe_lint", gate)
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+if mode == "raise":
+    def boom(*a, **k): raise RuntimeError("injected")
+    m.evaluate_host = boom
+sys.argv = ["roe-lint.py", "--profile-path", prof, "--addr-set", setf]
+m._run()
+PY
+  rc=$?
+  if [ "$mode" = raise ]; then record "in-process _run(): injected exception in evaluate_host" 2 $rc "$TMPD/o"
+  else record "control: same harness, no injection" 0 $rc "$TMPD/o"; fi
+done
+# The same, through the script's real __main__ entry (runpy), so a regression
+# in the entry-point wiring is caught too, not only in _run().
+for mode in raise control; do
+  python3 - "$GATE" "$PROF" "$TMPD/good" "$mode" >"$TMPD/o" 2>/dev/null <<'PY'
+import os, runpy, sys
+gate, prof, setf, mode = sys.argv[1:5]
+if mode == "raise":
+    def boom(*a, **k): raise RuntimeError("injected")
+    os.read = boom   # reached only when the set is read, never at import
+sys.argv = [gate, "--profile-path", prof, "--addr-set", setf]
+runpy.run_path(gate, run_name="__main__")
+PY
+  rc=$?
+  if [ "$mode" = raise ]; then record "__main__ entry: injected exception at run time" 2 $rc "$TMPD/o"
+  else record "control: __main__ entry, no injection" 0 $rc "$TMPD/o"; fi
+done
+
+echo; echo "## label/exit parity table"
+NARMS=$((NARMS+1)); printf '%-66s ' "LABELS == {0:PASS,1:DENY,2:FAIL,3:USAGE}"
+python3 - "$GATE" <<'PY' >/dev/null 2>&1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("roe_lint", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+want = {0: "PASS", 1: "DENY", 2: "FAIL", 3: "USAGE"}
+ok = m.LABELS == want and (m.VERDICT_PASS, m.VERDICT_DENY, m.VERDICT_FAIL, m.VERDICT_USAGE) == (0, 1, 2, 3)
+sys.exit(0 if ok else 1)
+PY
+if [ $? = 0 ]; then echo "PASS"; else echo "***MISMATCH***"; FAIL=$((FAIL+1)); fi
+
+echo
+echo "ADDRSET SMOKE: arms=$NARMS mismatches=$FAIL"
+exit $FAIL

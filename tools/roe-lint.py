@@ -30,17 +30,37 @@ not restored.
 
 FAIL CLOSED. Absence of a result is not a pass.
 
-MODES
+MODES (mutually exclusive)
   --profile            validate the profile is fit to authorize operations
-  --command "<cmd>"    lint one candidate command (or pipe it on stdin)
+  --command "<cmd>"    lint one candidate command (or, with no mode flag, pipe
+                       the command on stdin)
+  --addr-set <file|->  lint an explicit, newline-delimited set of resolved IPv4
+                       addresses (design §2.4). `-` reads the set from stdin;
+                       stdin is then NEVER read as a command. Strict grammar:
+                       exactly one dotted-quad IPv4 per line, no whitespace, no
+                       CR, no comments, no blank lines, no CIDR, no hostname, no
+                       IPv6, no leading zeros; one trailing newline at EOF is
+                       allowed. Empty set, any malformed line, or more than
+                       ADDR_SET_MAX_LINES lines = FAIL. Duplicates are merged.
+                       Each address is evaluated by evaluate_host() (the same
+                       function command mode uses for a single host), WITHOUT
+                       the command-mode allowances: a jumpbox-local address is
+                       DENY, and a recon-only address is DENY unconditionally
+                       (a set has no verb to classify). The profile must pass
+                       the full --profile fitness check first.
 
 EXIT CODES
   0  PASS
   1  DENY    a target violated scope or the derived deny floor
-  2  FAIL    profile unfit, unparseable, or target unverifiable (fail-closed)
-  3  USAGE   bad invocation
+  2  FAIL    profile unfit/malformed, input unparseable, target unverifiable,
+             or an internal error (fail-closed)
+  3  USAGE   bad invocation, including --help (nothing was evaluated)
 
-Every path prints a verdict line beginning `ROE-LINT:`. A silent exit is a bug.
+Every path prints EXACTLY ONE line beginning `ROE-LINT:`, it is the LAST line
+on stdout (also under --quiet), and its label always matches the exit status.
+A silent exit is a bug. A profile entry that does not parse (target_ranges,
+off_limits_addresses, recon_only_ranges) is a FAIL in every mode; it is never
+silently dropped, because a dropped off-limits entry narrows the deny set.
 """
 
 import argparse
@@ -54,6 +74,43 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PROFILE = os.path.join(HERE, os.pardir, "engagement-profile.yaml")
 
 VERDICT_PASS, VERDICT_DENY, VERDICT_FAIL, VERDICT_USAGE = 0, 1, 2, 3
+# The ONE label table. The verdict line is printed from this table and the
+# process exits with the same key, so the two cannot disagree.
+LABELS = {VERDICT_PASS: "PASS", VERDICT_DENY: "DENY",
+          VERDICT_FAIL: "FAIL", VERDICT_USAGE: "USAGE"}
+
+ADDR_SET_MAX_LINES = 4096
+# "255.255.255.255\n" is 16 bytes; anything longer than this cap is over the
+# line cap or malformed, so the read is bounded rather than trusting the input.
+ADDR_SET_MAX_BYTES = ADDR_SET_MAX_LINES * 16
+_DOTTED_QUAD_RE = re.compile(r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}")
+
+
+REASON_MAX_CHARS = 200
+
+
+def _one_line(text, cap=REASON_MAX_CHARS):
+    """Collapse any text to ONE line (all whitespace runs, CR/LF included,
+    become one space) and cap its length, so the verdict line printed by
+    finish() is always the last stdout line. The full
+    multi-line detail, where there is any, is emitted BEFORE the verdict."""
+    text = " ".join(str(text).split())
+    return text if len(text) <= cap else text[:cap - 3] + "..."
+
+
+def finish(verdict, reason=""):
+    """Print the single verdict line, flush, and exit with the SAME code.
+
+    Every exit path of main() goes through here (or through the top-level
+    handlers in __main__, which use it too)."""
+    label = LABELS.get(verdict)
+    if label is None:                     # unreachable by construction
+        verdict, label = VERDICT_FAIL, "FAIL"
+        reason = "internal error: unknown verdict code"
+    reason = _one_line(reason)
+    print(f"ROE-LINT: {label}{('  ' + reason) if reason else ''}")
+    sys.stdout.flush()
+    sys.exit(verdict)
 
 
 # ───────────────────────────── profile loading ─────────────────────────────
@@ -228,6 +285,205 @@ def local_addresses(explicit):
     except Exception:
         pass  # detection is a convenience; its absence only costs precision
     return addrs
+
+
+# ─────────────────────────── policy construction ───────────────────────────
+
+def _parse_v4_networks(raw, field, required_list=False):
+    """Parse a profile list of IPv4 networks STRICTLY.
+
+    Returns (networks, problems). A malformed entry is a problem, never a
+    silent skip: dropping one off-limits entry narrows the deny
+    set with no message, which is fail-open for a caller that reads only the
+    exit status. IPv6 entries are problems too: this gate's target scanner is
+    IPv4-only, and comparing a v4 target against a v6 range would raise."""
+    nets, problems = [], []
+    if raw is None:
+        return nets, problems
+    if not isinstance(raw, list):
+        problems.append(f"{field} is not a list (got {type(raw).__name__})")
+        return nets, problems
+    for entry in raw:
+        s = str(entry).strip()
+        try:
+            n = ipaddress.ip_network(s, strict=False)
+        except ValueError:
+            problems.append(f"{field} entry {s[:80]!r} is not a valid network")
+            continue
+        if n.version != 4:
+            problems.append(f"{field} entry {s[:80]!r} is IPv6; this gate is "
+                            f"IPv4-only and cannot evaluate it")
+            continue
+        nets.append(n)
+    return nets, problems
+
+
+def build_policy(data):
+    """The single place a profile becomes an evaluable policy.
+
+    Returns (policy_dict, problems). Any problem means the caller must FAIL;
+    the policy is still returned so --profile can report everything at once."""
+    problems = []
+    scope = data.get("scope") or {}
+    if not isinstance(scope, dict):
+        return None, ["scope is not a mapping"]
+    roe = scope.get("roe_constraints") or {}
+    if not isinstance(roe, dict):
+        return None, ["scope.roe_constraints is not a mapping"]
+
+    nets, p = _parse_v4_networks(scope.get("target_ranges"),
+                                 "scope.target_ranges")
+    problems += p
+    off, p = _parse_v4_networks(roe.get("off_limits_addresses"),
+                                "roe_constraints.off_limits_addresses")
+    problems += p
+    recon_only, p = _parse_v4_networks(roe.get("recon_only_ranges"),
+                                       "roe_constraints.recon_only_ranges")
+    problems += p
+    roles = roe.get("off_limits_host_roles")
+    if roles is None:
+        roles = {}
+    elif not isinstance(roles, dict):
+        problems.append("roe_constraints.off_limits_host_roles is not a mapping")
+        roles = {}
+    policy = {
+        "ranges": nets,
+        "off_limits": off,
+        "recon_only": recon_only,
+        "floor": derived_floor(nets, roles),
+        "forbid_wildcards": roe.get("forbid_wildcard_targets", True) is not False,
+    }
+    return policy, problems
+
+
+# ─────────────────────── shared per-host evaluation ────────────────────────
+
+def evaluate_host(net, ranges, floor, off_limits):
+    """Scope verdict for ONE host (an IPv4 /32 network). Used by BOTH modes.
+
+    Order: absolute floor, no-ranges FAIL, out-of-range, derived floor,
+    off_limits_addresses. Returns (verdict, message). Recon-only and the
+    jumpbox-local exemption are NOT decided here: each mode applies its own
+    rule for those (command mode classifies the verb; address-set mode DENIES
+    both, because a set has no verb and a local address is never a target)."""
+    hit = next((r for n, r in ABSOLUTE_FLOOR if net.subnet_of(n) or n.subnet_of(net)), None)
+    if hit:
+        return VERDICT_DENY, f"DENY  {net} reaches the absolute deny floor: {hit}"
+    if not ranges:
+        return VERDICT_FAIL, f"FAIL  {net}: no target_ranges declared, nothing can be verified"
+    if not any(net.subnet_of(r) for r in ranges):
+        return VERDICT_DENY, (f"DENY  {net} is outside every declared range "
+                              f"({', '.join(str(r) for r in ranges)})")
+    hit = next((r for n, r in floor if net.subnet_of(n)), None)
+    if hit:
+        return VERDICT_DENY, f"DENY  {net} hits the DERIVED deny floor: {hit}"
+    hit = next((str(n) for n in off_limits if net.subnet_of(n)), None)
+    if hit:
+        return VERDICT_DENY, f"DENY  {net} is in off_limits_addresses ({hit})"
+    return VERDICT_PASS, f"ok    {net} inside declared scope"
+
+
+# ───────────────────────────── address-set mode ────────────────────────────
+
+def _read_bounded(fd):
+    """Read at most ADDR_SET_MAX_BYTES + 1 bytes from fd, looping to EOF."""
+    chunks, total = [], 0
+    while total <= ADDR_SET_MAX_BYTES:
+        b = os.read(fd, ADDR_SET_MAX_BYTES + 1 - total)
+        if not b:
+            break
+        chunks.append(b)
+        total += len(b)
+    return b"".join(chunks)
+
+
+def read_addr_set(source):
+    """Read and strictly parse an address set. Returns (addrs, problems).
+
+    `source` is a path or "-" for stdin. A path is opened with O_NOFOLLOW and
+    must be a regular file. No line is ever echoed raw: problems quote
+    a capped repr, because the set's contents are derived from C2-server data."""
+    try:
+        if source == "-":
+            raw = _read_bounded(sys.stdin.buffer.fileno())
+        else:
+            fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_CLOEXEC", 0))
+            try:
+                import stat
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return [], [f"address-set path {source[:120]!r} is not a regular file"]
+                raw = _read_bounded(fd)
+            finally:
+                os.close(fd)
+    except OSError as e:
+        return [], [f"cannot read address set {source[:120]!r}: {e.strerror or e}"]
+
+    if len(raw) > ADDR_SET_MAX_BYTES:
+        return [], [f"address set exceeds {ADDR_SET_MAX_BYTES} bytes "
+                    f"(cap {ADDR_SET_MAX_LINES} lines)"]
+    if not raw:
+        return [], ["address set is empty — an empty set is never a PASS"]
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return [], ["address set contains non-ASCII bytes"]
+    if text.endswith("\n"):
+        text = text[:-1]                  # exactly one trailing newline allowed
+    lines = text.split("\n")
+    if len(lines) > ADDR_SET_MAX_LINES:
+        return [], [f"address set has {len(lines)} lines, over the "
+                    f"{ADDR_SET_MAX_LINES}-line cap"]
+
+    addrs, seen, problems = [], set(), []
+    for i, line in enumerate(lines, 1):
+        ok = False
+        if _DOTTED_QUAD_RE.fullmatch(line):
+            try:
+                ip = ipaddress.IPv4Address(line)
+                # Canonical round-trip rejects leading zeros on every Python
+                # version, not only those whose parser already refuses them.
+                ok = str(ip) == line
+            except ValueError:
+                ok = False
+        if not ok:
+            problems.append(f"line {i}: {line[:64]!r} is not exactly one "
+                            f"canonical dotted-quad IPv4 address")
+            continue
+        if line not in seen:
+            seen.add(line)
+            addrs.append(ipaddress.ip_network(f"{line}/32"))
+    return addrs, problems
+
+
+def lint_addr_set(addrs, ranges, floor, locals_, off_limits, recon_only):
+    """Verdict over an explicit address set: the worst per-address verdict.
+
+    Deliberately does NOT call lint_command(): that would inherit the
+    jumpbox-local skip, the silent skip of invalid octets, the gowitness
+    delegation and the `ok`-note logic. PASS needs >= 1 address and
+    every address individually PASS."""
+    if not addrs:
+        return VERDICT_FAIL, ["FAIL  address set is empty — nothing to verify"]
+    msgs, worst = [], VERDICT_PASS
+    for net in addrs:
+        host = str(net.network_address)
+        if host in locals_:
+            v, m = VERDICT_DENY, (f"DENY  {net} is a jumpbox-local address — "
+                                  f"never a target in an address set")
+        else:
+            v, m = evaluate_host(net, ranges, floor, off_limits)
+            if v == VERDICT_PASS:
+                ro = next((r for r in recon_only if net.subnet_of(r)), None)
+                if ro is not None:
+                    v, m = VERDICT_DENY, (f"DENY  {net} is in RECON-ONLY range "
+                                          f"{ro} — an address set carries no verb "
+                                          f"to classify, so tasking it is denied")
+        msgs.append(m)
+        if v != VERDICT_PASS and (worst == VERDICT_PASS or
+                                  (worst == VERDICT_FAIL and v == VERDICT_DENY)):
+            worst = v
+    return worst, msgs
 
 
 # ───────────────────────────── target scanning ─────────────────────────────
@@ -415,6 +671,322 @@ def classify_recon(cmd):
     return True, "+".join(found)
 
 
+# ─────────────── unresolved expansions: the target set is unknown ──────────────
+#
+# A command whose arguments the shell has not yet produced cannot be verdicted
+# on the literals it happens to show: `nmap $T 192.0.2.20` PASSed on 192.0.2.20
+# while $T could be anything. That is fail-open, so any segment carrying an
+# expansion or substitution the shell would perform is FAIL, whatever literals
+# sit beside it. This is the gate's own, independent copy of the
+# OPAQUE-UNREADABLE class in coordination/ROE-HOOK-SPEC.md §3; it does not rely
+# on the hook being built or armed.
+# Scope: POSIX/bash forms it recognises, and text re-evaluated by the listed
+# verbs only. zsh-only forms and unlisted re-evaluators are not detected
+# (security review round 3). A PASS is not evidence that the command has no
+# run-time-computed target.
+#
+# The scanner follows POSIX quoting: single-quoted text is literal, a
+# backslash escapes the next character (inside double quotes only $ ` " \ and
+# newline), and `#` at the start of a word begins a comment. Text that a
+# further shell will EVALUATE is rescanned as shell text after this shell's
+# quote removal, so an expansion protected locally but live for the inner or
+# remote shell still counts (eval-family indirection):
+#   ssh [opts] host <args...>   -- the remote shell evaluates the joined args
+#   eval <args...>              -- the joined args
+#   watch <args...>             -- run through `sh -c`
+#   <shell> -c <script>         -- sh/bash/zsh/dash/ksh/mksh/ash/busybox, any position
+#   su|runuser ... -c <script>
+# Per ROE-HOOK-SPEC.md R-1, eval / shell-in-shell / xargs are NOT failed for
+# being indirection as such; they are judged on their literals, and FAIL only
+# when the text they evaluate carries an expansion.
+#
+# Deliberately not flagged (they cannot invent an address): tilde, globbing
+# (wildcard targets are policed above by WILDCARD_PATTERNS), `$` that the
+# shell itself leaves literal (before a space, quote or end of text), and `{}`
+# / `{x}` with no comma or `..`.
+
+_EXP_VAR = "variable/parameter expansion"
+_EXP_CMDSUB = "command substitution $(...)"
+_EXP_BACKTICK = "command substitution (backticks)"
+_EXP_PROCSUB = "process substitution"
+_EXP_ARITH = "arithmetic expansion"
+_EXP_BRACE = "brace expansion"
+_EXP_DOLLARQ = "ANSI-C/locale $'...' quoting"
+_EXP_UNPARSEABLE = "unbalanced quoting or substitution (unparseable)"
+_EXP_DEPTH = "nested re-evaluation too deep to read"
+_EXP_MAX_DEPTH = 6
+
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "busybox"}
+# Wrappers that run the NEXT word as the command. Values: options that consume
+# the following word as their argument (so the scan does not mistake it for
+# the command).
+_CMD_WRAPPERS = {
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T"},
+    "doas": {"-u", "-C"},
+    "env": {"-u", "-C", "-S"},
+    "time": {"-f", "-o"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"},
+    "nohup": set(), "nice": {"-n"}, "ionice": {"-c", "-n", "-p"},
+    "stdbuf": {"-i", "-o", "-e"}, "setsid": set(), "unbuffer": set(),
+    "proxychains": {"-f"}, "proxychains4": {"-f"}, "torsocks": set(),
+    "sshpass": {"-p", "-f", "-d", "-P"}, "command": set(), "exec": {"-a"},
+    "builtin": set(), "chronic": set(),
+}
+_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+_SHELL_C_OPT_RE = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
+
+
+def _match_close(text, i, open_ch, close_ch):
+    """Index just past the close matching text[i] == open_ch, or -1. Skips
+    quoted text so a quoted paren does not unbalance the count."""
+    depth, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return -1
+            i = j + 1
+            continue
+        if c == open_ch:
+            depth += 1
+        elif c == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
+def _dollar(text, k, add):
+    """text[k] == '$' in an expanding context. Records a class via add() and
+    returns (new_index, literal_text_to_keep)."""
+    n = len(text)
+    nxt = text[k + 1] if k + 1 < n else ""
+    if nxt == "(":
+        add(_EXP_ARITH if text.startswith("((", k + 1) else _EXP_CMDSUB)
+        j = _match_close(text, k + 1, "(", ")")
+    elif nxt == "[":
+        add(_EXP_ARITH)
+        j = _match_close(text, k + 1, "[", "]")
+    elif nxt == "{":
+        add(_EXP_VAR)
+        j = _match_close(text, k + 1, "{", "}")
+    elif nxt.isalpha() or nxt == "_":
+        add(_EXP_VAR)
+        j = k + 1
+        while j < n and (text[j].isalnum() or text[j] == "_"):
+            j += 1
+    elif nxt.isdigit() or (nxt and nxt in "@*#?$!-"):
+        add(_EXP_VAR)
+        j = k + 2
+    else:
+        return k + 1, "$"           # the shell leaves this `$` literal
+    if j < 0:
+        add(_EXP_UNPARSEABLE)
+        return n, "\0"
+    return j, "\0"
+
+
+def _backtick(text, k, add):
+    add(_EXP_BACKTICK)
+    j, n = k + 1, len(text)
+    while j < n and text[j] != "`":
+        j += 2 if text[j] == "\\" else 1
+    if j >= n:
+        add(_EXP_UNPARSEABLE)
+        return n
+    return j + 1
+
+
+def _brace_expands(text, i):
+    """Unquoted `{` at text[i]: does it open a brace expansion (a comma or
+    `..` at its own level before the matching `}` within one word)?"""
+    depth, n, j = 0, len(text), i
+    while j < n:
+        c = text[j]
+        if c in " \t\n;&|<>()":
+            return False
+        if c == "\\":
+            j += 2
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                inner = text[i + 1:j]
+                return "," in inner or ".." in inner
+        j += 1
+    return False
+
+
+def _split_shell(text, add):
+    """Tokenize shell text into segments of quote-removed word values,
+    reporting every expansion this shell would perform via add()."""
+    segments, words, cur = [], [], None
+    i, n = 0, len(text)
+
+    def end_word():
+        nonlocal cur
+        if cur is not None:
+            words.append(cur)
+            cur = None
+
+    def end_seg():
+        nonlocal words
+        end_word()
+        if words:
+            segments.append(words)
+        words = []
+
+    while i < n:
+        ch = text[i]
+        if ch in " \t":
+            end_word(); i += 1; continue
+        if ch in "<>" or (ch == "&" and text[i + 1:i + 2] == ">"):
+            if ch in "<>" and text[i + 1:i + 2] == "(":
+                add(_EXP_PROCSUB)
+                j = _match_close(text, i + 1, "(", ")")
+                if j < 0:
+                    add(_EXP_UNPARSEABLE); return segments
+                cur = (cur or "") + "\0"; i = j; continue
+            end_word(); i += 1
+            while i < n and text[i] in "<>&|":
+                i += 1
+            continue
+        if ch in "\n;&|()":
+            end_seg(); i += 1; continue
+        if ch == "#" and cur is None:
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl
+            continue
+        if ch == "\\":
+            if i + 1 < n and text[i + 1] != "\n":
+                cur = (cur or "") + text[i + 1]
+            i += 2; continue
+        if ch == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                add(_EXP_UNPARSEABLE); return segments
+            cur = (cur or "") + text[i + 1:j]; i = j + 1; continue
+        if ch == '"':
+            buf, k = "", i + 1
+            while k < n and text[k] != '"':
+                c = text[k]
+                if c == "\\" and k + 1 < n and text[k + 1] in '$`"\\\n':
+                    if text[k + 1] != "\n":
+                        buf += text[k + 1]
+                    k += 2
+                elif c == "$":
+                    k, lit = _dollar(text, k, add); buf += lit
+                elif c == "`":
+                    k = _backtick(text, k, add); buf += "\0"
+                else:
+                    buf += c; k += 1
+            if k >= n:
+                add(_EXP_UNPARSEABLE); return segments
+            cur = (cur or "") + buf; i = k + 1; continue
+        if ch == "`":
+            i = _backtick(text, i, add); cur = (cur or "") + "\0"; continue
+        if ch == "$":
+            nxt = text[i + 1:i + 2]
+            if nxt in ("'", '"'):
+                add(_EXP_DOLLARQ)
+                j = i + 2
+                while j < n and text[j] != nxt:
+                    j += 2 if text[j] == "\\" else 1
+                if j >= n:
+                    add(_EXP_UNPARSEABLE); return segments
+                cur = (cur or "") + "\0"; i = j + 1; continue
+            i, lit = _dollar(text, i, add); cur = (cur or "") + lit; continue
+        if ch == "{" and _brace_expands(text, i):
+            add(_EXP_BRACE)
+        cur = (cur or "") + ch
+        i += 1
+    end_seg()
+    return segments
+
+
+def _base(word):
+    return word.rsplit("/", 1)[-1]
+
+
+def _command_index(words):
+    """Index of the word the shell runs, past assignments and wrappers."""
+    i, n = 0, len(words)
+    while i < n and _ASSIGN_RE.match(words[i]):
+        i += 1
+    while i < n and _base(words[i]) in _CMD_WRAPPERS:
+        takes = _CMD_WRAPPERS[_base(words[i])]
+        w = _base(words[i])
+        i += 1
+        while i < n and (words[i].startswith("-") or
+                         (w == "env" and _ASSIGN_RE.match(words[i]))):
+            i += 2 if words[i] in takes else 1
+        if w == "timeout" and i < n:
+            i += 1                          # the duration
+    return i
+
+
+def _reevaluated(words):
+    """Texts in this segment that a further shell evaluates (see above)."""
+    out, n = [], len(words)
+    ci = _command_index(words)
+    if ci < n:
+        verb = _base(words[ci])
+        if verb in ("ssh", "eval", "watch"):
+            out.append(" ".join(words[ci + 1:]))
+        elif verb in ("su", "runuser"):
+            for j in range(ci + 1, n - 1):
+                if words[j] in ("-c", "--command"):
+                    out.append(words[j + 1])
+    for j in range(n):
+        if _base(words[j]) not in _SHELLS:
+            continue
+        k, has_c = j + 1, False
+        if _base(words[j]) == "busybox" and k < n and _base(words[k]) in _SHELLS:
+            k += 1
+        while k < n and words[k].startswith("-") and words[k] != "--":
+            if _SHELL_C_OPT_RE.fullmatch(words[k]):
+                has_c = True
+            k += 1
+        if has_c and k < n:
+            out.append(words[k])
+    return out
+
+
+def unresolved_expansions(cmd, _depth=0):
+    """Ordered list of the construct classes in `cmd` whose value the shell
+    (or a shell it hands text to) would compute at run time. Empty = none."""
+    found = []
+
+    def add(c):
+        label = c if _depth == 0 else f"{c} in re-evaluated text"
+        if label not in found:
+            found.append(label)
+
+    if _depth > _EXP_MAX_DEPTH:
+        add(_EXP_DEPTH)
+        return found
+    for seg in _split_shell(cmd, add):
+        for inner in _reevaluated(seg):
+            for c in unresolved_expansions(inner, _depth + 1):
+                c = c if _depth == 0 or c.endswith("re-evaluated text") \
+                    else f"{c} in re-evaluated text"
+                if c not in found:
+                    found.append(c)
+    return found
+
+
+def unresolved_reason(classes):
+    return (f"unreadable target set ({', '.join(classes)}); expand to "
+            f"literal addresses and re-lint")
+
+
 def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
                  recon_only=None):
     """Returns (verdict, [messages]). Permissive in what it scans, strict in
@@ -430,6 +1002,13 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
 
     if not cmd.strip():
         return VERDICT_FAIL, ["empty command — nothing to verify"]
+
+    # 0. unresolved expansions: decided BEFORE any literal is read, and not
+    #    softened to DENY by a literal beside it — the literals are not the
+    #    target set, so no verdict on them is a verdict on the command.
+    opaque = unresolved_expansions(cmd)
+    if opaque:
+        return VERDICT_FAIL, [f"FAIL  {unresolved_reason(opaque)}"]
 
     # 1. wildcard / unbounded expressions
     if forbid_wildcards:
@@ -474,6 +1053,15 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
             msgs.append(f"note  {tok} is a jumpbox-local address — not treated as a target")
             continue
 
+        # 3a-3c for a SINGLE HOST: the shared evaluator (same function the
+        #     address-set mode calls), so the two modes cannot diverge.
+        if net.prefixlen == 32:
+            v, m = evaluate_host(net, ranges, floor, off_limits)
+            msgs.append(m)
+            if v != VERDICT_PASS:
+                bump(v)
+            continue
+
         # 3a. absolute floor applies to anything, at any prefix length
         hit = next((r for n, r in ABSOLUTE_FLOOR if net.subnet_of(n) or n.subnet_of(net)), None)
         if hit:
@@ -498,20 +1086,7 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
             bump(VERDICT_DENY)
             continue
 
-        # 3c. in scope. A single host must not BE a floor or off-limits address.
-        if net.prefixlen == 32:
-            hit = next((r for n, r in floor if net.subnet_of(n)), None)
-            if hit:
-                msgs.append(f"DENY  {net} hits the DERIVED deny floor: {hit}")
-                bump(VERDICT_DENY)
-                continue
-            hit = next((str(n) for n in off_limits if net.subnet_of(n)), None)
-            if hit:
-                msgs.append(f"DENY  {net} is in off_limits_addresses ({hit})")
-                bump(VERDICT_DENY)
-                continue
-            msgs.append(f"ok    {net} inside declared scope")
-            continue
+        # 3c. (single hosts were decided by evaluate_host above.)
 
         # 3d. in-scope RANGE: every floor / off-limits address it spans must be
         #     explicitly excluded. This is the Layer 3 rule made executable —
@@ -631,10 +1206,25 @@ def validate_profile(data, path):
     for r in ranges_raw if isinstance(ranges_raw, list) else []:
         s = str(r).strip()
         try:
-            nets.append(ipaddress.ip_network(s, strict=False))
-            msgs.append(f"ok    declared range {s}")
+            n = ipaddress.ip_network(s, strict=False)
         except ValueError:
             msgs.append(f"FAIL  target_ranges entry {s!r} is not a valid network")
+            bad = True
+            continue
+        if n.version != 4:
+            msgs.append(f"FAIL  target_ranges entry {s!r} is IPv6; this gate is "
+                        f"IPv4-only and cannot evaluate it")
+            bad = True
+            continue
+        nets.append(n)
+        msgs.append(f"ok    declared range {s}")
+
+    # Every OTHER list the gate evaluates must parse too. The
+    # target_ranges problems were reported entry-by-entry above.
+    _, policy_problems = build_policy(data)
+    for prob in policy_problems:
+        if not prob.startswith("scope.target_ranges"):
+            msgs.append(f"FAIL  {prob}")
             bad = True
 
     roe = scope.get("roe_constraints") or {}
@@ -680,77 +1270,138 @@ def validate_profile(data, path):
 
 # ──────────────────────────────────── main ─────────────────────────────────
 
-def main():
-    p = argparse.ArgumentParser(
-        prog="roe-lint.py",
+class _GateArgParser(argparse.ArgumentParser):
+    """argparse exits 2 on a usage error, which is FAIL's code, and prints no
+    verdict line. Every usage error becomes USAGE (3) with the line."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        finish(VERDICT_USAGE, f"bad invocation: {message}")
+
+    def exit(self, status=0, message=None):
+        # Reached only by actions that would otherwise exit on their own
+        # (none remain, since -h is custom). Never let one exit 0 = PASS.
+        if message:
+            sys.stderr.write(message)
+        finish(VERDICT_USAGE, "argument parser exited before evaluation")
+
+
+class _HelpAction(argparse.Action):
+    """--help exits USAGE (3), not 0: exit 0 is PASS, and a caller that keys
+    on the exit status must never read a help screen as a clearance."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS,
+                 default=argparse.SUPPRESS, help=None):
+        super().__init__(option_strings=option_strings, dest=dest,
+                         default=default, nargs=0, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser.print_help(sys.stdout)
+        finish(VERDICT_USAGE, "help requested — nothing was evaluated")
+
+
+def _emit_msgs(msgs, quiet):
+    if not quiet:
+        for m in msgs:
+            print(f"  {m}")
+
+
+def main(argv=None):
+    p = _GateArgParser(
+        prog="roe-lint.py", add_help=False,
         description="Fail-closed ROE gate. Exit 0 PASS / 1 DENY / 2 FAIL / 3 USAGE.")
+    p.add_argument("-h", "--help", action=_HelpAction,
+                   help="show this help and exit USAGE (3)")
     p.add_argument("--profile-path", default=DEFAULT_PROFILE)
-    p.add_argument("--profile", action="store_true",
-                   help="validate the engagement profile is fit to authorize operations")
-    p.add_argument("--command", help="candidate command to lint (else read stdin)")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--profile", action="store_true",
+                      help="validate the engagement profile is fit to authorize operations")
+    mode.add_argument("--command", help="candidate command to lint (else read stdin)")
+    mode.add_argument("--addr-set", dest="addr_set", metavar="FILE|-",
+                      help="lint a newline-delimited set of resolved IPv4 "
+                           "addresses from FILE, or from stdin with '-'")
     p.add_argument("--self", dest="selfaddr", action="append",
                    help="additional jumpbox-local address (repeatable)")
     p.add_argument("--quiet", action="store_true", help="verdict line only")
-    a = p.parse_args()
+    a = p.parse_args(argv)
 
     data, err = load_profile(a.profile_path)
     if err:
-        print(f"ROE-LINT: FAIL  {err}")
-        print("ROE-LINT: fail-closed — no profile means nothing is authorized.")
-        sys.exit(VERDICT_FAIL)
+        # The detail may span lines (a YAML parser's excerpt); it goes out
+        # BEFORE the verdict, and finish() collapses the reason to one line.
+        _emit_msgs([f"FAIL  {err}",
+                    "fail-closed — no profile means nothing is authorized."], a.quiet)
+        finish(VERDICT_FAIL, err)
 
     if a.profile:
         verdict, msgs = validate_profile(data, a.profile_path)
-        if not a.quiet:
-            for m in msgs:
-                print(f"  {m}")
+        _emit_msgs(msgs, a.quiet)
         if verdict == VERDICT_PASS:
-            print("ROE-LINT: PASS  profile is fit to authorize operations")
-        else:
-            print("ROE-LINT: FAIL  profile is NOT fit to authorize operations "
-                  "— resolve the FAIL lines above before scanning")
-        sys.exit(verdict)
+            finish(VERDICT_PASS, "profile is fit to authorize operations")
+        finish(VERDICT_FAIL, "profile is NOT fit to authorize operations "
+                             "— resolve the FAIL lines above before scanning")
+
+    if a.addr_set is not None:
+        # the whole profile must be fit before any set is evaluated.
+        pv, pmsgs = validate_profile(data, a.profile_path)
+        if pv != VERDICT_PASS:
+            _emit_msgs([m for m in pmsgs if m.startswith("FAIL")], a.quiet)
+            finish(VERDICT_FAIL, "profile is NOT fit — no address set is "
+                                 "evaluated against an unfit profile")
+        policy, problems = build_policy(data)
+        if problems or policy is None:
+            _emit_msgs([f"FAIL  {x}" for x in problems], a.quiet)
+            finish(VERDICT_FAIL, "profile has malformed entries")
+        addrs, problems = read_addr_set(a.addr_set)
+        if problems:
+            _emit_msgs([f"FAIL  {x}" for x in problems], a.quiet)
+            finish(VERDICT_FAIL, "address set is empty or malformed — "
+                                 "nothing in it was evaluated")
+        verdict, msgs = lint_addr_set(addrs, policy["ranges"], policy["floor"],
+                                      local_addresses(a.selfaddr),
+                                      policy["off_limits"], policy["recon_only"])
+        _emit_msgs(msgs, a.quiet)
+        finish(verdict, "" if verdict == VERDICT_PASS
+               else f"— do not task this address set ({len(addrs)} address(es))")
 
     cmd = a.command if a.command is not None else sys.stdin.read()
 
-    scope = data.get("scope") or {}
-    roe = scope.get("roe_constraints") or {}
-    nets, off = [], []
-    for r in (scope.get("target_ranges") or []):
-        try:
-            nets.append(ipaddress.ip_network(str(r).strip(), strict=False))
-        except ValueError:
-            pass
-    for o in (roe.get("off_limits_addresses") or []):
-        try:
-            REDACTED-HANDLE(ipaddress.ip_network(str(o).strip(), strict=False))
-        except ValueError:
-            pass  # a FILL_IN string here is caught by --profile, not here
-    roles = roe.get("off_limits_host_roles") or {}
-    floor = derived_floor(nets, roles if isinstance(roles, dict) else {})
-    forbid = roe.get("forbid_wildcard_targets", True) is not False
+    policy, problems = build_policy(data)
+    if problems or policy is None:
+        _emit_msgs([f"FAIL  {x}" for x in problems], a.quiet)
+        finish(VERDICT_FAIL, "profile has malformed entries — run --profile; "
+                             "a dropped entry would narrow the deny set")
 
-    recon_only = []
-    for r in (roe.get("recon_only_ranges") or []):
-        try:
-            recon_only.append(ipaddress.ip_network(str(r).strip(), strict=False))
-        except ValueError:
-            pass
+    verdict, msgs = lint_command(cmd.strip(), policy["ranges"], policy["floor"],
+                                 local_addresses(a.selfaddr), policy["off_limits"],
+                                 policy["forbid_wildcards"], policy["recon_only"])
+    _emit_msgs(msgs, a.quiet)
+    if verdict == VERDICT_FAIL:
+        opaque = unresolved_expansions(cmd.strip())
+        if opaque:
+            finish(verdict, unresolved_reason(opaque))
+    finish(verdict, "" if verdict == VERDICT_PASS
+           else "— do not run this command as written")
 
-    verdict, msgs = lint_command(cmd.strip(), nets, floor,
-                                 local_addresses(a.selfaddr), off, forbid,
-                                 recon_only)
-    if not a.quiet:
-        for m in msgs:
-            print(f"  {m}")
-    label = {VERDICT_PASS: "PASS", VERDICT_DENY: "DENY", VERDICT_FAIL: "FAIL"}[verdict]
-    reason = "" if verdict == VERDICT_PASS else "  — do not run this command as written"
-    print(f"ROE-LINT: {label}{reason}")
-    sys.exit(verdict)
+
+def _run():
+    """Top-level guard: every exit carries a verdict line matching its code."""
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BrokenPipeError:
+        os._exit(VERDICT_FAIL)
+    except KeyboardInterrupt:
+        finish(VERDICT_FAIL, "interrupted — nothing was cleared")
+    except Exception as e:  # noqa: BLE001 — fail closed on ANY internal error
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        sys.stderr.write(f"roe-lint internal error: {type(e).__name__}: {e}\n")
+        finish(VERDICT_FAIL, f"internal error ({type(e).__name__}) — fail-closed")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except BrokenPipeError:
-        os._exit(VERDICT_FAIL)
+    _run()

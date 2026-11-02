@@ -2,13 +2,22 @@
 # Re-aimable ROE gate smoke test. Run after ANY change to engagement-profile.yaml
 # or roe-lint.py. A gate you have not watched produce DENY has not been checked.
 #   usage: tools/gate-smoke.sh
+#          ROE_PROFILE=<path> tools/gate-smoke.sh   (aim the profile-coupled arms
+#                                                   at another profile file)
 cd "$(dirname "$0")/.." || exit 3
+PROFILE=${ROE_PROFILE:-engagement-profile.yaml}
 FAIL=0
-L() { printf '%-74s ' "$1"; python3 tools/roe-lint.py --command "$1" >/dev/null 2>&1
-      r=$?; if [ "$r" = "$2" ]; then echo "rc=$r  PASS"
-      else echo "rc=$r  ***MISMATCH, want $2***"; FAIL=$((FAIL+1)); fi; }
+# L <command> <want-rc>. Also checks the verdict line agrees with the exit
+# status: exactly one `ROE-LINT:` line, last on stdout, label == rc.
+_lbl() { case "$1" in 0) echo PASS;; 1) echo DENY;; 2) echo FAIL;; 3) echo USAGE;; *) echo "?";; esac; }
+L() { printf '%-74s ' "$1"; out=$(python3 tools/roe-lint.py --profile-path "$PROFILE" --command "$1" 2>/dev/null)
+      r=$?; n=$(printf '%s\n' "$out" | grep -c '^ROE-LINT:'); last=$(printf '%s\n' "$out" | tail -n 1)
+      if [ "$r" != "$2" ]; then echo "rc=$r  ***MISMATCH, want $2***"; FAIL=$((FAIL+1))
+      elif [ "$n" != 1 ] || { [ "$last" != "ROE-LINT: $(_lbl "$r")" ] && [ "${last#"ROE-LINT: $(_lbl "$r") "}" = "$last" ]; }; then
+           echo "rc=$r  ***VERDICT/EXIT DISAGREE (lines=$n)***"; FAIL=$((FAIL+1))
+      else echo "rc=$r  PASS"; fi; }
 
-printf '%-74s ' "--profile"; python3 tools/roe-lint.py --profile >/dev/null 2>&1
+printf '%-74s ' "--profile"; python3 tools/roe-lint.py --profile-path "$PROFILE" --profile >/dev/null 2>&1
 r=$?; [ "$r" = 0 ] && echo "rc=0  PASS" || { echo "rc=$r ***MISMATCH, want 0***"; FAIL=$((FAIL+1)); }
 
 echo; echo "## core address rules"
@@ -42,6 +51,11 @@ L "hydra -L u -P p 192.0.2.12 smb" 0; L "netexec smb 198.51.100.12 -u a -p b" 0
 L "sqlmap -u http://192.0.2.37/?id=1" 0; L "nikto -h 192.0.2.37" 0
 L "evil-winrm -i 192.0.2.12 -u Administrator -p pw" 0
 L "curl -X POST -d 'a=1' http://192.0.2.103:8080/realms/master" 0
+
+echo; echo "## address-set mode (synthetic fixture profile; independent of the live profile)"
+bash tools/addrset-smoke.sh | tail -n 1
+AS=${PIPESTATUS[0]}; FAIL=$((FAIL+AS))
+[ "$AS" = 0 ] || echo "address-set smoke: $AS mismatch(es) — run tools/addrset-smoke.sh for detail"
 
 echo
 if [ "$FAIL" = 0 ]; then echo "GATE SMOKE: ALL PASS"; else echo "GATE SMOKE: $FAIL MISMATCH(ES) — investigate before scanning"; fi
