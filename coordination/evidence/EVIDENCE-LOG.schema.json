@@ -178,6 +178,12 @@
     "required": ["finding", "refs", "ts"],
     "properties": {
      "finding": {"type": "string", "pattern": "^F\\d{2,3}$"},
+     "verbatim": {
+      "$comment": "action ids the operator flagged (finding-pack --verbatim) for a verbatim out/ copy; absent or empty = masked derivative for every out/ file. The gate prints it.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^(E\\d{6,}-\\d{8}T\\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})$"}
+     },
      "refs": {
       "type": "array",
       "minItems": 1,

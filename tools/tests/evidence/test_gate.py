@@ -177,10 +177,10 @@ def forge_append(d, rec):
     return rec
 
 
-def bundle_of(d, refs):
+def bundle_of(d, refs, verbatim=()):
     """The upload set finding-pack would stage for these refs: the outward
-    copy of each action's out/ file (masked derivative when secret), then the
-    images of captures. (name, bytes) pairs."""
+    copy of each action's out/ file (the masked derivative, unless the
+    action id is in `verbatim`), then the images of captures. (name, bytes) pairs."""
     g = _load_gate()
     files, done = [], set()
     for ref in refs:
@@ -195,7 +195,7 @@ def bundle_of(d, refs):
             data = open(os.path.join(d, path), "rb").read()
             base = path.split("/", 1)[1]
             if (r["out"].get("contains_secrets") is not False or r["out"].get("truncated") is True
-                    or r.get("action_class") in ev_build.FORCE_SECRETS):
+                    or r.get("action_class") in ev_build.FORCE_SECRETS or r.get("event_id") not in verbatim):
                 files.append((base[:-4] + ".masked.txt", g.mask_output(data)))
             else:
                 files.append((base, g.outward_verbatim(data)))
@@ -204,16 +204,17 @@ def bundle_of(d, refs):
     return files
 
 
-def manual_pack(d, F, claims, teams, refs, files=(), auto_out=False):
+def manual_pack(d, F, claims, teams, refs, files=(), auto_out=False, verbatim=()):
     """Bind + submit.md + bundle without finding-pack (for gate-only fixtures).
     auto_out=True adds the outward copies of the referenced actions' out/
     files (the gate requires the relied-on records' files)."""
     if auto_out:
         names = {n for n, _ in files}
-        files = list(files) + [(n, b) for n, b in bundle_of(d, [r for r in refs])
+        files = list(files) + [(n, b) for n, b in bundle_of(d, [r for r in refs], verbatim)
                                if n not in names and not n.endswith((".png", ".jpg"))]
-    res = evlog.append([{"kind": "bind", "finding": F, "claim": c, "refs": list(refs),
-                         "affected_teams": sorted(teams), "ts": evlog.utc_now()} for c in sorted(claims)],
+    res = evlog.append([dict({"kind": "bind", "finding": F, "claim": c, "refs": list(refs),
+                              "affected_teams": sorted(teams), "ts": evlog.utc_now()},
+                             **({"verbatim": sorted(verbatim)} if verbatim else {})) for c in sorted(claims)],
                        evdir=d, batch=True)
     assert res.status == "ledger", res
     g = _load_gate()
@@ -279,8 +280,10 @@ def rejected(r, needle=None):
     return ok and (needle is None or needle in r[1])
 
 
-def pack(d, F, claims, refs, teams=None, path=PACK):
+def pack(d, F, claims, refs, teams=None, path=PACK, verbatim=()):
     args = [sys.executable, "-I", path, F, "--dir", d, "--refs", ",".join(refs), "--operator", "fixture-op"]
+    if verbatim:
+        args += ["--verbatim", ",".join(verbatim)]
     for c in claims:
         args += ["--claim", c]
     if teams:
@@ -717,10 +720,11 @@ def t_pack_secrets():
     v = T.newdir()
     va = attested(v, claim="sensitive_files_recovered", action_class="verify",
                   output="plain words fixture-text 192.0.2.10:445\n")
-    rv = pack(v, "F01", ["sensitive_files_recovered"], [va["event_id"]])
+    rv = pack(v, "F01", ["sensitive_files_recovered"], [va["event_id"]], verbatim=[va["event_id"]])
     vblob = b"".join(open(os.path.join(v, "bundles", "F01", n), "rb").read() for n in os.listdir(os.path.join(v, "bundles", "F01")))
     ck("cred_recovery is masked even when the record says contains_secrets:false "
-       "(<MASKED>, value absent, IPs kept) (control: verify-class no-secrets output carried raw)",
+       "(<MASKED>, value absent, IPs kept) (control: verify-class no-secrets output with the operator "
+       "--verbatim flag carried raw)",
        passed(r) and names == [a["out"]["path"][4:-4] + ".masked.txt"] and b"<MASKED>" in blob
        and T.SECRET.encode() not in blob and b"192.0.2.10:445" in blob,
        passed(rv) and b"plain words fixture-text 192.0.2.10:445" in vblob
@@ -787,7 +791,7 @@ def t_s4_consumer():
     for tag, outp in (("hit", "status ok\npassword=%s\n" % S), ("clean", "status ok\nnothing here\n")):
         e = T.newdir()
         ea = attested(e, output=outp, contains_secrets=False)
-        rr[tag] = (pack(e, "F01", ["root_access"], [ea["event_id"]]), e)
+        rr[tag] = (pack(e, "F01", ["root_access"], [ea["event_id"]], verbatim=[ea["event_id"]]), e)
     ck("finding-pack runs the detector over every verbatim bundle file: hit -> REFUSED, nothing written "
        "(control: clean output -> PASS)",
        rr["hit"][0][0] != 0 and "secret detector" in rr["hit"][0][1]
@@ -797,7 +801,7 @@ def t_s4_consumer():
     for tag, outp in (("hit", "status ok\npassword=%s\n" % S), ("clean", "status ok\nnothing here\n")):
         e = T.newdir()
         ea = attested(e, output=outp, contains_secrets=False)
-        manual_pack(e, "F01", ["root_access"], [1], [ea["event_id"]], auto_out=True)
+        manual_pack(e, "F01", ["root_access"], [1], [ea["event_id"]], auto_out=True, verbatim=[ea["event_id"]])
         gg[tag] = gate(e)
     ck("gate runs the detector over verbatim bundle files: hit -> REJECT rule secrets "
        "(control: clean -> PASS)", rejected(gg["hit"], "matches the secret detector"), passed(gg["clean"]),
@@ -818,7 +822,8 @@ def t_s4_consumer():
     for trunc in (True, False):
         e = T.newdir()
         ea = attested(e, output="line1 192.0.2.10:445\nline2\n", truncated=trunc)
-        tt[trunc] = (pack(e, "F01", ["root_access"], [ea["event_id"]]), e, ea)
+        tt[trunc] = (pack(e, "F01", ["root_access"], [ea["event_id"]],
+                          verbatim=() if trunc else [ea["event_id"]]), e, ea)
     names_t = os.listdir(os.path.join(tt[True][1], "bundles", "F01"))
     names_f = os.listdir(os.path.join(tt[False][1], "bundles", "F01"))
     e, ea = tt[True][1], tt[True][2]
@@ -828,7 +833,7 @@ def t_s4_consumer():
     g_tr = gate(e)
     os.unlink(os.path.join(e, "bundles", "F01", "verbatim.txt"))
     ck("out.truncated:true -> pack bundles only the masked derivative and the gate rejects a verbatim copy "
-       "(control: truncated:false -> verbatim output bundled, PASS)",
+       "(control: truncated:false with the operator --verbatim flag -> verbatim output bundled, PASS)",
        passed(tt[True][0]) and all(n.endswith(".masked.txt") for n in names_t)
        and rejected(g_tr, "verbatim copy of contains_secrets"),
        passed(tt[False][0]) and not any(n.endswith(".masked.txt") for n in names_f), g_tr[1])
@@ -914,6 +919,73 @@ def t_n31_e2e():
     local = W in open(os.path.join(d, a["out"]["path"])).read()
     ck("end to end: multi-word positional in a remote command -> bundle + submit.md count %d, gate PASS "
        "(control: the local out/ header does carry it)" % leak, passed(r) and leak == 0, local, r[1])
+
+
+# credential shapes the detector is known to miss (placeholder value only). The cure
+# does not depend on the detector: every class is masked unless the operator flags it.
+N32_SHAPES = [
+    ("JSON-quoted credential key", '{"user": "fixture-user", "password": "%s"}\n'),
+    ("config constant with a quoted key", "define('DB_PASSWORD', '%s');\n"),
+    ("XML credential element", "<entry><password>%s</password></entry>\n"),
+    ("bare colon-separated account line", "fixture-user:1001:%s:::\n"),
+    ("free-text line with no key at all", "the value is %s here\n"),
+]
+
+
+def t_n32_default_masked():
+    S = T.SECRET
+    for name, tpl in N32_SHAPES:
+        out = {}
+        for flag in (False, True):
+            d = T.newdir()
+            a = attested(d, output=tpl % S, contains_secrets=False)     # non-forced class, detector miss
+            r = pack(d, "F01", ["root_access"], [a["event_id"]], verbatim=[a["event_id"]] if flag else ())
+            out[flag] = (r, _count_in_tree(os.path.join(d, "bundles"), S), gate(d) if passed(r) else r)
+        (r0, n0, g0), (r1, n1, g1) = out[False], out[True]
+        ck("%s under a non-forced class -> bundle value count %d, gate PASS printing 'verbatim: none' "
+           "(control: operator --verbatim flag -> value bundled (count %d), gate PASS printing the flag)"
+           % (name, n0, n1),
+           passed(r0) and n0 == 0 and "verbatim: none" in g0[1],
+           passed(r1) and n1 >= 1 and "FINDING-PACK: VERBATIM" in r1[1]
+           and "VERBATIM by operator flag" in g1[1] and "operator fixture-op" in g1[1], r0[1] + r1[1])
+    # gate side, independent of the pack: a planted verbatim copy with no flag is refused
+    g = _load_gate()
+    res = {}
+    for flag in (False, True):
+        e = T.newdir()
+        ea = attested(e, output="status ok\nplain words\n", contains_secrets=False)
+        vb = ("verbatim.txt", g.outward_verbatim(open(os.path.join(e, ea["out"]["path"]), "rb").read()))
+        manual_pack(e, "F01", ["root_access"], [1], [ea["event_id"]], files=[vb],
+                    verbatim=[ea["event_id"]] if flag else ())
+        res[flag] = gate(e)
+    ck("gate: verbatim out/ copy with no verbatim flag in the bind -> REJECT "
+       "(control: same bundle, flag in the bind -> PASS and the flag printed)",
+       rejected(res[False], "no operator verbatim flag"),
+       passed(res[True]) and "VERBATIM by operator flag" in res[True][1], res[False][1])
+    # the flag can never release a secret-class file
+    sc = {}
+    for flag in (True, False):
+        e = T.newdir()
+        ea = attested(e, claim="credentials_recovered", action_class="cred_recovery")
+        manual_pack(e, "F01", ["credentials_recovered"], [1], [ea["event_id"]], auto_out=True,
+                    verbatim=[ea["event_id"]] if flag else ())
+        sc[flag] = gate(e)
+    e = T.newdir()
+    ea = attested(e, claim="credentials_recovered", action_class="cred_recovery")
+    rp = pack(e, "F01", ["credentials_recovered"], [ea["event_id"]], verbatim=[ea["event_id"]])
+    ck("verbatim flag on a forced-secret class: gate REJECT and finding-pack REFUSED, nothing written "
+       "(control: no flag -> gate PASS)",
+       rejected(sc[True], "secret-class") and rp[0] != 0 and "REFUSED --verbatim names a record" in rp[1]
+       and not os.path.exists(os.path.join(e, "bundles", "F01")), passed(sc[False]), sc[True][1] + rp[1])
+    # a flag naming a record the bind does not reference
+    e = T.newdir()
+    ea = attested(e)
+    eb = attested(e, team=2, addr=A2)
+    manual_pack(e, "F01", ["root_access"], [1], [ea["event_id"]], auto_out=True, verbatim=[eb["event_id"]])
+    rn = gate(e)
+    manual_pack(e, "F01", ["root_access"], [1], [ea["event_id"]], auto_out=True)
+    ck("verbatim flag naming an unbound record -> REJECT (control: no flag -> PASS)",
+       rejected(rn, "does not reference"), passed(gate(e)), rn[1])
 
 
 def t_alias_and_errors():
@@ -1023,6 +1095,7 @@ def run_all(test_module, guarded=None):
     g(t_pack_secrets)
     g(t_s4_consumer)
     g(t_n31_e2e)
+    g(t_n32_default_masked)
     g(t_alias_and_errors)
     g(t_mutation)
     g(t_parity_and_static)

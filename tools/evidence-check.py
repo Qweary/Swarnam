@@ -587,6 +587,8 @@ class Gate(object):
         self.evaluated = set()
         self.relied = {}        # attest event_id -> (attest, action) relied on by rule 0
         self.relied_actions = []    # (claim, team, action) rule 0 relied on
+        self.verbatim = frozenset()  # action ids the operator flagged for a verbatim copy
+        self.verbatim_by = None
 
     def reject(self, rule, msg):
         self.reasons.append("REJECT rule %s: %s" % (rule, msg))
@@ -641,7 +643,16 @@ class Gate(object):
         self.bind_batch = bb or latest.get("event_id")
         teams = None
         claims = set()
+        verb = None
+        self.verbatim = frozenset()
+        self.verbatim_by = latest.get("operator")
         for b in group:
+            # the operator's per-finding verbatim flag; every bind of the batch must agree
+            v = b.get("verbatim") or []
+            v = frozenset(v) if isinstance(v, list) else frozenset(["<malformed>"])
+            if verb is not None and v != verb:
+                self.reject("bind", "binds in batch %s disagree on the verbatim flag" % self.bind_batch)
+            verb = v if verb is None else verb
             if evlog.validate(b, allow_chain_fields=True):
                 self.reject("bind", "bind %s fails ev-v1 validation" % b.get("event_id"))
             if self.c.is_voided(b):
@@ -661,6 +672,10 @@ class Gate(object):
                 if r not in self.refs:
                     self.refs.append(r)
         self.claims = frozenset(claims)
+        self.verbatim = verb or frozenset()
+        for vid in sorted(self.verbatim):
+            if vid not in self.refs:
+                self.reject("bind", "verbatim flag names %s, which the bind does not reference" % clean(vid, 40))
         self.bind_teams = teams or frozenset()
         if not self.claims:
             self.reject("bind", "the finding asserts no claim; nothing for rule 0 to show")
@@ -1012,6 +1027,14 @@ class Gate(object):
         # what each bound record lets into the bundle, by digest (a path match is not enough)
         expected, forbidden = {}, {}
         accept = {}     # action event_id -> digests that carry its out/ file outward
+        # the masked derivative is the default for every class; a verbatim copy is
+        # allowed only for an out/ file whose action record the operator flagged in the bind.
+        flagged = {(a.get("out") or {}).get("path"): a.get("event_id") for a in self.actions
+                   if a.get("event_id") in self.verbatim and (a.get("out") or {}).get("path")}
+        actions_ids = {a.get("event_id") for a in self.actions if (a.get("out") or {}).get("path")}
+        for vid in sorted(self.verbatim - actions_ids):
+            self.reject("bind", "verbatim flag names %s, which is not a bound action with an out/ file"
+                        % clean(vid, 40))
         for a in self.actions:
             out = a.get("out") or {}
             if not out.get("path"):
@@ -1037,6 +1060,15 @@ class Gate(object):
                 forbidden[_sha(data)] = "a verbatim copy of contains_secrets output (mask it)"
                 if ov is not None:
                     forbidden[_sha(ov)] = forbidden[_sha(data)]
+                if out["path"] in flagged:
+                    self.reject("secrets", "verbatim flag on %s, whose out/ file is secret-class; only the "
+                                           "masked derivative may leave" % clean(a.get("event_id"), 40))
+            elif out["path"] not in flagged:
+                why = ("a verbatim out/ copy with no operator verbatim flag in the bind (the masked "
+                       "derivative is the default for every class)")
+                forbidden.setdefault(_sha(data), why)
+                if ov is not None:
+                    forbidden.setdefault(_sha(ov), why)
             else:
                 if ov is not None:
                     expected[_sha(ov)] = ("out/", a)
@@ -1104,6 +1136,12 @@ class Gate(object):
             elif shared:
                 self.warn("one image is shared with %s; it is corroboration only" % ",".join(others[shared[0]]))
         self.out.append("  bundle: %d file(s)" % len(files))
+        if flagged:
+            for path, eid in sorted(flagged.items()):
+                self.out.append("  VERBATIM by operator flag (bind %s, operator %s): %s %s"
+                                % (self.bind_batch, clean(self.verbatim_by or "-", 64), eid, clean(path, 80)))
+        else:
+            self.out.append("  verbatim: none (every out/ file is the masked derivative)")
         for r in ("3", "7", "secrets"):
             self.evaluated.add(r)
 

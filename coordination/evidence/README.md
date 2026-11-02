@@ -241,16 +241,19 @@ does not). For submit-before-log it should treat `AppendResult.status == "none"`
 ## Packing and the pre-submission gate (s4b)
 
 ```bash
-python3 -I tools/finding-pack.py F30 --claim root_access --refs <E…|S…|B…>[,…] [--teams 1,2]
+python3 -I tools/finding-pack.py F30 --claim root_access --refs <E…|S…|B…>[,…] [--teams 1,2] [--verbatim <E…>[,…]]
 python3 -I tools/evidence-check.py F30          # exit non-zero = do not submit
 ```
 
 - `finding-pack` writes `bundles/F30/` (the upload set, ≤20 files), `bundles/F30.submit.md`
   (portal fields in a machine block, plus notes) and one `bind` per claim, then runs the gate;
-  its last line is the gate's verdict. It refuses a `cmd_masked:false` header, and never copies
-  `contains_secrets` output (forced for `cred_recovery`/`data_recovery`) verbatim: the bundle gets
-  a derivative where every output token outside a fixed allowlist (IPv4, ip:port, status glyphs,
-  protocol names) is `<MASKED>`.
+  its last line is the gate's verdict. It refuses a `cmd_masked:false` header. Every `out/` file,
+  whatever its class, is bundled as a derivative where every output token outside a fixed
+  allowlist (IPv4, ip:port, status glyphs, protocol names) is `<MASKED>`. An `out/` file
+  is copied verbatim only when the operator names its action record with `--verbatim`; the flag
+  is written into the bind, and both tools print it (`FINDING-PACK: VERBATIM …`, gate line
+  `VERBATIM by operator flag …`; with no flag the gate prints `verbatim: none`). The flag is
+  refused for `contains_secrets` or truncated output and for `cred_recovery`/`data_recovery`.
 - `evidence-check` verifies the chain, re-hashes every cited file, re-runs the named parser,
   re-checks every attest, recomputes the masked derivative, enumerates the bundle itself,
   and prints every attest it relies on with its basis lines and `attests=<n>`. Exit 0 PASS,

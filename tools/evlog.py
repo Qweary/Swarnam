@@ -429,6 +429,10 @@ def validate(rec, allow_chain_fields=False):
         _req(rec, "refs", _is_refs, "ids", errs)
         _req(rec, "ts", _is_utc, "utc", errs)
         _opt(rec, "claim", _is_claim_or_null, "enum-or-null", errs)
+        # the operator's per-finding verbatim flag (event ids whose out/ file is bundled
+        # verbatim instead of the masked derivative). Absent or empty = masked for every file.
+        _opt(rec, "verbatim", lambda v: isinstance(v, list) and all(isinstance(x, str) and is_ref_id(x) for x in v)
+             and len(set(v)) == len(v), "ids", errs)
     elif kind == "attest":
         _req(rec, "ref", is_ref_id, "id", errs)
         _req(rec, "result", lambda v: v == "success", "success-only", errs)

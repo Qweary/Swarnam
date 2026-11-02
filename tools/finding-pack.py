@@ -4,7 +4,8 @@ finding-pack.py -- records -> portal fields (bundles/<F##>.submit.md) + upload
 set (bundles/<F##>/, <= 20 files) + `bind` records, then the gate.
 
     finding-pack.py <F##> --claim <claim> [--claim ...] --refs <id>[,<id>...]
-                    [--teams <n>[,<n>...]] [--operator <name>] [--dir <evidence dir>]
+                    [--teams <n>[,<n>...]] [--verbatim <id>[,<id>...]]
+                    [--operator <name>] [--dir <evidence dir>]
 
 --refs takes event ids (E...), provisional ids (S..., alias-resolved) and
 batch ids (B...). A batch id expands to that batch's action records whose
@@ -21,15 +22,19 @@ What it refuses (prints `FINDING-PACK: REFUSED <reason>`, exit 1, writes nothing
   * more than 20 files or a file over the portal size;
   * any staged byte sequence containing the HMAC key.
 
-Masking: an out/ file whose record says contains_secrets:true or
-truncated:true, or whose action_class is cred_recovery/data_recovery
-(forced, whatever the record says), is NEVER copied verbatim. The bundle
-carries a derivative: the ev header plus the output with every token outside
-a fixed allowlist (IPv4 addresses, ip:port, status glyphs, protocol names)
-replaced by <MASKED>. A positive list cannot mis-classify a secret as safe;
-the cost is that a scorer sees framing, not content. Non-secret out/ files
-carry their output verbatim. Images are copied by bytes after a sha256
-check; they are never decoded.
+Masking: EVERY out/ file is bundled as the masked
+derivative by default, whatever its class: the ev header plus the output
+with every token outside a fixed allowlist (IPv4 addresses, ip:port, status
+glyphs, protocol names) replaced by <MASKED>. A positive list cannot
+mis-classify a secret as safe; the cost is that a scorer sees framing, not
+content. An out/ file is copied verbatim ONLY when the operator names its
+action record with --verbatim <id>[,<id>...] for this finding; the flag is
+written into every bind of the batch and the gate prints it. The flag is
+refused for a record whose output is secret (contains_secrets:true,
+truncated:true, or class cred_recovery/data_recovery). The secret detector
+still runs over every bundled text file as a secondary signal; it is not
+the control that decides verbatim. Images are copied by bytes after a
+sha256 check; they are never decoded.
 
 Command text: every outward copy of the command -- the header inside
 each bundle file and the submit.md "Steps taken" notes -- is RENDERED FROM AN
@@ -129,10 +134,13 @@ def team_of(r):
     return (r.get("target") or {}).get("team") if r.get("kind") == "action" else r.get("team")
 
 
-def stage_files(c, actions, captures):
-    """-> list of (name, bytes, description). Refuses on any defect."""
+def stage_files(c, actions, captures, verbatim=frozenset()):
+    """-> list of (name, bytes, description). Refuses on any defect.
+    `verbatim`: event ids the operator flagged for a verbatim copy;
+    every other out/ file gets the masked derivative."""
     files, names = [], set()
     done_paths = set()
+    flagged_paths = {(a.get("out") or {}).get("path") for a in actions if a.get("event_id") in verbatim}
     for a in actions:
         out = a.get("out") or {}
         path = out.get("path")
@@ -158,18 +166,23 @@ def stage_files(c, actions, captures):
                                            or bo.get("truncated") is True
                                            or b.get("action_class") in gate.ev_build.FORCE_SECRETS):
                 secret = True
-        if secret:
+        if secret and path in flagged_paths:
+            raise Refused("--verbatim names a record whose out/ file %s is secret (contains_secrets, "
+                          "truncated or a forced class); it can only be bundled masked" % gate.clean(path, 80))
+        if path not in flagged_paths:
             name = base[:-4] + ".masked.txt" if base.endswith(".txt") else base + ".masked.txt"
             md = gate.mask_output(data)
             if md is None:
                 raise Refused("%s: header command cannot be rendered for outward use" % gate.clean(path, 80))
-            files.append((name, md, "masked derivative of %s (contains_secrets)" % path))
+            files.append((name, md, "masked derivative of %s (%s)"
+                          % (path, "contains_secrets" if secret else "default; no --verbatim flag")))
         else:
             # the header command is re-rendered from the allowlist; output is verbatim
             ov = gate.outward_verbatim(data)
             if ov is None:
                 raise Refused("%s: header command cannot be rendered for outward use" % gate.clean(path, 80))
-            files.append((base, ov, "verbatim output of %s (header command allowlist-rendered)" % path))
+            files.append((base, ov, "VERBATIM output of %s by operator --verbatim flag (header command "
+                                    "allowlist-rendered)" % path))
     for name, data, desc in files:
         # defence in depth over every text file that leaves the laptop
         hits = gate.ev_build.secret_hits(data)
@@ -326,7 +339,13 @@ def pack(args):
             raise Refused("ref %s is team %s, outside affected_teams %s"
                           % (r.get("event_id"), team_of(r), ",".join(map(str, sorted(teams)))))
     actions = explicit + [b for b in batch if b not in explicit and team_of(b) in teams]
-    files = stage_files(c, actions, captures)
+    verbatim = set()
+    for ref in (_ids(args.verbatim) if args.verbatim else []):
+        r, where = c.led.resolve(ref)
+        if r is None or where != "ledger" or r not in actions or not (r.get("out") or {}).get("path"):
+            raise Refused("--verbatim %s is not a bound action record with an out/ file" % gate.clean(ref, 40))
+        verbatim.add(r["event_id"])
+    files = stage_files(c, actions, captures, frozenset(verbatim))
     stage = write_bundle(evdir, F, files)
     try:
         bound_ids = []
@@ -335,7 +354,7 @@ def pack(args):
                 bound_ids.append(r["event_id"])
         now = evlog.utc_now()
         binds = [{"kind": "bind", "finding": F, "claim": cl, "refs": bound_ids,
-                  "affected_teams": sorted(teams), "ts": now,
+                  "affected_teams": sorted(teams), "ts": now, "verbatim": sorted(verbatim),
                   "operator": evlog.sanitize(args.operator, 64) if args.operator else None}
                  for cl in sorted(claims)]
         res = evlog.append(binds, evdir=evdir, batch=True)
@@ -358,6 +377,8 @@ def pack(args):
           % (F, len(files), F, res.batch_id, ",".join(map(str, sorted(teams)))))
     for name, data, desc in files:
         print("  %s  %s" % (gate.clean(name, 80), gate.clean(desc, 120)))
+    for eid in sorted(verbatim):
+        print("FINDING-PACK: VERBATIM %s by operator flag" % eid)
     return res.batch_id
 
 
@@ -372,6 +393,8 @@ def main(argv=None):
     p.add_argument("--claim", action="append")
     p.add_argument("--refs", action="append")
     p.add_argument("--teams", default=None)
+    p.add_argument("--verbatim", action="append",
+                   help="action ids whose out/ file is bundled verbatim (default: masked for every file)")
     p.add_argument("--operator", default=os.environ.get("EV_OPERATOR") or os.environ.get("USER"))
     p.add_argument("--dir", default=os.environ.get("EV_DIR") or evlog.DEFAULT_EVDIR)
     try:
