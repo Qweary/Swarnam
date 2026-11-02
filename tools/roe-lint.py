@@ -887,25 +887,53 @@ def _join_continuations(text):
     return "".join(out)
 
 
+class _Seg(list):
+    """One simple command: the list holds its argv (quote-removed words the
+    command receives). `redirs` holds redirection target words, which the
+    command does not receive but which are still address-scanned and
+    rescanned. `prefixed` is True when a redirection precedes the first argv
+    word: the shell skips it to find the command word, so word position alone
+    cannot name the verb."""
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.redirs = []
+        self.prefixed = False
+
+    def all_words(self):
+        return list(self) + self.redirs
+
+
+class _Segs(list):
+    """The segments of one shell text; `comment` is True when a comment was
+    skipped anywhere in it."""
+    comment = False
+
+
 def _split_shell(text, add):
-    """Tokenize shell text into segments of quote-removed word values,
+    """Tokenize shell text into segments (_Seg) of quote-removed word values,
     reporting every expansion this shell would perform via add()."""
     text = _join_continuations(text)
-    segments, words, cur = [], [], None
+    segments, words, cur = _Segs(), _Seg(), None
+    redir_next = False
     i, n = 0, len(text)
 
     def end_word():
-        nonlocal cur
+        nonlocal cur, redir_next
         if cur is not None:
-            words.append(cur)
+            if redir_next:
+                words.redirs.append(cur)
+                redir_next = False
+            else:
+                words.append(cur)
             cur = None
 
     def end_seg():
-        nonlocal words
+        nonlocal words, redir_next
         end_word()
-        if words:
+        if words or words.redirs:
             segments.append(words)
-        words = []
+        words = _Seg()
+        redir_next = False
 
     while i < n:
         ch = text[i]
@@ -918,7 +946,14 @@ def _split_shell(text, add):
                 if j < 0:
                     add(_EXP_UNPARSEABLE); return segments
                 cur = (cur or "") + "\0"; i = j; continue
-            end_word(); i += 1
+            if cur is not None and cur.isdigit():
+                cur = None                  # an fd number glued to the operator
+            else:
+                end_word()
+            if not words:
+                words.prefixed = True       # the verb is not the first word
+            redir_next = True               # the next word is the target
+            i += 1
             while i < n and text[i] in "<>&|":
                 i += 1
             continue
@@ -930,6 +965,7 @@ def _split_shell(text, add):
         if ch in "\n;&|()":
             end_seg(); i += 1; continue
         if ch == "#" and cur is None:
+            segments.comment = True
             nl = text.find("\n", i)
             i = n if nl < 0 else nl
             continue
@@ -991,7 +1027,7 @@ def _addr_runs(text):
 def _segments_text(segments):
     """Quote-removed text of split segments: words joined by a space,
     segments by a newline, so no address can form across a boundary."""
-    return "\n".join(" ".join(seg) for seg in segments)
+    return "\n".join(" ".join(seg.all_words()) for seg in segments)
 
 
 def quote_removed_text(cmd):
@@ -1000,10 +1036,12 @@ def quote_removed_text(cmd):
     return _segments_text(_split_shell(cmd, lambda c: None))
 
 
-def _is_local_segment(words):
-    """The only rescan exemption: the segment's first word is a bare verb on
-    _LOCAL_ANYARG_VERBS (no wrapper, no assignment, no path)."""
-    return bool(words) and words[0] in _LOCAL_ANYARG_VERBS
+def _is_local_segment(seg):
+    """The only rescan exemption: the segment's first argv word is a bare verb
+    on _LOCAL_ANYARG_VERBS (no wrapper, no assignment, no path), and no
+    redirection precedes it (the shell skips a leading redirection, so
+    its target is never the verb)."""
+    return bool(seg) and seg[0] in _LOCAL_ANYARG_VERBS and not seg.prefixed
 
 
 def unresolved_expansions(cmd, _depth=0):
@@ -1040,7 +1078,7 @@ def unresolved_expansions(cmd, _depth=0):
     for seg in segments:
         if _is_local_segment(seg):
             continue
-        for word in seg:
+        for word in seg.all_words():
             if word == cmd:
                 continue
             for c in unresolved_expansions(word, _depth + 1):

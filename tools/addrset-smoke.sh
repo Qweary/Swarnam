@@ -311,6 +311,22 @@ C 'nmap -sV 192.0.2.20 # rescan'                   0   # control: comment withou
 C "nmap -sV 198.51.100.0/24 --exclude '198.51.100.0,198.51.100.1,198.51.100.50,198.51.100.255'" 0  # quoted exclusions are read
 C "nmap -sV 198.51.100.0/24 --exclude '198.51.100.0,198.51.100.1,198.51.100.255'" 1  # control: off-limits not excluded
 
+echo; echo "## LOCAL exemption: a leading redirection never names the verb"
+# The shell skips a redirection (and its target word) to find the command
+# word, so a redirection target named like a LOCAL verb must not claim the
+# exemption. Each arm PASSed before; each control is a LOCAL verb with the
+# same redirection AFTER it, which keeps the exemption.
+C ">grep ssh jumpbox 'nmap -sV \$T 192.0.2.20'"      2   # output redirection first
+C "nmap -sV 192.0.2.20 | grep '\$1' scan.out >grep"   0   # control: redirection after the verb
+C "&>cat ssh jumpbox 'nmap -sV \$T 192.0.2.20'"      2   # stdout+stderr redirection first
+C "nmap -sV 192.0.2.20 | grep '\$1' scan.out &>cat"   0   # control
+C "<<<grep ssh jumpbox 'nmap -sV \$T 192.0.2.20'"     2   # here-string first
+C "nmap -sV 192.0.2.20 | grep '\$1' <<<grep"          0   # control
+C ">grep bash -c 'nmap -sV \$T 192.0.2.20'"           2   # redirection first, shell -c string
+C "nmap -sV 192.0.2.20 | grep '\$1' scan.out 2>grep"  0   # control: fd redirection after the verb
+C "nmap -sV 192.0.2.20 | >out.txt grep '\$1' scan.out" 2   # a LOCAL verb behind a leading redirection is rescanned
+C "nmap -sV 192.0.2.20 | grep '\$1' scan.out >out.txt" 0   # control: the same redirection after the verb
+
 echo; echo "## USAGE arms (exit 3, with a verdict line)"
 R "--addr-set - with --command"                3 --profile-path "$PROF" --addr-set - --command "nmap 192.0.2.20"
 R "--addr-set with --profile"                  3 --profile-path "$PROF" --addr-set - --profile
