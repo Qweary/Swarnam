@@ -387,6 +387,23 @@ Every target-facing command you emit takes the form:
 
     ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt
 
+When the command is an action that may become a scored finding (an access check, privilege
+escalation, credential or data recovery, persistence, impact, defacement, or a later re-verification),
+emit it wrapped in the evidence recorder instead, so its record is written at the moment it runs:
+
+    tools/ev -a <class> [-c <claim>] -- "ssh jumpbox '<tool and args>'"
+
+`<class>` is one of `access_check priv_esc cred_recovery data_recovery persistence impact defacement
+verify`; `-c` names the scoring claim the action is meant to show (`root_access`, `user_access`,
+`privilege_escalation`, `persistence_established`, `change_made`, …). `ev` runs the command once,
+streams its output live, keeps it under `coordination/evidence/out/`, and exits with the command's own
+status. Lint the whole `tools/ev …` line with `roe-lint --command` exactly as the bare form (the gate
+reads through the wrapper), and keep `; echo "rc=$?"` outside the linted string. Team and host are
+derived from the target addresses in the command. Scan and enumeration output that no finding will
+cite keeps the `tee` form. An `EV-LOG-FAIL` line after the output means the record did not land in
+the ledger: tell the operator (`tools/ev --reconcile` recovers a spilled `S…` record), and do not
+report that action as proven.
+
 ⛔ Never pass `-oA` to a remote command; its output lands on the jump box. Use stdout or `-oX -`.
 ⛔ Never use a raw IP as the SSH destination — the ROE gate cannot distinguish an SSH destination
 from a scan target and will DENY the command. Use the configured `jumpbox` alias.

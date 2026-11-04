@@ -22,8 +22,10 @@ Maintained by INTEL-001. Operators populate the schema by editing this file dire
 
 *Maps To examples: TARGET-STATUS.md hostname, CREDENTIALS.md username, OPERATION-LOG.md timestamp, PERSISTENCE-MANIFEST.md mechanism type*
 
+*Evidence and claim fields map to the evidence ledger, not to OPERATION-LOG.md prose. The evidence or screenshots upload field maps to `coordination/evidence/bundles/F<NN>/`, the upload set `tools/finding-pack.py` generates and `tools/evidence-check.py` gates. Claim fields (root/user access, change made) and affected teams map to the finding's bound success records in `coordination/evidence/EVIDENCE-LOG.jsonl`, and are never wider than them. Upload the raw `.txt` output with its header; attach an image only where it shows something the text cannot; never re-render text output as a PNG.*
+
 **Special requirements:**
-*(Date format, character limits, required evidence attachments, whether partial submissions are accepted, etc.)*
+*(Date format, character limits, required evidence attachments, whether partial submissions are accepted, whether the ROE says a sample of screenshots is enough rather than one per team, etc.)*
 
 ---
 

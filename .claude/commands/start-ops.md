@@ -225,6 +225,25 @@ If the Form Schema is blank (file exists but not populated), prompt: "No scoring
 
 **Note:** Scoring reports can be requested at any time during the session by asking INTEL-001. Use "give me a scoring report" for a delta report (events since last submission) or "full engagement report" for all events from session start.
 
+### Step 3d: Initialize the Evidence Ledger
+
+`coordination/evidence/` follows the same split as `coordination/fleet/`: the README and
+`EVIDENCE-LOG.schema.json` are tracked and travel with the swarm; the ledger, `out/`, `img/`,
+`bundles/` and the key are git-ignored and stay on this laptop. Initialize it from the tracked
+schema before any target-facing action, and do not overwrite an existing ledger when resuming:
+
+```bash
+tools/ev --init; echo "rc=$?"     # creates out/ img/ bundles/ (0700) and .hmac-key (0600) if absent
+tools/ev --clock; echo "rc=$?"    # one record of the jump box's UTC clock, so any skew is known
+tools/ev --verify; echo "rc=$?"   # walks the chain; exit 1 names the first bad seq
+```
+
+Ask the operator whether a box map is loaded (an `evidence_box_map` key in `engagement-profile.yaml`,
+or `coordination/evidence/box-map.json`; shape in `coordination/evidence/README.md`). Without one,
+`ev` cannot derive team and host from target addresses, prints `EV-LOG-FAIL box-map-absent`, and no
+record it writes can prove a finding. If `--verify` fails, stop and tell the operator before any
+action is recorded on top of a broken chain.
+
 ### Step 4: Prepare Listener Infrastructure
 
 Brief the operator on listener setup. They will need listeners ready before payloads are deployed. Recommend:

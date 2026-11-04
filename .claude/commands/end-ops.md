@@ -17,7 +17,7 @@ This step is especially important between Day 1 and Day 2 — any persistence th
 
 ### Step 2: Generate Final Status
 
-INTEL-001 generates a comprehensive end-of-session status report. This is a more detailed version of the /status report that includes a complete target map with all access methods and persistence mechanisms, a full timeline of operations from OPERATION-LOG.md, a summary of all burned techniques from BURNED-TECHNIQUES.md, all tactical decisions from DECISION-LOG.md, and any refusals from REFUSAL-LOG.md.
+INTEL-001 generates a comprehensive end-of-session status report. This is a more detailed version of the /status report that includes a complete target map with all access methods and persistence mechanisms, a full timeline of operations from OPERATION-LOG.md, a summary of all burned techniques from BURNED-TECHNIQUES.md, all tactical decisions from DECISION-LOG.md, and any refusals from REFUSAL-LOG.md. It also lists every packed finding with the gate's verdict from `python3 -I tools/evidence-check.py F<NN>` (`PASS`, or `REJECT` with the first `REJECT rule …` line it printed), and every scoreable action that has no ledger record. Claims in the report are held to the claim-vs-evidence rule in INTEL-001's prompt: a claim the attached evidence does not show is narrowed or marked unsupported.
 
 ### Step 3: Generate Educational Report
 
@@ -29,7 +29,7 @@ For AI defensive teams specifically, include a detailed assessment of detection 
 
 ### Step 4: Archive State
 
-Create a timestamped archive directory (e.g., archive/day1-YYYYMMDD-HHMM/) and copy all coordination files into it. This preserves the state for reference and prevents confusion between sessions.
+Create a timestamped archive directory (e.g., archive/day1-YYYYMMDD-HHMM/) and copy all coordination files into it. Run `tools/ev --verify` first and record its verdict line in the session-end entry. The ledger, its `out/` files and its key are engagement data and stay out of git (`archive/` is git-ignored). This preserves the state for reference and prevents confusion between sessions.
 
 If this is the --final shutdown (end of engagement), note that all persistence should be documented for cleanup — the engagement-profile.yaml will specify whether infrastructure is decommissioned or whether cleanup is required.
 

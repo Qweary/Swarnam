@@ -11,7 +11,7 @@ When the operator invokes /status, INTEL-001 generates a concise situation repor
 
 ### Step 1: Read All Coordination Files
 
-Read TARGET-STATUS.md, PERSISTENCE-MANIFEST.md, BURNED-TECHNIQUES.md, and OPERATION-LOG.md to build the current operational picture.
+Read TARGET-STATUS.md, PERSISTENCE-MANIFEST.md, BURNED-TECHNIQUES.md, and OPERATION-LOG.md to build the current operational picture, and run `python3 -I tools/evidence-check.py F<NN>` for each packed finding in `coordination/evidence/bundles/`.
 
 ### Step 2: Generate SITREP
 
@@ -22,6 +22,8 @@ Operational Summary: One-line status — "X of Y targets owned, Z persistence me
 Immediate Attention: Any items requiring urgent operator action. This includes targets where access has been lost since last check, persistence mechanisms that have not been verified recently (more than 1 hour), burned techniques on high-value targets requiring /rotate, and unowned Tier 1 targets that should be prioritized.
 
 Access Map: A table showing all targets with their current status (unscanned/enumerated/accessed/owned/burned), access method, persistence count, and last verified time. This is drawn directly from TARGET-STATUS.md.
+
+Evidence State: For each finding packed under `coordination/evidence/bundles/`, the gate's verdict from `python3 -I tools/evidence-check.py F<NN>`: `PASS`, or `REJECT` with the first `REJECT rule …` line it printed. Report the gate's own last line, not a summary of it; a finding the gate was not run on is shown as `NOT CHECKED`, never as passing. List scoreable actions in OPERATION-LOG.md with no ledger record as `NO RECORD`. Do not report whether a screenshot exists: an image is evidence only when it is bound to a success record and shows the claim.
 
 Recent Activity: The last 5–10 entries from OPERATION-LOG.md, showing what has happened since the last /status check.
 

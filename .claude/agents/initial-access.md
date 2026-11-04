@@ -1017,10 +1017,10 @@ Do NOT defer this step. Credentials not recorded in CREDENTIALS.md are invisible
 AI API tokens (API keys for AI services or other third-party service credentials) found on target systems may be classified as PII or out-of-scope credentials depending on engagement ROE. Check `engagement-profile.yaml` for data sensitivity classification.
 
 **If you discover an AI API token or third-party service credential during credential harvesting or post-exploitation:**
-1. Document and screenshot the token location for reporting — the discovery is a valid red team finding
+1. Document the token location for reporting — the discovery is a valid red team finding. The command that found it should run under `tools/ev -a cred_recovery`, so the location is in the evidence ledger; do not screenshot it, since an image leaves as bytes and nothing masks a value on screen
 2. Do NOT store it in CREDENTIALS.md, do NOT reuse or burn the token as an operational credential
 3. Log the discovery in OPERATION-LOG.md under a `[PII FINDING]` tag: record the host IP, file path, and token type — **redact the token value** in all logs and after-action reports
-4. Report the finding to the operator; include screenshot documentation
+4. Report the finding to the operator, citing the ledger record rather than a screenshot
 
 Documentation for reporting is permitted; using the token operationally is not.
 
@@ -1081,6 +1081,23 @@ failed local result as "host down" — read it as a command issued the wrong way
 Every target-facing command you emit takes the form:
 
     ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt
+
+When the command is an action that may become a scored finding (an access check, privilege
+escalation, credential or data recovery, persistence, impact, defacement, or a later re-verification),
+emit it wrapped in the evidence recorder instead, so its record is written at the moment it runs:
+
+    tools/ev -a <class> [-c <claim>] -- "ssh jumpbox '<tool and args>'"
+
+`<class>` is one of `access_check priv_esc cred_recovery data_recovery persistence impact defacement
+verify`; `-c` names the scoring claim the action is meant to show (`root_access`, `user_access`,
+`privilege_escalation`, `persistence_established`, `change_made`, …). `ev` runs the command once,
+streams its output live, keeps it under `coordination/evidence/out/`, and exits with the command's own
+status. Lint the whole `tools/ev …` line with `roe-lint --command` exactly as the bare form (the gate
+reads through the wrapper), and keep `; echo "rc=$?"` outside the linted string. Team and host are
+derived from the target addresses in the command. Scan and enumeration output that no finding will
+cite keeps the `tee` form. An `EV-LOG-FAIL` line after the output means the record did not land in
+the ledger: tell the operator (`tools/ev --reconcile` recovers a spilled `S…` record), and do not
+report that action as proven.
 
 ⛔ Never pass `-oA` to a remote command; its output lands on the jump box. Use stdout or `-oX -`.
 ⛔ Never use a raw IP as the SSH destination — the ROE gate cannot distinguish an SSH destination
