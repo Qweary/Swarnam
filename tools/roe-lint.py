@@ -30,6 +30,31 @@ not restored.
 
 FAIL CLOSED. Absence of a result is not a pass.
 
+REACH. This gate reads the target literals written in the command text, and
+the contents of an --excludefile. Anything else that supplies a target is
+outside its reach, and a command whose text shows an in-scope literal can
+still reach such a target and PASS. Examples, not a complete list:
+  - targets from stdin, a file, a list a program computes, or a
+    random-target option;
+  - name resolution: a single-label name is not read (a dotted name FAILs);
+  - code the gate does not read: scripts, and tool configuration files;
+  - targets a tool follows or discovers at run time: redirects, crawls.
+The -iL refusal matches `-iL` followed by a space or `=`; a glued form
+(`-iL<file>`) is not refused.
+A network egress allowlist on the jumpbox, generated from the profile
+(planned, not built), would control only traffic the JUMPBOX originates. Two
+classes are held by nothing except operator practice and oversight, now and
+after that allowlist exists:
+  (a) traffic a command starts on a target host: ssh onward from a
+      compromised host, remote-exec payloads that run on the target, and
+      proxies or tunnels through a compromised host (including a loopback
+      proxy that forwards onto a pivot);
+  (b) the action class on recon-only ranges when targets come from a file or
+      stdin: a network filter cannot tell a scan from an exploit.
+Within the text, coverage is the measured arm set in tools/addrset-smoke.sh
+and tools/gate-smoke.sh, not a claim that every form is read. The gate is a
+pre-flight check that blocks literal out-of-scope and off-limits addresses.
+
 MODES (mutually exclusive)
   --profile            validate the profile is fit to authorize operations
   --command "<cmd>"    lint one candidate command (or, with no mode flag, pipe
@@ -204,29 +229,58 @@ def _scalar(s):
     return s
 
 
-def load_profile(path):
-    """Returns (data, error_string). Any failure is a FAIL, never a pass."""
-    if not os.path.exists(path):
-        return None, f"profile not found at {path}"
-    if not os.access(path, os.R_OK):
-        return None, f"profile not readable at {path}"
+PROFILE_MAX_BYTES = 1 << 20
+
+
+def _read_profile_text(path):
+    """(text, error). The profile is read ONCE, from a regular file, with a
+    non-blocking open and a bounded read: a FIFO or a device at the path
+    would otherwise hold the gate with no verdict."""
+    import stat
     try:
-        text = open(path, encoding="utf-8").read()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_CLOEXEC", 0))
     except OSError as e:
-        return None, f"cannot read profile: {e}"
+        return None, f"cannot read profile: {e.strerror or e}"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, f"profile at {path} is not a regular file"
+        raw = _read_bounded(fd, PROFILE_MAX_BYTES)
+    except OSError as e:
+        return None, f"cannot read profile: {e.strerror or e}"
+    finally:
+        os.close(fd)
+    if len(raw) > PROFILE_MAX_BYTES:
+        return None, f"profile at {path} exceeds {PROFILE_MAX_BYTES} bytes"
+    try:
+        return raw.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, f"profile at {path} is not UTF-8 text"
+
+
+def load_profile(path):
+    """Returns (data, text, error_string). Any failure is a FAIL, never a
+    pass. `text` is the one read of the file; nothing re-opens the path."""
+    if not os.path.exists(path):
+        return None, None, f"profile not found at {path}"
+    if not os.access(path, os.R_OK):
+        return None, None, f"profile not readable at {path}"
+    text, err = _read_profile_text(path)
+    if err:
+        return None, None, err
     try:
         import yaml
         data = yaml.safe_load(text)
     except ImportError:
         data = _load_yaml_minimal(text)
         if data is None:
-            return None, ("profile could not be parsed and PyYAML is not "
-                          "installed; install PyYAML or simplify the profile")
+            return None, None, ("profile could not be parsed and PyYAML is not "
+                                "installed; install PyYAML or simplify the profile")
     except Exception as e:
-        return None, f"profile is not valid YAML: {e}"
+        return None, None, f"profile is not valid YAML: {e}"
     if not isinstance(data, dict):
-        return None, "profile did not parse to a mapping"
-    return data, None
+        return None, None, "profile did not parse to a mapping"
+    return data, text, None
 
 
 # ─────────────────────────── derived deny floor ────────────────────────────
@@ -348,15 +402,18 @@ class _DeclaredNet(ipaddress.IPv4Network):
 
 
 _OOS_FIELD = "scope.out_of_scope"
+_OOS_WORD_RE = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?")
 
 
 def out_of_scope_networks(raw):
     """The addresses an operator wrote into scope.out_of_scope, as networks.
 
     Returns (networks, problems, descriptive_count). Every word of an entry is
-    read by the same address-word rules the command mode uses. A word holding
-    an address spelling that is not one whole canonical dotted quad (with an
-    optional prefix) is a problem: the exclusion was declared, and the gate
+    read by the same address-word rules the command mode uses. After prose
+    punctuation is stripped, a word holding any address must be exactly one
+    canonical dotted quad with an optional /prefix, and an entry holding an
+    address must hold no other word with a digit in it; anything else is a
+    problem: the exclusion was declared, and the gate
     cannot honour what it cannot read. An entry that holds no address at all
     is descriptive; it is counted so --profile can say it is not enforced
     here."""
@@ -381,7 +438,18 @@ def out_of_scope_networks(raw):
                                 f"excluded address as one whole canonical dotted quad")
                 found += 1
                 continue
-            for m in IP_RE.finditer(core):
+            hits = list(IP_RE.finditer(core))
+            if hits and not _OOS_WORD_RE.fullmatch(core):
+                # Anything else that holds an address (a netmask after a
+                # slash, a pair, a range) would be read as some other set
+                # than the operator wrote: refuse rather than narrow.
+                problems.append(f"{_OOS_FIELD} entry {entry[:80]!r} holds {core[:40]!r}, "
+                                f"which is not exactly one dotted quad with an optional "
+                                f"/prefix; write each excluded address or network as "
+                                f"its own word")
+                found += 1
+                continue
+            for m in hits:
                 text = m.group(0)
                 try:
                     n = _DeclaredNet(text, strict=False)
@@ -393,6 +461,16 @@ def out_of_scope_networks(raw):
                 n.field = _OOS_FIELD
                 nets.append(n)
                 found += 1
+        # Entry level: an entry that holds an address holds exactly that one
+        # address word and no other numeric token. A bare /len, a mask, a
+        # second quad (a range or a pair written with spaces) or any number
+        # beside it would make the entry mean some other set than the one
+        # address read here, so it is refused rather than narrowed.
+        if found and sum(any(ch.isdigit() for ch in w) for w in entry.split()) != 1:
+            problems.append(f"{_OOS_FIELD} entry {entry[:80]!r} holds an address beside "
+                            f"another numeric token; write exactly one address or "
+                            f"network (a dotted quad with an optional /prefix) per "
+                            f"entry, and no other number")
         if not found:
             descriptive += 1
     return nets, problems, descriptive
@@ -495,11 +573,11 @@ def evaluate_host(net, ranges, floor, off_limits):
 
 # ───────────────────────────── address-set mode ────────────────────────────
 
-def _read_bounded(fd):
-    """Read at most ADDR_SET_MAX_BYTES + 1 bytes from fd, looping to EOF."""
+def _read_bounded(fd, cap=ADDR_SET_MAX_BYTES):
+    """Read at most cap + 1 bytes from fd, looping to EOF."""
     chunks, total = [], 0
-    while total <= ADDR_SET_MAX_BYTES:
-        b = os.read(fd, ADDR_SET_MAX_BYTES + 1 - total)
+    while total <= cap:
+        b = os.read(fd, cap + 1 - total)
         if not b:
             break
         chunks.append(b)
@@ -511,14 +589,16 @@ def read_addr_set(source):
     """Read and strictly parse an address set. Returns (addrs, problems).
 
     `source` is a path or "-" for stdin. A path is opened with O_NOFOLLOW and
-    must be a regular file. No line is ever echoed raw: problems quote
+    O_NONBLOCK and must be a regular file. No line is ever echoed raw: problems quote
     a capped repr, because the set's contents are derived from C2-server data."""
     try:
         if source == "-":
             raw = _read_bounded(sys.stdin.buffer.fileno())
         else:
-            fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                         | getattr(os, "O_CLOEXEC", 0))
+            # O_NONBLOCK: a FIFO or device must not hold the gate open before
+            # the type check below can refuse it.
+            fd = os.open(source, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                         | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
             try:
                 import stat
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -633,6 +713,10 @@ HOSTNAME_IGNORE = re.compile(
 # here, so an out-of-scope literal is still DENIED and the derived floor still
 # bites. The capture group is the URL-list path, echoed into the NOTE.
 _GOWITNESS_FILEFORM = ("gowitness", "scan", "file")
+# The gowitness subcommands whose targets are literals in the command text
+# (`scan single --url <url>`, `scan cidr --cidr <cidr>`). A closed allowlist:
+# any other form, or an option placed before the subcommand, is FAIL (3g).
+_GOWITNESS_LITERAL_FORMS = frozenset({("scan", "single"), ("scan", "cidr")})
 
 
 def gowitness_fileform(cmd):
@@ -1726,20 +1810,23 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
                     f"file would NOT be denied here — this clearance is delegated, "
                     f"not verified.")
 
-    # 3g. the same form anywhere else (behind a wrapper or a hop, or beside
-    #     another command) was not delegated above, and its targets are still
-    #     in a file this gate does not read: FAIL, never a silent pass on some
-    #     other literal in the text.
+    # 3g. any OTHER leaf that runs the screenshot tool: its subcommand must be
+    #     one whose targets this gate reads as literals in the command text
+    #     (_GOWITNESS_LITERAL_FORMS, a closed allowlist). Any other spelling,
+    #     including an option between the verb and its subcommand, is FAIL.
     if urlfile is None:
         for leaf in leaf_segments(cmd):
+            if leaf.local:
+                continue                  # a LOCAL verb runs no program
             ws = leaf.argv
             if any(ws[k] is not None and os.path.basename(ws[k]) == _GOWITNESS_FILEFORM[0]
-                   and tuple(ws[k + 1:k + 3]) == _GOWITNESS_FILEFORM[1:]
+                   and tuple(ws[k + 1:k + 3]) not in _GOWITNESS_LITERAL_FORMS
                    for k in range(len(ws))):
-                msgs.append("FAIL  the file-driven screenshot form is cleared only as "
-                            "the whole command `gowitness scan file -f <path>`; here "
-                            "it runs inside another command, and its targets are in "
-                            "a file this gate does not read")
+                msgs.append("FAIL  the screenshot tool is cleared only as `gowitness "
+                            + " | ".join(" ".join(f) for f in sorted(_GOWITNESS_LITERAL_FORMS))
+                            + "` with the subcommand right after the verb, or as the "
+                            "whole command `gowitness scan file -f <path>`; any other "
+                            "form may take targets this gate does not read")
                 bump(VERDICT_FAIL)
                 break
 
@@ -1761,12 +1848,13 @@ def lint_command(cmd, ranges, floor, locals_, off_limits, forbid_wildcards,
 
 # ──────────────────────────── profile validation ───────────────────────────
 
-def validate_profile(data, path):
-    """Fail-closed fitness check. Returns (verdict, [messages])."""
+def validate_profile(data, raw):
+    """Fail-closed fitness check over the parsed profile and the text it was
+    parsed from (load_profile's single read). Returns (verdict, [messages])."""
     msgs = []
     bad = False
 
-    raw = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    raw = raw or ""
     n_fill = raw.count("FILL_IN")
     if n_fill:
         lines = [str(i) for i, l in enumerate(raw.splitlines(), 1) if "FILL_IN" in l]
@@ -1913,7 +2001,7 @@ def main(argv=None):
     p.add_argument("--quiet", action="store_true", help="verdict line only")
     a = p.parse_args(argv)
 
-    data, err = load_profile(a.profile_path)
+    data, ptext, err = load_profile(a.profile_path)
     if err:
         # The detail may span lines (a YAML parser's excerpt); it goes out
         # BEFORE the verdict, and finish() collapses the reason to one line.
@@ -1922,7 +2010,7 @@ def main(argv=None):
         finish(VERDICT_FAIL, err)
 
     if a.profile:
-        verdict, msgs = validate_profile(data, a.profile_path)
+        verdict, msgs = validate_profile(data, ptext)
         _emit_msgs(msgs, a.quiet)
         if verdict == VERDICT_PASS:
             finish(VERDICT_PASS, "profile is fit to authorize operations")
@@ -1931,7 +2019,7 @@ def main(argv=None):
 
     if a.addr_set is not None:
         # the whole profile must be fit before any set is evaluated.
-        pv, pmsgs = validate_profile(data, a.profile_path)
+        pv, pmsgs = validate_profile(data, ptext)
         if pv != VERDICT_PASS:
             _emit_msgs([m for m in pmsgs if m.startswith("FAIL")], a.quiet)
             finish(VERDICT_FAIL, "profile is NOT fit — no address set is "

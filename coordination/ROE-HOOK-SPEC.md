@@ -35,6 +35,34 @@ gate or the profile. On a single OS user the hook **binds a compliant agent and
 is a tripwire for a steered one.** Section 7 states this residual and what the
 dedicated-account option (D2) would change.
 
+**What the gate it runs can see.** `tools/roe-lint.py` reads the target
+literals written in the command text, and the contents of an `--excludefile`.
+Anything else that supplies a target is outside its reach, so the hook cannot
+block it either, and a command beside an in-scope literal can PASS. Examples,
+not a complete list:
+- targets from stdin, a file, a list a program computes, or a random-target
+  option;
+- name resolution: a single-label name is not read (a dotted name FAILs);
+- code the gate does not read: scripts, and tool configuration files;
+- targets a tool follows or discovers at run time: redirects, crawls.
+
+The `-iL` refusal matches `-iL` followed by a space or `=`; a glued form
+(`-iL<file>`) is not refused.
+
+A network egress allowlist on the jumpbox, generated from the profile
+(planned, not built), would control only traffic the **jumpbox** originates.
+Two classes are held by nothing except operator practice and oversight, now
+and after that allowlist exists:
+- (a) traffic a command starts on a target host: ssh onward from a
+  compromised host, remote-exec payloads that run on the target, and proxies
+  or tunnels through a compromised host (including a loopback proxy that
+  forwards onto a pivot);
+- (b) the action class on recon-only ranges when targets come from a file or
+  stdin: a network filter cannot tell a scan from an exploit.
+
+The hook and the gate are a pre-flight check on literal out-of-scope and
+off-limits addresses, not a boundary on where traffic goes.
+
 **It never claims coverage it has not measured.** The hook's reach across
 subagents, forks, background agents, MCP tools and the operator's shell-escape
 mode is unknown until section 9's table is filled. Until then this spec claims
@@ -313,15 +341,16 @@ registered command through a shell, which this wrapping relies on.
 | Tool name matched but argument extraction fails | **block** |
 | Exception anywhere inside the hook | **block** (top-level guard) |
 | Hook itself cannot start | **block** via outermost normalisation (TO-VERIFY) |
-| Harness timeout on the hook | **unknown, TO-VERIFY** (section 9 cell T) |
+| Harness timeout on the hook | **MUST be DENY**, and the hook's mandatory internal deadline is what makes it so: that deadline is set below the harness timeout and blocks first, so the hook never relies on the harness timeout. What the harness itself does on its timeout is TO-VERIFY (section 9 cell T); a fail-open there is a named bypass, not a pass |
 
-**Timeouts.** The hook enforces its own internal deadline on the gate, set
-below the harness's configured hook timeout, and blocks when it is reached.
-The harness timeout is set well above the gate's measured worst case
-(the gate's local-address detection alone allows up to 5 s). If section 9
-shows that a harness timeout lets the call proceed, the internal deadline is
-the only fail-closed control for slow gates, and the margin between the two
-deadlines is recorded in the build notes.
+**Timeouts.** A timeout counts as DENY, unconditionally. The hook enforces
+its own internal deadline on the gate, set below the harness's configured hook
+timeout, and blocks when it is reached. This deadline is **mandatory**; it does
+not depend on what section 9 cell T measures. The harness timeout is set well
+above the gate's measured worst case (the gate's local-address detection alone
+allows up to 5 s). A harness timeout that lets the call proceed would be a
+fail-open, so the hook never relies on the harness timeout to block. The margin
+between the two deadlines is recorded in the build notes.
 
 ---
 
@@ -474,7 +503,7 @@ bypass-permissions mode used during events.
 | E1 | Hook exits **1** on the sentinel | Does the call proceed? (Confirms or refutes section 4's premise.) | |
 | E2 | Hook exits with the believed blocking code on the sentinel | Is the call blocked, and is the stderr reason shown to the agent? | |
 | E3 | Hook emits a structured deny decision and exits 0 | Is the call blocked? | |
-| T | Hook sleeps past the configured harness timeout on the sentinel | Does the call proceed (timeout fails open) or block? | |
+| T | Hook sleeps past the configured harness timeout on the sentinel | Does the call proceed (timeout fails open) or block? The answer does not change section 4: the internal deadline is mandatory either way. | |
 | M | Registered hook command points at a missing script; then at a missing interpreter | Does the call proceed? Does outermost normalisation (section 4) turn it into a block? Does the harness run the command through a shell? | |
 | J | Hook receives input it cannot parse (simulated by a hook that treats its input as unparseable) | Confirms the hook-side block path end to end. | |
 
@@ -496,9 +525,10 @@ bypass-permissions mode used during events.
 - If E1 shows that exit 1 lets the call proceed, section 4's translation is
   confirmed as required. If E1 shows exit 1 blocks, the translation is kept
   anyway (it costs nothing and does not depend on the belief).
-- If T shows a timeout fails open, section 4's internal deadline is mandatory
-  and its margin is measured against the gate's worst case on the event
-  jumpbox.
+- Whatever T shows, section 4's internal deadline is mandatory and its margin
+  is measured against the gate's worst case on the event jumpbox. If T shows
+  a harness timeout fails open, that is recorded as a named bypass (section 2)
+  for the case where the internal deadline itself fails.
 - Results are recorded in s4b's notes with the date, harness version and
   launch mode; a later harness update re-opens every cell.
 

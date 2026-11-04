@@ -39,3 +39,7 @@ coordination/wordlists/*.txt
 # Each coordination directory keeps tracked *.template copies.
 **/coordination/CREDENTIAL*
 !**/coordination/CREDENTIAL*.template
+
+# Training analysis output is a private-only data class: it is derived from
+# engagement data and is kept in the private repo, never published here.
+/training/analysis/

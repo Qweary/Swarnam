@@ -49,8 +49,18 @@ scope:
     - "Any system not within the declared target ranges"
     - "The operator's own jumpbox"
     - "Internet-connected infrastructure outside the engagement network"
-    # - "Scoring engine at 203.0.113.1"     # Example: specific exclusion
+    # - "Scoring engine (address in off_limits_addresses)"  # Example: specific exclusion
     # - "Competition management systems"   # Example: category exclusion
+    # Put an excluded address in roe_constraints.off_limits_addresses below,
+    # not in this prose list. roe-lint enforces an address written here only
+    # when its entry holds exactly one address, as a dotted quad with an
+    # optional /prefix, and no other word with a digit in it. An entry that
+    # pairs an address with a mask, a range, a second address, a port, a
+    # separate /prefix or another number makes the profile FAIL. A short
+    # number with no dots is not read as an address at all, and the words
+    # around the address are not read: a digit-free phrase such as "and
+    # upward" neither widens nor narrows the entry. Excluded addresses
+    # belong in off_limits_addresses.
 
   # Rules of Engagement constraints. Agents check these at session start
   # and enforce them as hard rules throughout the engagement.
