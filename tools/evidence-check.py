@@ -84,7 +84,7 @@ HEADER_END = b"# --- output begins"
 SUBMIT_BEGIN = "<!-- ev-fields:begin -->"
 SUBMIT_END = "<!-- ev-fields:end -->"
 SUBMIT_KEYS = frozenset(["finding", "bind_batch", "affected_teams"]) | evlog.CLAIMS
-REL_RE = re.compile(r"^(out|img)/([^/\x00]+)$")
+REL_RE = re.compile(r"^(out|img)/([^/\x00-\x1f\x7f]+)\Z")
 CRED_REF_RE = ev_build.CRED_TOKEN_RE        # the masker's exact pointer grammar
 PROFILE_PATH = os.environ.get("EV_PROFILE") or os.path.join(HERE, os.pardir, "engagement-profile.yaml")
 
@@ -94,7 +94,7 @@ PROFILE_PATH = os.environ.get("EV_PROFILE") or os.path.join(HERE, os.pardir, "en
 MASK_ALLOW = re.compile(
     rb"^(?:\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d{1,5})?(?:/\d{1,2})?"
     rb"|\[[+\-*!]\]|\(Pwn3d!\)"
-    rb"|SMB|SSH|WINRM|LDAP|MSSQL|RDP|WMI|FTP|VNC|HTTP|HTTPS)$")
+    rb"|SMB|SSH|WINRM|LDAP|MSSQL|RDP|WMI|FTP|VNC|HTTP|HTTPS)\Z")
 MASK_NOTE = (b"# ev-v1 bundle derivative (the default for every out/ file): each output token that is "
              b"not an IPv4 address, ip:port, status glyph or protocol name is replaced by <MASKED>\n")
 
@@ -217,20 +217,20 @@ _TDESC = r"(?:t\d{1,4}\.\d{1,3}|\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?|-)=(?:t\d{1
 # writes. A key with no grammar, or a value outside its key's grammar, leaves as <MASKED>
 # (the line itself stays, so attest line numbers still hold). `cmd` is re-rendered.
 HEADER_GRAMMAR = {
-    "schema": re.compile(r"^%s$" % re.escape(evlog.SCHEMA)),
+    "schema": re.compile(r"^%s\Z" % re.escape(evlog.SCHEMA)),
     "batch_id": evlog.BATCH_ID_RE,
-    "event_ids": re.compile(r"^%s$" % _ID_LIST),
-    "seq": re.compile(r"^(?:\d+-\d+|provisional \(spilled; seq at reconcile\))$"),
-    "ts_start": re.compile(r"^(?:%s)?$" % _UTC),
-    "ts_end": re.compile(r"^(?:%s)?$" % _UTC),
-    "operator": re.compile(r"^(?:[A-Za-z0-9._-]{1,32})?$"),
-    "agent": re.compile(r"^(?:[A-Za-z0-9._-]{1,32})?$"),
-    "action_class": re.compile(r"^(?:%s)$" % "|".join(sorted(evlog.ACTION_CLASSES))),
-    "targets": re.compile(r"^(?:-|%s(?: %s)*)$" % (_TDESC, _TDESC)),
-    "rc": re.compile(r"^(?:-?\d{1,5}|None|null \(interrupted\))$"),
-    "parser": re.compile(r"^(?:[a-z0-9][a-z0-9-]{0,39}@[0-9]{1,4}|none \(result unknown unless attested\))$"),
-    "cmd_masked": re.compile(r"^(?:true|false)$"),
-    "log_faults": re.compile(r"^(?:-|[a-z0-9][a-z0-9_:.-]{0,63}(?:,[a-z0-9][a-z0-9_:.-]{0,63})*)$"),
+    "event_ids": re.compile(r"^%s\Z" % _ID_LIST),
+    "seq": re.compile(r"^(?:\d+-\d+|provisional \(spilled; seq at reconcile\))\Z"),
+    "ts_start": re.compile(r"^(?:%s)?\Z" % _UTC),
+    "ts_end": re.compile(r"^(?:%s)?\Z" % _UTC),
+    "operator": re.compile(r"^(?:[A-Za-z0-9._-]{1,32})?\Z"),
+    "agent": re.compile(r"^(?:[A-Za-z0-9._-]{1,32})?\Z"),
+    "action_class": re.compile(r"^(?:%s)\Z" % "|".join(sorted(evlog.ACTION_CLASSES))),
+    "targets": re.compile(r"^(?:-|%s(?: %s)*)\Z" % (_TDESC, _TDESC)),
+    "rc": re.compile(r"^(?:-?\d{1,5}|None|null \(interrupted\))\Z"),
+    "parser": re.compile(r"^(?:[a-z0-9][a-z0-9-]{0,39}@[0-9]{1,4}|none \(result unknown unless attested\))\Z"),
+    "cmd_masked": re.compile(r"^(?:true|false)\Z"),
+    "log_faults": re.compile(r"^(?:-|[a-z0-9][a-z0-9_:.-]{0,63}(?:,[a-z0-9][a-z0-9_:.-]{0,63})*)\Z"),
 }   # the command line has no value grammar: outward_header re-renders it (render_outward)
 
 
@@ -335,7 +335,7 @@ def _mask_keep(tok):
 
 
 def phash_bits(v):
-    if not isinstance(v, str) or not re.match(r"^[0-9a-fA-F]{16}$", v):
+    if not isinstance(v, str) or not re.match(r"^[0-9a-fA-F]{16}\Z", v):
         return None
     return int(v, 16)
 
@@ -608,7 +608,7 @@ def parse_submit(text):
     for raw in body.splitlines():
         if not raw.strip():
             continue
-        m = re.match(r"^([a-z_]+): (.*)$", raw)
+        m = re.match(r"^([a-z_]+): (.*)\Z", raw)
         if not m or m.group(1) not in SUBMIT_KEYS or m.group(1) in fields:
             raise InputError("submit.md: unparseable, unknown or repeated field line")
         fields[m.group(1)] = m.group(2).strip()
@@ -617,9 +617,12 @@ def parse_submit(text):
     for c in evlog.CLAIMS:
         if fields[c] not in ("yes", "no"):
             raise InputError("submit.md: claim field %s is not yes/no" % c)
-    if not re.match(r"^\d{1,3}(, \d{1,3})*$", fields["affected_teams"]):
+    if not re.match(r"^\d{1,3}(, \d{1,3})*\Z", fields["affected_teams"]):
         raise InputError("submit.md: affected_teams unparseable")
-    teams = [int(x) for x in fields["affected_teams"].split(", ")]
+    try:
+        teams = [int(x) for x in fields["affected_teams"].split(", ")]
+    except ValueError:
+        raise InputError("submit.md: affected_teams unparseable")
     if len(set(teams)) != len(teams):
         raise InputError("submit.md: affected_teams repeats a team")
     return {"finding": fields["finding"], "bind_batch": fields["bind_batch"],
@@ -959,7 +962,7 @@ class Gate(object):
         h = (u.hostname or "").lower()
         if h != (st.get("addr") or "").lower():
             same = False
-            if self.bmap is not None and re.match(r"^\d{1,3}(\.\d{1,3}){3}$", h):
+            if self.bmap is not None and re.match(r"^\d{1,3}(\.\d{1,3}){3}\Z", h):
                 try:
                     t, hn, _ = ev_build.resolve_addr(h, self.bmap)
                 except ValueError:

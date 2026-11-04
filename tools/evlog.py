@@ -112,14 +112,14 @@ CHAIN_FIELDS = frozenset(["seq", "prev", "event_id", "unchained",
 # batch_id: theirs names the adapter's batch, not a ledger batch, and nothing groups by it.
 _CALLER_BATCH_KINDS = frozenset(["c2_intent", "c2_submit"])
 
-UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$")
+UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z\Z")
 _CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-EVENT_ID_RE = re.compile(r"^E(\d{6,})-\d{8}T\d{6}Z$")
-PROV_ID_RE = re.compile(r"^S[0-9A-HJKMNP-TV-Z]{26}$")
-BATCH_ID_RE = re.compile(r"^B(\d{6,}-\d{8}T\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})$")
-FINDING_RE = re.compile(r"^F\d{2,3}$")
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-LINES_RE = re.compile(r"^(\d+)-(\d+)$")
+EVENT_ID_RE = re.compile(r"^E(\d{6,})-\d{8}T\d{6}Z\Z")
+PROV_ID_RE = re.compile(r"^S[0-9A-HJKMNP-TV-Z]{26}\Z")
+BATCH_ID_RE = re.compile(r"^B(\d{6,}-\d{8}T\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})\Z")
+FINDING_RE = re.compile(r"^F\d{2,3}\Z")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
+LINES_RE = re.compile(r"^(\d+)-(\d+)\Z")
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -350,7 +350,7 @@ _is_hex_or_null = lambda v: v is None or (isinstance(v, str) and bool(HEX64_RE.m
 LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}\Z")          # agent / operator / host / source labels
 _TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_:.-]{0,63}\Z")    # fault and reason tokens the code mints
 _PARSER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}@[0-9]{1,4}\Z")
-_TEXT_RE = re.compile(r"^[^\x00-\x1f\x7f-\x9f\u2028\u2029]*$")
+_TEXT_RE = re.compile(r"^[^\x00-\x1f\x7f-\x9f\u2028\u2029]*\Z")
 _is_label = lambda v: isinstance(v, str) and bool(LABEL_RE.match(v))
 _is_label_or_null = lambda v: v is None or _is_label(v)
 _is_bool = lambda v: isinstance(v, bool)
@@ -375,7 +375,7 @@ def _is_addr_or_net(v):
 
 
 _TARGET_KEYS = {"team": _is_team, "host": _is_label_or_null, "ip_ref": lambda v: v is None or (
-    isinstance(v, str) and bool(re.match(r"^t[0-9]{1,4}\.[0-9]{1,3}$", v))), "addr": _is_addr_or_net,
+    isinstance(v, str) and bool(re.match(r"^t[0-9]{1,4}\.[0-9]{1,3}\Z", v))), "addr": _is_addr_or_net,
     "service": _is_label_or_null}
 
 
@@ -388,7 +388,7 @@ def _check_target(v):
     return isinstance(v, dict) and "team" in v and _closed(v, _TARGET_KEYS)
 
 
-_OUT_KEYS = {"path": lambda v: isinstance(v, str) and bool(re.match(r"^out/[^/\x00]+$", v)),
+_OUT_KEYS = {"path": lambda v: isinstance(v, str) and bool(re.match(r"^out/[^/\x00-\x1f\x7f]+\Z", v)),
              "sha256": _is_hex_or_null, "bytes": _is_int,
              "lines": lambda v: v is None or (isinstance(v, str) and bool(LINES_RE.match(v))),
              "excerpt_hmac": _is_hex_or_null, "contains_secrets": _is_bool, "cmd_masked": _is_bool,
@@ -409,9 +409,9 @@ def _check_c2(v):
 
 
 _IMG_KEYS = {
-    "path": lambda v: isinstance(v, str) and bool(re.match(r"^img/[^/\x00]+$", v)),
+    "path": lambda v: isinstance(v, str) and bool(re.match(r"^img/[^/\x00-\x1f\x7f]+\Z", v)),
     "sha256": _is_hex_or_null, "bytes": _is_int,
-    "phash": lambda v: v is None or (isinstance(v, str) and bool(re.match(r"^[0-9a-f]{16}$", v))),
+    "phash": lambda v: v is None or (isinstance(v, str) and bool(re.match(r"^[0-9a-f]{16}\Z", v))),
     "mode": lambda v: v in IMG_MODES, "shows": lambda v: v in IMG_SHOWS,
     "session_ref": lambda v: v is None or is_ref_id(v),
     "url": lambda v: v is None or (isinstance(v, str) and len(v) <= 512 and bool(re.match(r"^\S+\Z", v))),
@@ -420,7 +420,7 @@ _IMG_KEYS = {
     "source_mtime_utc": _is_utc_or_null, "render": _is_bool,
     "render_of": lambda v: v is None or is_ref_id(v),
 }
-_BASIS_KEYS = {"out": lambda v: isinstance(v, str) and bool(re.match(r"^out/[^/\x00]+$", v)),
+_BASIS_KEYS = {"out": lambda v: isinstance(v, str) and bool(re.match(r"^out/[^/\x00-\x1f\x7f]+\Z", v)),
                "lines": lambda v: isinstance(v, str) and bool(LINES_RE.match(v)),
                "excerpt_hmac": lambda v: v is not None and _is_hex_or_null(v)}
 _is_batch_id = lambda v: isinstance(v, str) and bool(BATCH_ID_RE.match(v))

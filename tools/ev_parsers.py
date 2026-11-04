@@ -119,7 +119,7 @@ class NxcAuth(Parser):
     PROTOS = frozenset(["smb", "winrm", "ssh", "ldap", "mssql", "rdp", "wmi", "ftp", "vnc"])
     FRAME = re.compile(
         rb"^(?P<proto>[A-Z]{2,6}) {1,32}(?P<addr>\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}) {1,32}"
-        rb"(?P<port>\d{1,5}) {1,32}(?P<name>\S{1,64}) {1,32}\[(?P<st>[+\-*!])\] (?P<rest>.*)$")
+        rb"(?P<port>\d{1,5}) {1,32}(?P<name>\S{1,64}) {1,32}\[(?P<st>[+\-*!])\] (?P<rest>.*)\Z")
     MARKERS = re.compile(rb"\[[+\-]\]|Pwn3d!")
 
     def parse(self, argv, targets, output, rc, faults):

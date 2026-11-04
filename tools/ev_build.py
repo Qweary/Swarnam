@@ -75,8 +75,8 @@ SUSPECT_RE = re.compile(r"(?i)(pass|pwd|secret|token|cred|hash|apikey|api_key|ap
 SHORT_SUSPECT = frozenset(["-p", "-P", "-H", "-w", "-a", "-k"])
 USERINFO_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)([^/@:\s]+):([^/@\s]+)@")
 # impacket-style positional  [domain/]user:secret@host
-IMPACKET_RE = re.compile(r"^((?:[^/@:\s]+/)?[^/@:\s]+):([^@\s]+)@(\S+)$")
-IMPACKET_TOOLS_RE = re.compile(r"^(impacket-[a-z0-9-]+|[a-z0-9]+(exec|dump|ticket|users|spns|dacl|tgt|st)\.py|[a-z0-9-]+\.py)$")
+IMPACKET_RE = re.compile(r"^((?:[^/@:\s]+/)?[^/@:\s]+):([^@\s]+)@(\S+)\s*\Z")
+IMPACKET_TOOLS_RE = re.compile(r"^(impacket-[a-z0-9-]+|[a-z0-9]+(exec|dump|ticket|users|spns|dacl|tgt|st)\.py|[a-z0-9-]+\.py)\s*\Z")
 WRAPPERS = frozenset(["sudo", "proxychains", "proxychains4", "timeout", "env", "nohup", "stdbuf", "time"])
 SHELLS = frozenset(["bash", "sh", "zsh", "dash"])
 # flags whose value is a request body / data literal. Their content is
@@ -619,7 +619,7 @@ OUT_MASK = "<MASKED>"
 # Only the masker's exact pointer grammar survives; any other <CRED: text is an ordinary
 # word (masked). Provenance: mask_command refuses input that already holds the spelling.
 CRED_TOKEN_RE = re.compile(r"<CRED:(?:h:[0-9a-f]{8}|\?)>")
-_OUT_WORD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$")
+_OUT_WORD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}\Z")
 _OUT_PROTO = frozenset(["smb", "ssh", "winrm", "ldap", "ldaps", "mssql", "rdp", "wmi", "ftp", "vnc",
                         "http", "https", "nfs", "mysql", "postgres", "redis", "snmp", "telnet"])
 _OUT_PIECE = re.compile(r"(\x02\d+\x03|(?<![\d.])\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d{1,5})?(?:/\d{1,2})?(?![\d.])"
@@ -628,8 +628,8 @@ _OUT_SEPS = frozenset(["", "/", "@", ":", "//", "=", ",", "\\\\", "\\"])
 _OUT_IP_OR_REF = re.compile(r"\x02\d+\x03|(?<![\d.])\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![\d.])")
 
 
-_OUT_ADDR = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?(?:/(\d{1,2}))?$")
-_OUT_SCHEME = re.compile(r"^(?i:https?|smb|ldaps?|ftp|ssh|rdp|mssql|winrm)://$")
+_OUT_ADDR = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?(?:/(\d{1,2}))?\Z")
+_OUT_SCHEME = re.compile(r"^(?i:https?|smb|ldaps?|ftp|ssh|rdp|mssql|winrm)://\Z")
 
 
 def _out_addr_canonical(p):
@@ -661,16 +661,16 @@ def _out_fragment(tok, refs):
     out = []
     for n, p in enumerate(parts):
         if n % 2 == 1:
-            m = re.match(r"^\x02(\d+)\x03$", p)
+            m = re.match(r"^\x02(\d+)\x03\Z", p)
             if m:
                 out.append(refs[int(m.group(1))])
             elif _OUT_SCHEME.match(p):
                 out.append(p)
             else:
                 before, after = parts[n - 1], parts[n + 1] if n + 1 < len(parts) else ""
-                lead_ok = (n == 1 and (before in ("", "//", "\\\\") or re.match(r"^[^@]+@$", before or "-")))
+                lead_ok = (n == 1 and (before in ("", "//", "\\\\") or re.match(r"^[^@]+@\Z", before or "-")))
                 lead_ok = lead_ok or (n == 3 and before in ("", "@") and _OUT_SCHEME.match(parts[1]))
-                lead_ok = lead_ok or (n == 3 and re.match(r"^[^@/]+@$", before or "-") and _OUT_SCHEME.match(parts[1]))
+                lead_ok = lead_ok or (n == 3 and re.match(r"^[^@/]+@\Z", before or "-") and _OUT_SCHEME.match(parts[1]))
                 tail_ok = after == "" or after[0] in "/\\"
                 if lead_ok and tail_ok and _out_addr_canonical(p):
                     out.append(p)
@@ -724,11 +724,11 @@ WRAPPER_ARG_FLAGS = {
 # command-string position. An undeclared ssh option ends that: nothing after it recurses.
 SSH_ARG_LETTERS = frozenset("BbcDEeFIiJLlmOopQRSWw")
 SSH_BOOL_LETTERS = frozenset("46AaCfGgKkMNnqsTtVvXxYy")
-_OUT_SHORT1 = re.compile(r"^-[A-Za-z0-9]$")
+_OUT_SHORT1 = re.compile(r"^-[A-Za-z0-9]\Z")
 # A redirection's fd number is ONE ASCII digit. The tokenizer cannot tell `N >f` from `N>f`,
 # so a longer digit run before a redirect is an ordinary word (and masked), not an fd.
 _OUT_FD = re.compile(r"^[0-9]\Z")
-_OUT_LONG = re.compile(r"^--[a-z][a-z0-9-]{1,30}$")
+_OUT_LONG = re.compile(r"^--[a-z][a-z0-9-]{1,30}\Z")
 
 
 def _out_flag_ok(tool, t):
@@ -833,7 +833,7 @@ def render_outward(cmd_text, depth=0):
                     cmd_pos = True              # the remote command's own command word
                     prev_wrapper = None
                     tool = None
-        m = re.match(r"^\x02(\d+)\x03$", t)
+        m = re.match(r"^\x02(\d+)\x03\Z", t)
         if m:
             r = refs[int(m.group(1))]
             wrap_arg = False
@@ -857,7 +857,7 @@ def render_outward(cmd_text, depth=0):
                 r = OUT_MASK                    # undeclared wrapper option: the command position ends
                 cmd_pos = False
                 prev_wrapper = None
-        elif cmd_pos and prev_wrapper == "timeout" and re.match(r"^\d{1,5}[smh]?$", t):
+        elif cmd_pos and prev_wrapper == "timeout" and re.match(r"^\d{1,5}[smh]?\Z", t):
             r = t                               # timeout's duration; still at command position
         elif cmd_pos:
             base = os.path.basename(t)

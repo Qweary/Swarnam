@@ -63,7 +63,7 @@ import evlog          # noqa: E402
 import ev_build       # noqa: E402
 
 IMG_CAP = 50 * 1024 * 1024
-URL_RE = re.compile(r"^https?://[^\s/?#]+[^\s]*$")
+URL_RE = re.compile(r"^https?://[^\s/?#]+[^\s]*\Z")
 # an --auth URL must match ev_build.AUTH_URL_RE (the one copy; the gate re-applies it).
 AUTH_URL_RE = ev_build.AUTH_URL_RE
 
@@ -452,7 +452,7 @@ def main(argv=None):
             bmap, _ = ev_build.load_box_map(evdir, os.environ.get("EV_PROFILE") or
                                             os.path.join(evlog.HERE, os.pardir, "engagement-profile.yaml"))
             h = _url_host(url)
-            if h and re.match(r"^\d{1,3}(\.\d{1,3}){3}$", h):
+            if h and re.match(r"^\d{1,3}(\.\d{1,3}){3}\Z", h):
                 try:
                     team, host, _ = ev_build.resolve_addr(h, bmap)
                 except ValueError:

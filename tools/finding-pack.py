@@ -93,9 +93,12 @@ def _ids(values):
 def _teams(value):
     if value is None:
         return None
-    if not re.match(r"^\d{1,3}(,\d{1,3})*$", value.replace(" ", "")):
+    if not re.match(r"^\d{1,3}(,\d{1,3})*\Z", value.replace(" ", "")):
         raise Refused("--teams must be a comma-separated list of team numbers")
-    return frozenset(int(x) for x in value.replace(" ", "").split(","))
+    try:
+        return frozenset(int(x) for x in value.replace(" ", "").split(","))
+    except ValueError:
+        raise Refused("--teams must be a comma-separated list of team numbers")
 
 
 def collect(c, refs):
