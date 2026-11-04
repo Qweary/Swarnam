@@ -323,9 +323,9 @@ C "env -S 'nmap -sV 192.0.2.20'"                   0   # control
 C "netexec smb 192.0.2.20 -u a -p b -x 'nmap \$T'" 2   # network tool's remote-execute option
 C "netexec smb 192.0.2.20 -u a -p b -x 'whoami'"   0   # control
 C "find . -name x -exec ssh jumpbox 'nmap -sV \$T 192.0.2.20' \;" 2  # ssh via the search verb's exec action
-C "find . -name x -exec ssh jumpbox 'nmap -sV 192.0.2.20' \;"     0  # control
+C "find . -name x -exec ssh jumpbox 'nmap -sV 192.0.2.20' \;"     0  # REACH LIMIT: rc 0 is not a clearance; find runs the hop once per match and can append its own words (the network allowlist owns this)
 C "printf x | xargs ssh jumpbox 'nmap -sV \$T 192.0.2.20'" 2  # ssh via the argument-builder verb
-C "printf x | xargs ssh jumpbox 'nmap -sV 192.0.2.20'"     0  # control
+C "printf x | xargs ssh jumpbox 'nmap -sV 192.0.2.20'"     0  # REACH LIMIT: rc 0 is not a clearance; xargs appends stdin to the remote command (the network allowlist owns this)
 C "tmux new-session -d 'nmap -sV \$T 192.0.2.20'"  2   # multiplexer new-session command
 C "tmux new-session -d 'nmap -sV 192.0.2.20'"      0   # control
 C "script -c 'nmap -sV \$T 192.0.2.20' /dev/null"  2   # session recorder -c
@@ -529,6 +529,179 @@ C 'snmpwalk -v2c -c public 192.0.2.20 HOST-RESOURCES-MIB::hrSWRunName > coordina
 C 'snmpwalk -v2c -c public 192.0.2.20 .1.3.6.1.2.1.25.4.2.1.2'          2   # control: the numeric OID
 C "netexec smb 192.0.2.20 -u 'DC01\$' -p '' -d CORP --ntds"              0   # NetBIOS domain
 C "netexec smb 192.0.2.20 -u 'DC01\$' -p '' -d corp.example --ntds"      2   # control: a dotted domain
+
+echo; echo "## out_of_scope: every address and network of an entry is read; --self never outranks it"
+oos_fx() { sed "s|^scope:\$|scope:\n  out_of_scope:\n    - \"$2\"|" "$PROF" >"$TMPD/$1.yaml"; }
+oos_fx oosnet "Scoring network 192.0.2.32/28"
+oos_fx oostwo "Scoring hosts 192.0.2.30 and 192.0.2.31"
+oos_fx oosmask "Scoring network 192.0.2.32/255.255.255.240"
+NARMS=$((NARMS+1)); printf '%-66s ' "precondition: entry fixtures differ from the fixture"
+if cmp -s "$PROF" "$TMPD/oosnet.yaml" || cmp -s "$PROF" "$TMPD/oostwo.yaml" || cmp -s "$PROF" "$TMPD/oosmask.yaml"; then echo "***FIXTURE NOT CHANGED***"; FAIL=$((FAIL+1)); else echo "PASS"; fi
+printf '192.0.2.40\n' >"$TMPD/oosnetset"
+R "--self an out_of_scope address beside an in-scope literal" 1 --profile-path "$TMPD/oos.yaml" \
+   --self 192.0.2.30 --command "nmap -sV 192.0.2.20 192.0.2.30"
+R "control: --self an unlisted address, same profile"          0 --profile-path "$TMPD/oos.yaml" \
+   --self 203.0.113.77 --command "nmap -sV 192.0.2.20 203.0.113.77"
+R "a host inside an out_of_scope network (not its first address)" 1 --profile-path "$TMPD/oosnet.yaml" --command "nmap -sV 192.0.2.40"
+R "--addr-set, a host inside an out_of_scope network"           1 --profile-path "$TMPD/oosnet.yaml" --addr-set "$TMPD/oosnetset"
+R "control: a host outside that network, same profile"          0 --profile-path "$TMPD/oosnet.yaml" --command "nmap -sV 192.0.2.20"
+R "control: --profile, the network written as /len"             0 --profile-path "$TMPD/oosnet.yaml" --profile
+# One address per entry (default-deny): an entry holding two addresses is a
+# profile problem, so every mode FAILs; two one-address entries are both read.
+R "--profile, one entry holding two addresses"                  2 --profile-path "$TMPD/oostwo.yaml" --profile
+R "--command, the second address of a two-address entry"        2 --profile-path "$TMPD/oostwo.yaml" --command "nmap -sV 192.0.2.31"
+R "--command, an address that entry does not name (unfit profile)" 2 --profile-path "$TMPD/oostwo.yaml" --command "nmap -sV 192.0.2.32"
+sed 's|^scope:$|scope:\n  out_of_scope:\n    - "Scoring host 192.0.2.30"\n    - "Scoring host 192.0.2.31"|' "$PROF" >"$TMPD/oostwoent.yaml"
+R "control: --profile, two entries with one address each"     0 --profile-path "$TMPD/oostwoent.yaml" --profile
+R "control: a host in the second entry DENYs"                 1 --profile-path "$TMPD/oostwoent.yaml" --command "nmap -sV 192.0.2.31"
+R "control: an address neither entry names PASSes"            0 --profile-path "$TMPD/oostwoent.yaml" --command "nmap -sV 192.0.2.32"
+
+echo; echo "## out_of_scope: a network in netmask notation is a problem, never two hosts"
+R "--profile, entry in quad/dotted-mask notation"               2 --profile-path "$TMPD/oosmask.yaml" --profile
+R "--command under that profile, a host inside the network"     2 --profile-path "$TMPD/oosmask.yaml" --command "nmap -sV 192.0.2.40"
+
+echo; echo "## --excludefile: a symlink, a device, bad UTF-8 or an over-cap file is FAIL, never a credit"
+# Beside one in-scope host, so a credited (or ignored) excludefile would PASS.
+printf '192.0.2.0\n' >"$TMPD/exgood"; ln -s "$TMPD/exgood" "$TMPD/exlink"
+printf '192.0.2.0\n\377\376\n' >"$TMPD/exbad8"; printf '192.0.2.0\n# n\303\266te\n' >"$TMPD/exutf8"
+python3 -c 'import sys; sys.stdout.write("#" * int(sys.argv[1]))' 65536 >"$TMPD/excap"
+python3 -c 'import sys; sys.stdout.write("#" * int(sys.argv[1]))' 65537 >"$TMPD/exover"
+R "excludefile is a symlink to a regular file"        2 --profile-path "$PROF" --command "nmap -sV 192.0.2.20 --excludefile $TMPD/exlink"
+R "control: the regular file it points at"            0 --profile-path "$PROF" --command "nmap -sV 192.0.2.20 --excludefile $TMPD/exgood"
+R "excludefile is a character device"                 2 --profile-path "$PROF" --command "nmap -sV 192.0.2.20 --excludefile /dev/null"
+R "excludefile holds bytes that are not UTF-8"        2 --profile-path "$PROF" --command "nmap -sV 192.0.2.20 --excludefile $TMPD/exbad8"
+R "control: the same file in valid UTF-8"             0 --profile-path "$PROF" --command "nmap -sV 192.0.2.20 --excludefile $TMPD/exutf8"
+R "excludefile one byte over the read cap"            2 --profile-path "$PROF" --command "nmap -sV 192.0.2.20 --excludefile $TMPD/exover"
+R "control: excludefile exactly at the read cap"      0 --profile-path "$PROF" --command "nmap -sV 192.0.2.20 --excludefile $TMPD/excap"
+
+echo; echo "## the file-driven screenshot form as the first command of a compound"
+C 'gowitness scan file -f urls.txt; nmap -sV 192.0.2.20'      2   # first leaf, an in-scope literal after it
+C 'gowitness scan file -f urls.txt && nmap -sV 192.0.2.20'    2   # ... joined by &&
+C 'nmap -sV 192.0.2.21; nmap -sV 192.0.2.20'                  0   # control: a scan in that position
+
+echo; echo "## integer spelling: the resolver threshold is exactly 2^24"
+C 'nmap -sV 192.0.2.20 16777216'                   2   # 2^24: read by the resolver as an address
+C 'nmap -sV 192.0.2.20 16777215'                   0   # control: one below the threshold
+
+echo; echo "## the screenshot tool with an option before or inside the file form is FAIL"
+C 'gowitness -q scan file -f urls.txt; nmap -sV 192.0.2.20'   2   # option between the verb and scan
+C 'gowitness scan -q file -f urls.txt; nmap -sV 192.0.2.20'   2   # option between scan and file
+C 'ssh 192.0.2.5 gowitness -q scan file -f urls.txt'          2   # behind a hop with an in-scope address
+C 'gowitness scan single --url http://192.0.2.20/'            0   # control: a form whose target is a literal
+python3 "$GATE" --profile-path "$PROF" --command 'gowitness scan file -f urls.txt' </dev/null >"$TMPD/o" 2>/dev/null
+record "control: the bare whole file form delegates" 0 $? "$TMPD/o"
+NARMS=$((NARMS+1)); n=$(grep -c '^ *NOTE  gowitness targets are in' "$TMPD/o")
+printf '%-66s ' "control: ... and prints the delegation NOTE"
+if [ "$n" = 1 ]; then echo "lines=$n  PASS"; else echo "lines=$n  ***NO NOTE***"; FAIL=$((FAIL+1)); fi
+
+echo; echo "## REACH LIMIT: targets that are not in the command text are outside this gate"
+# The gate reads target literals in the command text only. Targets piped in,
+# read from a file or computed are outside its reach; the network allowlist
+# owns them. These arms PIN that documented limit (rc 0 here is NOT a
+# clearance of those targets): a future claim of coverage must change them on
+# purpose.
+C 'cat hosts.txt | xargs nmap -sV; nmap -sV 192.0.2.20'       0   # outside the gate's reach: targets piped in (the network allowlist owns this)
+C 'xargs -a hosts.txt nmap -sV; nmap -sV 192.0.2.20'          0   # outside the gate's reach: targets read from a file (the network allowlist owns this)
+C 'masscan -p80 --includefile hosts.txt; nmap -sV 192.0.2.20' 0   # outside the gate's reach: targets read from a file (the network allowlist owns this)
+C 'gowitness scan nmap -f scan.xml; nmap -sV 192.0.2.20'      2   # the screenshot tool outside its allowed forms is still FAIL
+C 'nmap -sV 192.0.2.20; nmap -sV 198.51.100.20'               0   # two commands with in-scope literals
+C 'nmap -sV 192.0.2.20 && curl -s http://192.0.2.37/'         0   # two verbs with in-scope literals
+
+echo; echo "## --addr-set and --profile-path never block on a FIFO"
+mkfifo "$TMPD/setfifo" "$TMPD/proffifo" 2>/dev/null
+timeout 10 python3 "$GATE" --profile-path "$PROF" --addr-set "$TMPD/setfifo" </dev/null >"$TMPD/o" 2>/dev/null
+record "--addr-set is a FIFO (FAIL, no hang)" 2 $? "$TMPD/o"
+R "--addr-set is a character device"                  2 --profile-path "$PROF" --addr-set /dev/zero
+timeout 10 python3 "$GATE" --profile-path "$TMPD/proffifo" --profile </dev/null >"$TMPD/o" 2>/dev/null
+record "--profile-path is a FIFO, --profile (FAIL, no hang)" 2 $? "$TMPD/o"
+timeout 10 python3 "$GATE" --profile-path "$TMPD/proffifo" --command "nmap -sV 192.0.2.20" </dev/null >"$TMPD/o" 2>/dev/null
+record "--profile-path is a FIFO, --command (FAIL, no hang)" 2 $? "$TMPD/o"
+R "control: --profile on the regular fixture file"    0 --profile-path "$PROF" --profile
+for mode in profile command; do
+  python3 - "$GATE" "$PROF" "$mode" >"$TMPD/o" 2>"$TMPD/opens" <<'PY'
+import builtins, io, os, runpy, sys
+gate, prof, mode = sys.argv[1:4]
+want, n = os.path.realpath(prof), [0]
+def counted(real):
+    def f(p, *a, **k):
+        if isinstance(p, (str, bytes, os.PathLike)) and os.path.realpath(os.fsdecode(p)) == want:
+            n[0] += 1
+        return real(p, *a, **k)
+    return f
+builtins.open, io.open, os.open = counted(builtins.open), counted(io.open), counted(os.open)
+sys.argv = [gate, "--profile-path", prof] + (["--profile"] if mode == "profile" else ["--command", "nmap -sV 192.0.2.20"])
+try:
+    runpy.run_path(gate, run_name="__main__")
+finally:
+    sys.stderr.write("opens=%d\n" % n[0])
+PY
+  rc=$?; opens=$(sed -n 's/^opens=//p' "$TMPD/opens")
+  NARMS=$((NARMS+1)); printf '%-66s ' "the profile path is opened exactly once ($mode mode, rc=$rc)"
+  if [ "$opens" = 1 ] && [ "$rc" = 0 ]; then echo "opens=$opens  PASS"; else echo "opens=${opens:-none}  ***MISMATCH, want 1***"; FAIL=$((FAIL+1)); fi
+done
+
+echo; echo "## out_of_scope: one address with a port is not one dotted quad"
+oos_fx oosport "Scoring engine at 192.0.2.30:443"
+R "--profile, entry holds quad:port"                           2 --profile-path "$TMPD/oosport.yaml" --profile
+R "control: --profile, the same address without the port"      0 --profile-path "$TMPD/oos.yaml" --profile
+
+echo; echo "## out_of_scope: a network spelled across words is a problem, never a narrower set"
+# Each spelling names 192.0.2.32/28; reading it as one or two /32 hosts would
+# clear 192.0.2.40. Unfit profile => every mode FAILs (2). Control: /len.
+n=0
+for e in "192.0.2.32 /28" "192.0.2.32 255.255.255.240" "192.0.2.32 - 192.0.2.47" \
+         "192.0.2.32 to 192.0.2.47" "192.0.2.32 mask /28"; do
+  n=$((n+1)); oos_fx "oosw$n" "Scoring network $e"
+  R "--profile, entry '$e'"                                   2 --profile-path "$TMPD/oosw$n.yaml" --profile
+  R "--command, a host inside '$e'"                           2 --profile-path "$TMPD/oosw$n.yaml" --command "nmap -sV 192.0.2.40"
+done
+R "control: --profile, the network as quad/len"               0 --profile-path "$TMPD/oosnet.yaml" --profile
+R "control: a host inside quad/len DENYs"                     1 --profile-path "$TMPD/oosnet.yaml" --command "nmap -sV 192.0.2.40"
+# Whitespace other than one space between the quad and /len (YAML escapes:
+# tab, vertical tab, form feed, CR, no-break space, em space, two spaces).
+n=0
+for esc in '\t' '\v' '\f' '\r' '\_' '\u2003' '  '; do
+  n=$((n+1))
+  python3 - "$PROF" "$TMPD/ooss$n.yaml" "$esc" <<'PY'
+import sys
+src, dst, esc = sys.argv[1:4]
+b = open(src).read()
+open(dst, "w").write(b.replace("scope:\n", 'scope:\n  out_of_scope:\n    - "Scoring network 192.0.2.32%s/28"\n' % esc, 1))
+PY
+  R "--profile, entry with '$esc' before /len"                2 --profile-path "$TMPD/ooss$n.yaml" --profile
+done
+
+echo; echo "## the profile read: exactly at the size cap is read, one byte over is FAIL"
+python3 - "$PROF" "$TMPD" <<'PY'
+import sys
+prof, d = sys.argv[1:3]
+base, cap = open(prof, "rb").read(), 1 << 20
+for name, size in (("profcap", cap), ("profover", cap + 1)):
+    open("%s/%s.yaml" % (d, name), "wb").write(base + b"#" + b"x" * (size - len(base) - 2) + b"\n")
+PY
+NARMS=$((NARMS+1)); printf '%-66s ' "precondition: padded profiles are cap and cap+1 bytes"
+if [ "$(wc -c <"$TMPD/profcap.yaml")" = 1048576 ] && [ "$(wc -c <"$TMPD/profover.yaml")" = 1048577 ]; then echo "PASS"; else echo "***SIZES WRONG***"; FAIL=$((FAIL+1)); fi
+R "--profile, a profile exactly at the size cap"              0 --profile-path "$TMPD/profcap.yaml" --profile
+R "--profile, a profile one byte over the size cap"           2 --profile-path "$TMPD/profover.yaml" --profile
+R "--command, a profile one byte over the size cap"           2 --profile-path "$TMPD/profover.yaml" --command "nmap -sV 192.0.2.20"
+
+echo; echo "## FILL_IN is caught from the one read of the profile, in every mode that validates"
+sed 's/authorizing_party: "synthetic test fixture"/authorizing_party: "FILL_IN"/' "$PROF" >"$TMPD/fillin.yaml"
+NARMS=$((NARMS+1)); printf '%-66s ' "precondition: FILL_IN fixture holds the placeholder once"
+if [ "$(grep -c FILL_IN "$TMPD/fillin.yaml")" = 1 ]; then echo "PASS"; else echo "***FIXTURE NOT CHANGED***"; FAIL=$((FAIL+1)); fi
+R "--profile, a FILL_IN placeholder"                          2 --profile-path "$TMPD/fillin.yaml" --profile
+R "--addr-set, a FILL_IN placeholder in the profile"          2 --profile-path "$TMPD/fillin.yaml" --addr-set "$TMPD/good"
+R "control: --addr-set, the same set, clean profile"          0 --profile-path "$PROF" --addr-set "$TMPD/good"
+
+echo; echo "## screenshot-tool rule where the screenshot command holds its own address"
+C 'gowitness scan file -f urls.txt 192.0.2.20'              2   # file form plus a literal: not the whole form, not an allowed one
+C 'gowitness scan nmap -f scan.xml 192.0.2.20'              2   # a subcommand outside the allowed forms
+C '/usr/bin/gowitness scan nmap -f scan.xml 192.0.2.20'     2   # path-qualified tool name
+C 'gowitness -q scan single --url http://192.0.2.20/'       2   # an option before the allowed subcommand
+C 'gowitness scan single --url http://192.0.2.20/ -q'       0   # control: the allowed form, option after it
+
+echo; echo "## a target beside an exclusion"
+C 'weirdtool 192.0.2.22 --exclude 192.0.2.21; nmap -sV 192.0.2.20' 0   # in-scope target, exclusion value, in-scope second command
 
 echo; echo "## USAGE arms (exit 3, with a verdict line)"
 R "--addr-set - with --command"                3 --profile-path "$PROF" --addr-set - --command "nmap 192.0.2.20"

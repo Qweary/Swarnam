@@ -900,6 +900,238 @@ def t_pointer_and_anchors():
           b"# targets: t1.10=t1\n" in ok_oh, repr(tbad))
 
 
+def t_grammar_boundaries():
+    """Length and whitespace boundaries of the outward and record grammars: the value one past
+    each bound is refused, the value at the bound is accepted."""
+    sys.path.insert(0, TESTS)
+    import test_gate as G
+    g = G._load_gate()
+    meta = {"ts_start": evlog.utc_now(), "ts_end": evlog.utc_now(), "operator": "op", "agent": "manual",
+            "action_class": "verify", "target_desc": ["t1.10=t1"], "interrupted": False, "rc": 0,
+            "parser": None, "cmd_masked": True, "cmd_text": "echo %s" % IP, "faults": []}
+    hdr = ev_build._header({"batch_id": "B000001-20260101T000000Z", "ids": ["E000001-20260101T000000Z"],
+                            "seqs": [1]}, meta)
+    end = ev_build.HEADER_END_LINE.encode()
+    outs = [g.outward_header(hdr.replace(end, end + ws)) for ws in (b" ", b"\t", b"  ")]
+    ok_oh = g.outward_header(hdr)
+    check("end-of-header line followed only by whitespace -> `# <MASKED>`, line count kept (control: the "
+          "writer's exact line is kept)",
+          all(o is not None and b"\n# <MASKED>\n" in o and (b"\n" + end + b"\n") not in o for o in outs),
+          ok_oh is not None and (b"\n" + end + b"\n") in ok_oh, repr(outs))
+    sp = [g.header_value_ok(k, v) for k, v in (("operator", "op "), ("agent", "manual "), ("operator", " op"),
+                                                ("parser", "nxc-auth@1 "), ("operator", "op\t"))]
+    check("header value with a trailing or leading space or tab is outside its grammar (control: the "
+          "unpadded values are in it)",
+          not any(sp), g.header_value_ok("operator", "op") and g.header_value_ok("agent", "manual")
+          and g.header_value_ok("parser", "nxc-auth@1"), str(sp))
+    rec_parser = evlog._KIND_KEYS["action"]["parser"]
+    name40 = "a" * 40
+    over = [rec_parser("nxc-auth@12345"), g.header_value_ok("parser", "nxc-auth@12345"),
+            rec_parser(name40 + "a@1"), g.header_value_ok("parser", name40 + "a@1")]
+    at = [rec_parser("nxc-auth@1234"), g.header_value_ok("parser", "nxc-auth@1234"),
+          rec_parser(name40 + "@1"), g.header_value_ok("parser", name40 + "@1")]
+    check("parser id: a 5-digit version or a 41-character name is refused by the record and the header "
+          "grammar (control: a 4-digit version and a 40-character name are accepted)",
+          not any(over), all(at), "%s %s" % (over, at))
+    lab33, lab32 = "a" * 33, "a" * 32
+    over = [evlog._is_label(lab33), g.header_value_ok("operator", lab33), g.header_value_ok("agent", lab33)]
+    at = [evlog._is_label(lab32), g.header_value_ok("operator", lab32), g.header_value_ok("agent", lab32)]
+    check("label: 33 characters refused by the record label grammar and the header operator/agent "
+          "grammars (control: 32 characters accepted)", not any(over), all(at), "%s %s" % (over, at))
+    base = "http://%s/" % IP
+    u513, u512 = base + "a" * (513 - len(base)), base + "a" * (512 - len(base))
+    over = [evlog._IMG_KEYS["url"](u513), evlog._IMG_KEYS["final_url"](u513)]
+    at = [evlog._IMG_KEYS["url"](u512), evlog._IMG_KEYS["final_url"](u512)]
+    check("capture record url/final_url: 513 characters refused (control: 512 accepted)",
+          len(u513) == 513 and not any(over), len(u512) == 512 and all(at), "%s %s" % (over, at))
+    p6, p5 = "http://%s:123456/" % IP, "http://%s:12345/" % IP
+    check("capture URL grammar: a 6-digit port is refused (control: a 5-digit port is accepted)",
+          not ev_build.AUTH_URL_RE.match(p6), bool(ev_build.AUTH_URL_RE.match(p5)))
+
+
+def t_trailing_newline():
+    """Every closed-schema validator refuses value + trailing newline; each is tested through the
+    predicate or reader the code applies, so the arm holds whichever way the anchor is cured."""
+    sys.path.insert(0, TESTS)
+    import test_gate as G
+    import importlib.machinery
+    import importlib.util
+    g = G._load_gate()
+    ld = importlib.machinery.SourceFileLoader("finding_pack_nl", os.path.join(TOOLS, "finding-pack.py"))
+    fp = importlib.util.module_from_spec(importlib.util.spec_from_loader("finding_pack_nl", ld))
+    ld.exec_module(fp)
+    utc = "2026-01-01T00:00:00Z"
+    arms = [
+        ("UTC stamp", evlog._is_utc, utc),
+        ("event id", evlog.is_ref_id, "E000001-20260101T000000Z"),
+        ("provisional id", evlog.is_ref_id, "S" + "0" * 26),
+        ("batch id", evlog._is_batch_id, "B000001-20260101T000000Z"),
+        ("hex64 digest", evlog._is_hex_or_null, "a" * 64),
+        ("finding id (bind record)", evlog._KIND_KEYS["bind"]["finding"], "F01"),
+        ("out line range", evlog._OUT_KEYS["lines"], "1-2"),
+        ("free text", evlog._is_text(256), "fixture title"),
+        ("out relative path", evlog._OUT_KEYS["path"], "out/fixture.txt"),
+        ("img relative path", evlog._IMG_KEYS["path"], "img/fixture.png"),
+        ("img phash", evlog._IMG_KEYS["phash"], "0123456789abcdef"),
+        ("target ip_ref", evlog._TARGET_KEYS["ip_ref"], "t1.10"),
+        ("attest basis out path", evlog._BASIS_KEYS["out"], "out/fixture.txt"),
+        ("consumer UTC parse", lambda v: g._ts(v) is not None, utc),
+        ("consumer phash parse", lambda v: g.phash_bits(v) is not None, "0123456789abcdef"),
+    ]
+    for name, pred, v in arms:
+        nl, plain = pred(v + "\n"), pred(v)
+        check("trailing newline: %s refuses value+newline (control: the plain value is accepted)" % name,
+              not nl, plain, "nl=%s plain=%s" % (nl, plain))
+    rr = g.read_rel("/nonexistent-ev-dir", "out/fixture.txt\n")
+    rr_ok = g.read_rel("/nonexistent-ev-dir", "out/fixture.txt")
+    check("trailing newline: the consumer's relative-path reader refuses out/<name>+newline by its grammar "
+          "(control: the plain path passes the grammar and fails only on the missing directory)",
+          rr[0] is None and rr[1] == "path not of the form out/<name> or img/<name>",
+          rr_ok[0] is None and rr_ok[1] != "path not of the form out/<name> or img/<name>", "%s %s" % (rr, rr_ok))
+
+    def teams(v):
+        try:
+            return fp._teams(v)
+        except fp.Refused:
+            return None
+    check("trailing newline: the packer's --teams list refuses value+newline (control: the plain list is read)",
+          teams("1,2\n") is None, teams("1,2") == frozenset({1, 2}))
+
+    def basis(spec):
+        try:
+            evlog.read_out_lines("/nonexistent-ev-dir", "out/fixture.txt", spec)
+        except evlog.EvLogError as e:
+            return e.reason
+        return "read"
+    check("trailing newline: an attest basis line range with a newline is bad-basis (control: the plain "
+          "range passes the grammar and fails only on the missing directory)",
+          basis("1-2\n") == "bad-basis", basis("1-2") not in ("bad-basis", "read"),
+          "%s %s" % (basis("1-2\n"), basis("1-2")))
+    d = newdir()
+    bad = evlog.append([act(ts_start=utc + "\n")], evdir=d)
+    good = evlog.append([act(ts_start=utc)], evdir=d)
+    check("trailing newline: an action record whose ts_start ends in a newline is record-invalid (control: "
+          "the plain stamp chains)", bad.status == "spill", good.status == "ledger",
+          "%s %s" % (bad.status, good.status))
+
+
+def t_grammar_controls():
+    """Control characters and padding inside closed-schema values, and a malformed team list."""
+    sys.path.insert(0, TESTS)
+    import test_gate as G
+    import importlib.machinery
+    import importlib.util
+    g = G._load_gate()
+    preds = [evlog._OUT_KEYS["path"], evlog._BASIS_KEYS["out"],
+             lambda v: evlog._IMG_KEYS["path"](v.replace("out/", "img/", 1)),
+             lambda v: g.read_rel("/nonexistent-ev-dir", v)[1] != "path not of the form out/<name> or img/<name>"]
+    bad = ["out/a\tb.txt", "out/a\x01b.txt", "out/a\x7fb.txt", "out/a\rb.txt", "out/a\nb.txt"]
+    over = [p(v) for p in preds for v in bad]
+    plain = [p("out/ab.txt") for p in preds]
+    check("relative path: a tab, CR, LF, DEL or other control character inside out/ or img/ <name> is refused "
+          "by the record, basis and consumer grammars (control: the plain name is accepted)",
+          not any(over), all(plain), "%s %s" % (over, plain))
+    check("header rc: a value with a trailing newline is outside its grammar (control: 0, -1 and None are in it)",
+          not g.header_value_ok("rc", "0\n") and not g.header_value_ok("rc", "None\n"),
+          all(g.header_value_ok("rc", v) for v in ("0", "-1", "None")))
+    check("header seq: a value with a trailing or leading space is outside its grammar (control: 1-1 is in it)",
+          not g.header_value_ok("seq", "1-1 ") and not g.header_value_ok("seq", " 1-1"),
+          g.header_value_ok("seq", "1-1"))
+    ld = importlib.machinery.SourceFileLoader("finding_pack_gc", os.path.join(TOOLS, "finding-pack.py"))
+    fp = importlib.util.module_from_spec(importlib.util.spec_from_loader("finding_pack_gc", ld))
+    ld.exec_module(fp)
+    tpl = g.render_submit_fields("F01", "B000001-20260101T000000Z", [1, 2], [])
+
+    def outcome(fn):
+        try:
+            fn()
+            return "accepted"
+        except (g.InputError, fp.Refused):
+            return "clean"
+        except Exception as e:      # a crash is the failure this arm exists for
+            return "crash:%s" % type(e).__name__
+    trailing = ["1, 2,", "1, 2, ", "1,2,", ",1"]
+    res = [outcome(lambda v=v: g.parse_submit(tpl.replace("affected_teams: 1, 2", "affected_teams: " + v)))
+           for v in trailing] + [outcome(lambda v=v: fp._teams(v)) for v in trailing]
+    check("team list: affected_teams / --teams with a trailing or leading comma is a clean input error, never "
+          "accepted and never a crash (control: the well-formed list parses)",
+          all(r == "clean" for r in res),
+          g.parse_submit(tpl)["teams"] == frozenset({1, 2}) and fp._teams("1, 2") == frozenset({1, 2}), str(res))
+
+
+def t_impacket_positional():
+    """End to end through ev: the impacket positional credential (domain/user:secret@host) is
+    masked for the impacket-<tool> and <tool>.py names, with and without a trailing newline. No
+    network: both names resolve to a fake binary that does nothing."""
+    sys.path.insert(0, TESTS)
+    import test_gate as G
+    g = G._load_gate()
+    bindir = os.path.join(SCRATCH, "fakeimpacket")
+    os.makedirs(bindir, exist_ok=True)
+    for name in ("impacket-psexec", "psexec.py"):
+        open(os.path.join(bindir, name), "w").write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(bindir, name), 0o700)
+    env = {"PATH": bindir + os.pathsep + os.environ["PATH"]}
+    for name in ("impacket-psexec", "psexec.py"):
+        for nl in ("", "\n"):
+            d = newdir()
+            cmd = "%s CORP/fixture-user:%s@%s%s" % (name, SECRET, IP, nl)
+            rc, _, _ = run_ev(d, ["-a", "access_check"], cmd, env=env)
+            r = ledger(d)[-1] if ledger(d) else {}
+            data = open(os.path.join(d, r["out"]["path"]), "rb").read() if r.get("out") else b""
+            led = open(os.path.join(d, evlog.LEDGER), "rb").read() if os.path.exists(os.path.join(d, evlog.LEDGER)) else b""
+            outs = [data, led, g.mask_output(data) or b"", g.outward_verbatim(data) or b""]
+            hits = sum(o.count(SECRET.encode()) for o in outs)
+            check("impacket positional credential, %s%s: the secret appears 0 times in the out file, ledger and "
+                  "both outward derivatives, cmd_masked:true (control: a minted pointer replaces it)"
+                  % (name, " + trailing newline" if nl else ""),
+                  rc == 0 and hits == 0 and (r.get("out") or {}).get("cmd_masked") is True,
+                  b"<CRED:h:" in data, "rc=%s hits=%d %s" % (rc, hits, r.get("out")))
+
+
+def t_evshot_url_grammar():
+    """ev-shot's URL grammar, applied as ev-shot applies it, refuses a URL with a trailing newline."""
+    m = _load_evshot()
+    u = "http://%s/admin/" % IP
+    check("ev-shot URL grammar refuses url+newline (control: the plain URL is accepted)",
+          not m.URL_RE.match(u + "\n"), bool(m.URL_RE.match(u)))
+
+
+def t_end_anchor_static():
+    """No whole-value grammar in the tool sources ends in `$` under match semantics."""
+    sys.path.insert(0, TESTS)
+    import anchor_static as A
+    srcs = A.tool_sources(TOOLS)
+    examined, found = A.scan(srcs)
+    # the collected set, by name: an extensionless tool (ev-shot) cannot drop out silently.
+    # A new Python tool is added here on purpose.
+    want = {"ev-shot", "ev_build", "ev_parsers", "evidence-check", "evlog", "finding-pack", "fleet-diff", "roe-lint"}
+    check("static: the anchor scan collects exactly the tool sources %s (got %s)" % (sorted(want), sorted(srcs)),
+          set(srcs) == want, "ev-shot" in srcs and "ev" not in srcs)
+    planted = {
+        "m1": "import re\nX = re.compile(r'^a$')\ndef f(v):\n    return X.match(v)\n",
+        "m2": "import re\nY = re.compile(r'^b$')\ndef f(v):\n    return Y.fullmatch(v)\n",
+        "m3": "import re\nZ = re.compile(r'^c\\Z')\ndef f(v):\n    return Z.match(v)\n",
+        "m4": "import re\ndef f(v):\n    return re.match(r'^d$', v)\n",
+        "m5": "import re\nD = {'k': re.compile(r'^e$')}\ndef f(k, v):\n    g = D.get(k)\n    return g.fullmatch(v)\n",
+        "m6": "import re\nU = re.compile(r'^f$')\n",
+        "m7": "import re\nimport m9\ndef f(v):\n    return m9.W.search(v)\n",
+        "m9": "import re\nW = re.compile(r'^g$')\ndef f(v):\n    return W.fullmatch(v)\n",
+        "m8": "import re\nT = re.compile(r'\\.txt$')\ndef f(v):\n    return T.search(v)\n",
+        "m10": "import re\nV = re.compile(r'\\Ah$')\ndef f(v):\n    return V.match(v)\n",
+        "m11": "import re\nQ = re.compile(r'\\Ai\\Z')\ndef f(v):\n    return Q.match(v)\n",
+    }
+    p_examined, pf = A.scan(planted)
+    flagged = sorted({m for m, _, _, _ in pf})
+    check("static: every whole-value grammar in the tool sources (%d examined, over %d files) ends in an "
+          "anchor that refuses a trailing newline, or is used only with fullmatch; findings=%d %s (control: "
+          "planted match/inline/unresolved/cross-module uses are flagged, fullmatch, \\Z and unanchored "
+          "scanners are not)" % (examined, len(srcs), len(found),
+                                 ["%s:%d" % (m, n) for m, n, _, _ in found][:40]),
+          examined >= 20 and len(srcs) >= 6 and not found,
+          flagged == ["m1", "m10", "m4", "m6", "m9"] and len(pf) == 5 and p_examined == 9, "%d %s" % (p_examined, pf))
+
+
 # ───────────────────────────── UTC ─────────────────────────────
 
 def t_utc_and_clock():
@@ -1526,7 +1758,7 @@ EXPECTED_CHECKS = {
     "t_append_verify_and_tamper": 4, "t_chain_fields_and_claim_null": 4, "t_tail_invalid": 1,
     "t_symlink": 2, "t_lock_timeout": 1, "t_reconcile": 3, "t_single_impl": 2, "t_concurrency": 2,
     "t_ev_passthrough": 3, "t_interrupt": 1, "t_masking_and_hmac": 4, "t_outward_shapes": 10,
-    "t_outward_default_deny": 9, "t_outward_shell_options": 1, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_pointer_and_anchors": 4, "t_mask_shell_model": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_target_unreadable": 1, "t_header_injection": 1, "t_header_grammar": 3,
+    "t_outward_default_deny": 9, "t_outward_shell_options": 1, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_pointer_and_anchors": 4, "t_grammar_boundaries": 6, "t_trailing_newline": 19, "t_end_anchor_static": 2, "t_impacket_positional": 4, "t_evshot_url_grammar": 1, "t_grammar_controls": 4, "t_mask_shell_model": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_target_unreadable": 1, "t_header_injection": 1, "t_header_grammar": 3,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
     "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_closed_schema": 1, "t_closed_schema_static": 1, "t_attest": 2, "t_evshot": 9, "t_phash": 6, "t_gitignore": 1,
     "t_schema_consistency": 1, "t_docs": 1,
@@ -1599,6 +1831,12 @@ def main():
         guarded(t_header_injection)
         guarded(t_header_grammar)
         guarded(t_pointer_and_anchors)
+        guarded(t_grammar_boundaries)
+        guarded(t_trailing_newline)
+        guarded(t_end_anchor_static)
+        guarded(t_impacket_positional)
+        guarded(t_evshot_url_grammar)
+        guarded(t_grammar_controls)
         guarded(t_utc_and_clock)
         guarded(t_append_result_dedupe)
         guarded(t_forged_line)
