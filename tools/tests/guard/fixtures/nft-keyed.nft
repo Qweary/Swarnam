@@ -1,0 +1,17 @@
+# Synthetic principal-keyed ruleset (built from scratch, documentation
+# addresses). Used only to show the T1 structure checks produce PASS on a
+# known-good shape independent of the generator.
+table inet gskeyed {
+  set allow_swexec { type ipv4_addr; flags interval; elements = { 192.0.2.2-192.0.2.62, 192.0.2.66-192.0.2.69, 192.0.2.71-192.0.2.79, 192.0.2.81-192.0.2.126 } }
+  set deny_all { type ipv4_addr; flags interval; elements = { 192.0.2.1, 192.0.2.70, 192.0.2.80, 192.0.2.200 } }
+  set comp_set { type ipv4_addr; flags interval; elements = { 192.0.2.0/25, 192.0.2.200 } }
+  chain fwd_swexec {
+    type filter hook forward priority 0; policy drop;
+    ip daddr @deny_all drop
+    ip daddr @allow_swexec accept
+  }
+  chain fwd_agent {
+    type filter hook forward priority 1; policy accept;
+    ip daddr @comp_set drop
+  }
+}

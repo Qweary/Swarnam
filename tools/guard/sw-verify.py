@@ -1,0 +1,2185 @@
+#!/usr/bin/env python3
+"""
+sw-verify.py -- after-event verifier for the s4e command log (unit C5).
+
+Grades the chain, the writers' high-water anchors, the spool, the ev ledger
+join and the host facts into one verdict:
+
+    PASS 0      every check ran and none failed or degraded
+    DEGRADED 2  something could not be measured, or measured a soft loss
+    FAIL 1      a FAIL row is non-zero (forged, lost, chain break, ...)
+
+The verdict line is RENDERED MECHANICALLY from the grade table ROWS below
+(FIB-R3-3): one token per row, in table order, then one presence token per
+input or recorder. A count whose producer is absent renders `n/a`, never 0
+(FIB-A-1); the absent producer's presence token says why, and every
+degrading cause is named in `degraded_by=` (FIB-A-2). There is no flag that
+reclassifies an absent recorder as PASS.
+
+Before grading anything it runs its own three-arm self-test (fixtures built
+from scratch through the real sink code): clean must grade PASS, spool-only
+DEGRADED, forged FAIL, in that order; then every FAIL row is driven by its
+own mutated fixture and must FAIL with that row non-zero (N-R3-4). Any
+deviation prints `verdict=FAIL selftest=<arm>` and stops.
+
+Input formats are stated in tools/guard/PROTOCOL.md sections 4 to 8.
+The integrity requirement this serves is scoped to commands that touch
+competition boxes: they are captured, and an agent cannot change the record.
+"""
+
+import argparse
+import calendar
+import hashlib
+import importlib.util
+import ipaddress
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import swcommon as C  # noqa: E402
+
+PASS, DEGRADED, FAIL, INFO = "PASS", "DEGRADED", "FAIL", "INFO"
+RC = {PASS: 0, DEGRADED: 2, FAIL: 1}
+SINK_WRITER_STATE = "sink.state.writer"
+SINK_STATE = "sink.state"
+
+# ─────────────────────────────── grade table ───────────────────────────────
+# (token, presence, grade when bad, kind, good_value_for_status)
+ROWS = [
+    ("rules", "ruleset", FAIL, "status", "match"),
+    ("invariant", "watchdog", FAIL, "status", "ok"),
+    ("out_of_subtree", "watchdog", FAIL, "int", None),
+    ("uidmap", "holder", FAIL, "status", "ok"),
+    ("test_knobs", "knobs", FAIL, "int", None),          # Shielding N3
+    ("ns_join", "probe", FAIL, "status", "ok"),
+    ("exec_caps", "probe", FAIL, "status", "ok"),
+    ("runner_caps", "probe", FAIL, "status", "ok"),
+    ("cross_uid_paths", "walk", FAIL, "int", None),
+    ("walk_truncated", "walk", DEGRADED, "int", None),
+    ("record_perms", None, FAIL, "status", "ok"),         # GEIGER GF-2, widened r7
+    ("append_only", "log", DEGRADED, "status", "enabled"),   # GEIGER GF-2
+    ("chain", None, FAIL, "status", "ok"),
+    ("records", None, INFO, "int", None),
+    ("lost", None, FAIL, "int", None),
+    ("tail", "anchors", FAIL, "status", "ok"),
+    ("altered_dup", None, FAIL, "int", None),
+    ("dup_suppressed", None, INFO, "int", None),
+    # The sink's own account of itself (GEIGER GF-1, GF-7). Every one of these
+    # is already a `sink_heartbeat` field that was graded nowhere.
+    ("sink_altered_dup", "sink", FAIL, "int", None),
+    ("sink_io_errors", "sink", FAIL, "int", None),
+    ("sink_refused_frames", "sink", FAIL, "int", None),
+    ("sink_refused_peers", "sink", DEGRADED, "int", None),
+    ("sink_reserve_refused", "sink", DEGRADED, "int", None),
+    ("pending", "ev", DEGRADED, "int", None),
+    ("spool_backlog", "spool", DEGRADED, "int", None),
+    ("spool_malformed", "spool", DEGRADED, "int", None),   # GEIGER GF-12
+    ("bodies_dropped", None, DEGRADED, "int", None),
+    ("cited_body_dropped", "ev", DEGRADED, "int", None),
+    ("segments_bad", None, FAIL, "int", None),
+    ("incomplete", None, DEGRADED, "int", None),
+    ("open", None, DEGRADED, "int", None),               # Detection FIX-8, Shielding F4
+    ("runner_write_state", None, DEGRADED, "status", "ok"),   # Detection FIX-7, FIX-6c
+    ("input_unrecorded", None, FAIL, "int", None),       # Pentest B1
+    ("input_body_dropped", None, DEGRADED, "int", None),  # Shielding F2
+    ("ev_unreadable", "ev", DEGRADED, "int", None),      # Detection FIX-9
+    ("wall_step", None, DEGRADED, "int", None),
+    ("refused", None, INFO, "int", None),
+    ("forged", "ev", FAIL, "int", None),
+    ("unbacked", "ev", FAIL, "int", None),
+    ("unwrapped", "ev", INFO, "int", None),
+    ("exec", "tracer", INFO, "int", None),
+    ("detached_exec", "tracer", INFO, "int", None),
+    ("argv_lost", "tracer", DEGRADED, "int", None),      # r3 5.9 token, kept
+    ("events_dropped", "tracer", FAIL, "int", None),
+    ("argv_truncated", "tracer", DEGRADED, "int", None),
+    ("argv_unread", "tracer", DEGRADED, "int", None),
+    ("exec_unresolved", "tracer", DEGRADED, "int", None),
+    ("recorder_dropped", "tracer", DEGRADED, "int", None),
+    ("mcp_ambiguous", None, INFO, "int", None),          # Detection FIX-11: from call windows
+    ("coverage_gap_s", "tracer", DEGRADED, "int", None),
+    ("exec_internet_flows", "flowlog", INFO, "int", None),
+    ("audit_lost", "audit", FAIL, "int", None),
+    ("internet_routable_targets", "preflight", INFO, "int", None),
+]
+# (presence token, grade when ABSENT, present values that still degrade)
+PRESENCE = [
+    # GEIGER GF-1: the two writers whose absence means the record itself is
+    # missing. A slice-1 chain with no `runner_start` is not a quiet hour, it
+    # is an unrecorded one, so ABSENT is a FAIL for both.
+    ("runner", FAIL, set()),
+    ("sink", FAIL, set()),
+    ("tracer", DEGRADED, {"PROC"}),        # A4.5: PROC or ABSENT is DEGRADED
+    ("flowlog", DEGRADED, set()),
+    ("dnslog", DEGRADED, set()),
+    ("audit", INFO, set()),                # A4.5: auditd optional, runs alongside
+    ("watchdog", DEGRADED, set()),
+    ("holder", DEGRADED, set()),
+    ("knobs", DEGRADED, set()),            # holder state `knobs`, carried in facts.maps
+    ("probe", DEGRADED, set()),
+    ("ruleset", DEGRADED, set()),
+    ("walk", DEGRADED, set()),
+    ("anchors", DEGRADED, set()),
+    ("log", DEGRADED, set()),              # facts `log` section (GF-2)
+    ("spool", DEGRADED, set()),
+    ("ev", DEGRADED, set()),
+    ("preflight", INFO, set()),
+    ("remote", INFO, set()),               # D10-A: remote=none is informational
+]
+
+# ──────────────────── pinned grade table (GEIGER GF-4) ─────────────────────
+# The SEVERITY of every row and presence token, pinned as an independent
+# literal. The self-test compares the live tables against this one before it
+# grades anything, so moving a row between FAIL and DEGRADED, adding a row,
+# removing one, or changing a presence token's absent-grade, cannot leave
+# `selftest=ok` behind: one word moved in ROWS is one word that disagrees
+# here. A deliberate change means editing BOTH, which is the point: the
+# severity of a row is a decision, not an implementation detail.
+PINNED_ROWS = {
+    "rules": (FAIL, "status"),
+    "invariant": (FAIL, "status"),
+    "out_of_subtree": (FAIL, "int"),
+    "uidmap": (FAIL, "status"),
+    "test_knobs": (FAIL, "int"),
+    "ns_join": (FAIL, "status"),
+    "exec_caps": (FAIL, "status"),
+    "runner_caps": (FAIL, "status"),
+    "cross_uid_paths": (FAIL, "int"),
+    "walk_truncated": (DEGRADED, "int"),
+    "record_perms": (FAIL, "status"),
+    "append_only": (DEGRADED, "status"),
+    "chain": (FAIL, "status"),
+    "records": (INFO, "int"),
+    "lost": (FAIL, "int"),
+    "tail": (FAIL, "status"),
+    "altered_dup": (FAIL, "int"),
+    "dup_suppressed": (INFO, "int"),
+    "sink_altered_dup": (FAIL, "int"),
+    "sink_io_errors": (FAIL, "int"),
+    "sink_refused_frames": (FAIL, "int"),
+    "sink_refused_peers": (DEGRADED, "int"),
+    "sink_reserve_refused": (DEGRADED, "int"),
+    "pending": (DEGRADED, "int"),
+    "spool_backlog": (DEGRADED, "int"),
+    "spool_malformed": (DEGRADED, "int"),
+    "bodies_dropped": (DEGRADED, "int"),
+    "cited_body_dropped": (DEGRADED, "int"),
+    "segments_bad": (FAIL, "int"),
+    "incomplete": (DEGRADED, "int"),
+    "open": (DEGRADED, "int"),
+    "runner_write_state": (DEGRADED, "status"),
+    "input_unrecorded": (FAIL, "int"),
+    "input_body_dropped": (DEGRADED, "int"),
+    "ev_unreadable": (DEGRADED, "int"),
+    "wall_step": (DEGRADED, "int"),
+    "refused": (INFO, "int"),
+    "forged": (FAIL, "int"),
+    "unbacked": (FAIL, "int"),
+    "unwrapped": (INFO, "int"),
+    "exec": (INFO, "int"),
+    "detached_exec": (INFO, "int"),
+    "argv_lost": (DEGRADED, "int"),
+    "events_dropped": (FAIL, "int"),
+    "argv_truncated": (DEGRADED, "int"),
+    "argv_unread": (DEGRADED, "int"),
+    "exec_unresolved": (DEGRADED, "int"),
+    "recorder_dropped": (DEGRADED, "int"),
+    "mcp_ambiguous": (INFO, "int"),
+    "coverage_gap_s": (DEGRADED, "int"),
+    "exec_internet_flows": (INFO, "int"),
+    "audit_lost": (FAIL, "int"),
+    "internet_routable_targets": (INFO, "int"),
+}
+PINNED_PRESENCE = {
+    "runner": FAIL,
+    "sink": FAIL,
+    "tracer": DEGRADED,
+    "flowlog": DEGRADED,
+    "dnslog": DEGRADED,
+    "audit": INFO,
+    "watchdog": DEGRADED,
+    "holder": DEGRADED,
+    "knobs": DEGRADED,
+    "probe": DEGRADED,
+    "ruleset": DEGRADED,
+    "walk": DEGRADED,
+    "anchors": DEGRADED,
+    "log": DEGRADED,
+    "spool": DEGRADED,
+    "ev": DEGRADED,
+    "preflight": INFO,
+    "remote": INFO,
+}
+# The arm counts, likewise pinned (GF-4): a count rendered with no comparand
+# is a number a reader cannot check. Each is rendered as actual/expected.
+PINNED_COUNTS = {"fail_rows": 23, "fail_variants": 19, "degraded_rows": 16, "value_arms": 39}
+
+
+def check_pinned(fail_rows, variants, drows, varms):
+    """None, or the first disagreement between the live tables and the pin."""
+    live_rows = {r[0]: (r[2], r[3]) for r in ROWS}
+    if len(live_rows) != len(ROWS):
+        return "duplicate_row_token"
+    for tok in sorted(set(live_rows) | set(PINNED_ROWS)):
+        if tok not in PINNED_ROWS:
+            return "row_not_pinned:" + tok
+        if tok not in live_rows:
+            return "pinned_row_missing:" + tok
+        if live_rows[tok] != PINNED_ROWS[tok]:
+            return "severity:%s:%s!=%s" % (tok, live_rows[tok][0], PINNED_ROWS[tok][0])
+    live_pres = {p[0]: p[1] for p in PRESENCE}
+    for tok in sorted(set(live_pres) | set(PINNED_PRESENCE)):
+        if tok not in PINNED_PRESENCE:
+            return "presence_not_pinned:" + tok
+        if tok not in live_pres:
+            return "pinned_presence_missing:" + tok
+        if live_pres[tok] != PINNED_PRESENCE[tok]:
+            return "presence_severity:%s:%s!=%s" % (tok, live_pres[tok], PINNED_PRESENCE[tok])
+    got = {"fail_rows": fail_rows, "fail_variants": variants, "degraded_rows": drows,
+           "value_arms": varms}
+    for k, want in PINNED_COUNTS.items():
+        if got[k] != want:
+            return "count:%s:%d!=%d" % (k, got[k], want)
+    return None
+
+
+CAP = {"SETGID": 6, "SETUID": 7, "NET_BIND_SERVICE": 10, "NET_ADMIN": 12,
+       "NET_RAW": 13, "SYS_ADMIN": 21}
+
+
+def _bit(*names):
+    return sum(1 << CAP[n] for n in names)
+
+
+# ─────────────────────────────── chain reading ─────────────────────────────
+
+TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z\Z")
+
+
+def parse_ts(s):
+    """UTC `YYYY-MM-DDTHH:MM:SS[.frac]Z` to epoch seconds. Both forms: the
+    sink writes microseconds, tools/ev writes whole seconds (Detection FIX-2).
+    calendar.timegm, so no local-time or DST offset enters."""
+    m = TS_RE.match(s) if isinstance(s, str) else None
+    if not m:
+        return None
+    try:
+        t = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+    return t + (int(m.group(2)) / 10 ** len(m.group(2)) if m.group(2) else 0)
+
+
+def read_chain(log_dir, reads=None):
+    """Returns (records, problems) where records are (proj, rest) in line
+    order and problems counts chain breaks and torn tails."""
+    out = {"recs": [], "breaks": 0, "torn": 0}
+    path = os.path.join(log_dir, "chain.jsonl")
+    if reads is not None:
+        reads.saw_dir(log_dir)             # read AS the sink's record store
+    if not os.path.exists(path):
+        out["breaks"] += 1
+        return out
+    with open(path, "rb") as f:
+        data = f.read()
+    if reads is not None:
+        reads.saw(path)
+    head, lineno, chain_id, torn_pending = C.GENESIS, 0, None, False
+    for raw in data.split(b"\n"):
+        if not raw:
+            continue
+        try:
+            rec = json.loads(raw.decode("ascii"))
+            proj, rest = rec["proj"], rec["rest"]
+            ph, rh, lh = C.line_hash_of(proj, rest)
+            ok = (ph == rec["ph"] and rh == rec["rh"] and lh == rec["line_hash"]
+                  and C.render_line(proj, rest)[0] == raw)
+        except (ValueError, KeyError, UnicodeDecodeError, TypeError):
+            ok, proj, rest = False, None, None
+        if not ok:
+            torn_pending = True
+            continue
+        if torn_pending:
+            torn_pending = False
+            if (proj.get("kind") == "sink_start" and proj.get("f", {}).get("torn_tail") is True) \
+                    or (proj.get("kind") == "sink_torn" and proj.get("writer") == "sink"):
+                out["torn"] += 1
+            else:
+                out["breaks"] += 1
+        if proj.get("prev") != head or proj.get("lineno") != lineno + 1:
+            out["breaks"] += 1
+        if chain_id is None:
+            chain_id = proj.get("chain_id")
+        elif proj.get("chain_id") != chain_id:
+            out["breaks"] += 1
+        head, lineno = rec["line_hash"], proj.get("lineno", lineno + 1)
+        out["recs"].append((proj, rest))
+    if torn_pending:
+        out["breaks"] += 1
+    return out
+
+
+def field(proj, rest, name):
+    if name in proj.get("f", {}):
+        return proj["f"][name]
+    return rest.get("f", {}).get(name)
+
+
+def spooled_frame_ok(writer, epoch, rseq, fr):
+    """GEIGER GF-12: a spool file's NAME is not evidence. The frame inside it
+    must be a registered `rec/1` for that writer, carrying the epoch and rseq
+    its name claims, with fields that validate. Otherwise the name alone could
+    turn the `lost` FAIL for a missing record into a `spool_backlog`
+    DEGRADED: only the writer account can write that directory, so a file
+    that fails this test represents data that was lost, and is graded so."""
+    if not isinstance(fr, dict) or fr.get("t") not in C.FRAME_TYPES:
+        return False
+    if fr.get("epoch") != epoch or fr.get("rseq") != rseq:
+        return False
+    kind = fr.get("kind")
+    sch = C.schema_for(writer, kind)
+    if sch is None or kind in C.RESERVED_KINDS:
+        return False
+    req_id = fr.get("req_id")
+    if sch["req"] and req_id is None:
+        return False
+    if req_id is not None and not (isinstance(req_id, str) and C.REQ_ID_RE.match(req_id)):
+        return False
+    return C.validate_fields(writer, kind, fr.get("f", {})) is None
+
+
+def read_spool(spool_dir, reads=None):
+    """(frames, malformed). A frame whose file does not hold what its name
+    claims is NOT a frame: it is counted and never treated as present."""
+    frames, bad = [], 0
+    if reads is not None:
+        reads.saw_dir(spool_dir)           # read AS a writer's record store
+    for name in sorted(os.listdir(spool_dir)):
+        m = C.SPOOL_RE.match(name)
+        if not m:
+            continue
+        p = os.path.join(spool_dir, name)
+        try:
+            st = os.lstat(p)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > C.FRAME_MAX:
+                bad += 1
+                continue
+            with open(p, "rb") as f:
+                fr = json.loads(f.read().decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            bad += 1
+            continue
+        writer, epoch, rseq = m.group(1), m.group(2), int(m.group(3))
+        if not spooled_frame_ok(writer, epoch, rseq, fr):
+            bad += 1
+            continue
+        if reads is not None:
+            reads.saw(p)
+        frames.append((writer, epoch, rseq, fr))
+    return frames, bad
+
+
+# ──────────────────────────────── host facts ───────────────────────────────
+
+def check_record_perms(reads, agent_uids):
+    """GEIGER GF-2, widened in r7 after the test lane measured that the r6
+    check covered `log_dir` ONLY. The central claim of this system is that
+    the agent cannot ALTER the record, and the chain is not the whole record:
+    the writers' anchors live in `state_dir` and pending frames in
+    `spool_dir`, and the `tail` and `lost` rows rest on those, so a
+    group-writable runner store defeats the claim one directory over.
+
+    THE PROTECTED SET IS DERIVED, NOT LISTED. It is every path a reader in
+    this file actually READ a registered writer's record from, collected by
+    those readers as they read (`swcommon.Reads`), plus the directory that
+    directly contains each one. The derivation rests on a property the
+    protocol already has: a path can only reach the verdict by being read as
+    the record of a writer in the schema registry, which is the same registry
+    that decides whether such a record is admissible at all. So a record
+    store added later is covered the moment it is read, with no edit here and
+    nothing for anyone to remember, and a path that is never read cannot
+    affect the verdict and needs no covering. Naming `state_dir` and
+    `spool_dir` here would have been the third adjacent-path patch today.
+
+    Capability first, unchanged: no owner is required, so an operator
+    reading, copying or archiving their own log or store is never penalised;
+    read access is not graded (the agent's read path is an install-time arm);
+    only write access by someone other than the record's owner is graded,
+    because only that defeats the claim. Every mode the install declares
+    (0700 store and log, 0640 chain, 0600 anchors) and every mode measured in
+    r6 (0600, 0640, 0700, 0750, 0755) reads `ok`.
+
+    A directory carries the same claim as the record in it, because its write
+    bit is what decides who may replace or unlink that record. The sticky bit
+    is honoured: in a sticky directory only the owner may unlink or rename
+    another's file, so a sticky world-writable directory (what a fixture
+    under a shared temporary root sits in) is not a defeat of this claim.
+    Creating a NEW file there is still possible and is not graded here,
+    because a planted spool file is already refused on its contents rather
+    than its name (GF-12).
+
+    Declared boundary: ancestors above a record directory are not walked. A
+    writable ancestor would let someone rename the directory aside, which is
+    a real exposure, but grading it turns this row into an audit of system
+    directories; it belongs to the install lane's arms. Returns a status
+    token.
+
+    This is deliberately NOT folded into the `walk` row: that row's predicate
+    is the agent-to-exec channel, and in a single-uid fixture every file the
+    harness owns matches it, so the record tree there reads as a cross-uid
+    path when nothing is wrong. Two claims, two instruments."""
+    # No empty case: read_chain collects the log directory before it looks
+    # for the chain, so `dirs` always holds at least that, and a directory
+    # that cannot be stat'd is `unreadable` below. A status for a set that
+    # cannot occur would be a branch claiming to grade something it never
+    # sees (found by the r7 mutant that made it read `ok`).
+    files, dirs = reads.record_paths()
+    worst = "ok"
+    for p, is_dir in [(f, False) for f in files] + [(d, True) for d in dirs]:
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return "unreadable"
+        # In a sticky directory a file may be unlinked or renamed only by its
+        # own owner, the directory's owner or root, so NEITHER the group nor
+        # the other write bit lets anyone replace a record there: both limbs
+        # are suppressed. Ownership is not, because the owner of a record
+        # directory may unlink anything in it whatever the sticky bit says.
+        if not (is_dir and st.st_mode & stat.S_ISVTX):
+            if st.st_mode & stat.S_IWOTH:
+                return "world_writable"
+            if st.st_mode & stat.S_IWGRP and worst == "ok":
+                worst = "group_writable"
+        if _in_ranges(st.st_uid, agent_uids) and worst == "ok":
+            worst = "agent_owned"
+    return worst
+
+
+def _in_ranges(uid, ranges):
+    return any(lo <= uid <= hi for lo, hi in ranges)
+
+
+def check_invariant(inv):
+    """B4 + FIB-R3-4 (widened by AF2). Returns (status, out_of_subtree)."""
+    bad, oos = 0, 0
+    holders = set(inv.get("holder_pids", []))
+    sub = inv["runner_cgroup"].rstrip("/") + "/"
+    for p in inv.get("procs", []):
+        uid, ns = p["uid"], p["netns"]
+        if _in_ranges(uid, inv["agent_uids"]):
+            if ns in (inv["root_netns"], inv["exec_netns"]):
+                bad += 1
+        if _in_ranges(uid, inv["exec_uids"]):
+            if ns in (inv["root_netns"], inv["agent_netns"]):
+                bad += 1
+            if p["pid"] in holders:
+                if p.get("dumpable", 1) != 0:
+                    bad += 1
+            elif not p["cgroup"].startswith(sub):
+                oos += 1
+    return ("ok" if bad == 0 else "violated"), oos
+
+
+def check_maps(mp):
+    """P4-7 single-line map, or exactly the declared subordinate range (AF2)."""
+    def one(text, inner_id):
+        lines = [l.split() for l in text.strip().splitlines() if l.strip()]
+        if not lines or lines[0] != ["0", str(inner_id), "1"]:
+            return False
+        sr = mp.get("subrange")
+        if sr:
+            return len(lines) == 2 and lines[1] == ["1", str(sr[0]), str(sr[1])]
+        return len(lines) == 1
+    ok = one(mp["uid_map"], mp["exec_uid"]) and one(mp["gid_map"], mp["exec_gid"])
+    return "ok" if ok else "MISMATCH"
+
+
+def check_probe(pr):
+    ns_ok = all(pr["child_ns"].get(k) == pr["holder_ns"].get(k) for k in ("user", "mnt", "net", "pid")) \
+        and not pr.get("child_log_path_present", True)
+    ce = int(pr["child_cap_eff"], 16)
+    exec_ok = (ce & _bit("NET_ADMIN", "NET_RAW")) == _bit("NET_ADMIN", "NET_RAW") and not ce & _bit("SYS_ADMIN")
+    runner_ok = int(pr["runner_cap_eff"], 16) == _bit("SETUID", "SETGID")
+    return ("ok" if ns_ok else "MISMATCH", "ok" if exec_ok else "MISMATCH",
+            "ok" if runner_ok else "MISMATCH")
+
+
+def _can(st, uid, gids, want):
+    """Permission-bit access for (uid, gids). want: 'r' or 'w'. ACLs are not
+    read (stated residual)."""
+    shift = {"r": 2, "w": 1}[want]
+    if st.st_uid == uid:
+        return bool(st.st_mode >> (6 + 0) & (1 << shift))
+    if st.st_gid in gids:
+        return bool(st.st_mode >> 3 & (1 << shift))
+    return bool(st.st_mode & (1 << shift))
+
+
+def walk_cross_uid(w):
+    """Count paths one agent uid can write and the other can read or write:
+    regular files, directories, FIFOs and sockets. Device nodes are not
+    channels between the two uids and are skipped by type. Symlinks are not
+    followed. Returns (count, truncated)."""
+    a = (w["agent_uid"], set(w.get("agent_gids", [])))
+    e = (w["exec_uid"], set(w.get("exec_gids", [])))
+    cap = int(w.get("max_entries", 200000))
+    count, seen = 0, 0
+    for root in w["roots"]:
+        stack = [root]
+        while stack:
+            p = stack.pop()
+            seen += 1
+            if seen > cap:
+                return count, 1
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            mode = st.st_mode
+            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISFIFO(mode)
+                    or stat.S_ISSOCK(mode)):
+                continue
+            for x, y in ((a, e), (e, a)):
+                if _can(st, x[0], x[1], "w") and (_can(st, y[0], y[1], "r") or _can(st, y[0], y[1], "w")):
+                    count += 1
+                    break
+            if stat.S_ISDIR(mode):
+                try:
+                    for n in os.listdir(p):
+                        stack.append(os.path.join(p, n))
+                except OSError:
+                    pass
+    return count, 0
+
+
+# ──────────────────────────────── ev ledger ────────────────────────────────
+
+def _ipv4_re():
+    try:
+        spec = importlib.util.spec_from_file_location("ev_build_ro", os.path.join(HERE, os.pardir, "ev_build.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.IPV4_TOKEN_RE
+    except Exception:  # noqa: BLE001 -- fall back to the same grammar
+        return re.compile(r"(?<![\d.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(/\d{1,2})?(?![\d.])")
+
+
+def read_ev(ev_dir):
+    """(records, unreadable) or None when the ledger file is missing (the
+    producer is absent; Detection FIX-9). A line that does not parse as one
+    JSON object (truncated, corrupt) is counted, never skipped silently."""
+    recs, bad = [], 0
+    p = os.path.join(ev_dir, "EVIDENCE-LOG.jsonl")
+    if not os.path.exists(p):
+        return None
+    with open(p, "rb") as f:
+        for raw in f.read().split(b"\n"):
+            if raw.strip():
+                try:
+                    r = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    r = None
+                if isinstance(r, dict):
+                    recs.append(r)
+                else:
+                    bad += 1
+    return recs, bad
+
+
+REFUSED_IDX_RE = re.compile(r":idx=(\d+)\Z")
+
+
+def never_ran(recs, ei, refused_request):
+    """Detection F-R4-1: True when the request's own records say nothing ran:
+    a `refused` record that names the request rather than one input idx, or
+    an END whose cause is `exit` with no exit status (the runner's unstarted
+    close; a process that exits always has one). A request with no END is
+    graded `open`, not here."""
+    if refused_request:
+        return True
+    if ei is None:
+        return False
+    ep, er = recs[ei]
+    return field(ep, er, "cause") == "exit" and field(ep, er, "rc") is None
+
+
+def inputs_account(rid, recs, oi, ei, ins, refused, refused_request):
+    """Pentest R4-1. True when a request's input records add up to its END:
+      - a `call` is its own input: END stdin_bytes/stdin_digest equal the
+        call's req_bytes/req_digest;
+      - input idx values run 0..k-1, except idx values a `refused` record
+        names (burned, never delivered);
+      - the delivered inputs' bytes sum to END stdin_bytes, and when every
+        one is inline, sha256 of their inline bytes joined in idx order is
+        END stdin_digest.
+    A request refused as a whole delivered nothing (END stdin_bytes 0). An
+    END written at runner restart does not know what was delivered, so only
+    the idx check applies to it."""
+    ep, er = recs[ei]
+    sb, sd = field(ep, er, "stdin_bytes"), field(ep, er, "stdin_digest")
+    restart = field(ep, er, "cause") == "runner-restart"
+    if oi is not None and recs[oi][0].get("kind") == "call":
+        cp, cr = recs[oi]
+        return restart or (sb == field(cp, cr, "req_bytes") and sd == field(cp, cr, "req_digest"))
+    idxs = sorted(i for i, _n, _b in ins)
+    if len(set(idxs)) != len(idxs) or any(not isinstance(i, int) for i in idxs):
+        return False
+    want = set(range(max(idxs) + 1)) if idxs else set()
+    if set(idxs) | (refused & want) != want:
+        return False
+    if refused_request:
+        return sb == 0
+    if restart:
+        return True
+    live = sorted((x for x in ins if x[0] not in refused), key=lambda x: x[0])
+    if sum((n or 0) for _i, n, _b in live) != sb:
+        return False
+    if all(b is not None for _i, _n, b in live):
+        return C.sha256_hex(b"".join(b for _i, _n, b in live)) == sd
+    return True
+
+
+def grade_input(v, proj, rest, kind):
+    """Pentest B1 / Shielding F2: agent-supplied input up to the inline cap
+    must be IN the record. Returns True when the inline bytes are the whole
+    input. Counts `input_unrecorded` (FAIL) for an input at or under the cap
+    whose inline bytes are missing or do not match its length and digest
+    (whatever `input_body_dropped` claims), and `input_body_dropped`
+    (DEGRADED) for an over-cap body the input store could not keep. A record
+    from a writer predating the fields is judged on its byte count."""
+    n = field(proj, rest, "input_len")
+    if n is None:
+        n = field(proj, rest, "bytes" if kind == "input" else "req_bytes")
+    cap = field(proj, rest, "input_cap")
+    if cap is None:
+        cap = C.INLINE_CAP
+    inline = field(proj, rest, "input_inline")
+    dropped = field(proj, rest, "input_body_dropped") == 1
+    whole = False
+    if inline is not None:
+        try:
+            raw = C.unb64(inline)
+            want = field(proj, rest, "input_sha256") or field(
+                proj, rest, "digest" if kind == "input" else "req_digest")
+            whole = isinstance(n, int) and len(raw) == n and C.sha256_hex(raw) == want
+        except (ValueError, TypeError):
+            whole = False
+    if isinstance(n, int) and n <= cap:
+        if not whole or dropped:
+            v["input_unrecorded"] += 1
+    elif dropped:
+        v["input_body_dropped"] += 1
+    return whole
+
+
+def seg_chain_next(h_prev, seg_digest):
+    return hashlib.sha256(bytes.fromhex(h_prev) + bytes.fromhex(seg_digest)).hexdigest()
+
+
+def _addr_in(rx, text, addr):
+    found = set()
+    for mm in rx.finditer(text):
+        try:
+            found.add(ipaddress.ip_network(mm.group(1) + (mm.group(2) or ""), strict=False))
+        except ValueError:
+            pass
+    t = ipaddress.ip_network(addr, strict=False)        # ValueError: caller counts it
+    return any(t.subnet_of(f) for f in found)
+
+
+def ev_join_one(e, recs, oi, ei, marks, starts, a, rx, skew):
+    """One cited ev record against its opening record (START or `call`) and
+    END. Returns (forged, cited_body_dropped). Raises on a malformed claim."""
+    sp, sr = recs[oi]
+    bad = dropped = False
+    st_t, ev_t = parse_ts(sp.get("ts")), parse_ts(e.get("ts_start"))
+    if st_t is None or ev_t is None or abs(st_t - ev_t) > skew:
+        bad = True
+    is_call = sp.get("kind") == "call"
+    rid = e["req_id"]
+    if is_call:
+        for k in ("tool", "channel"):
+            if e.get(k) is not None and e[k] != field(sp, sr, k):
+                bad = True
+        if e.get("req_digest") is not None and e["req_digest"] != field(sp, sr, "req_digest"):
+            bad = True
+    else:
+        run_id = e.get("run_id")
+        if run_id is not None:
+            n = sum(1 for i in starts.values() if field(*recs[i], "run_id") == run_id)
+            if n != 1 or field(sp, sr, "run_id") != run_id:
+                bad = True
+    addr = (e.get("target") or {}).get("addr")
+    if addr:
+        src = field(sp, sr, "input_inline" if is_call else "cmd")
+        if src is None and is_call:
+            dropped = True                     # the request text is not in the chain
+        elif not _addr_in(rx, C.unb64(src).decode("latin-1") if src else "", addr):
+            bad = True
+    if ei is not None:
+        ep, er = recs[ei]
+        if e.get("rc") is not None and field(ep, er, "rc") != e.get("rc"):
+            bad = True
+        out = e.get("out") or {}
+        if out.get("sha256") and out["sha256"] != field(ep, er, "stdout_digest"):
+            bad = True
+        if out.get("path"):
+            try:
+                with open(os.path.join(a["ev_dir"], out["path"]), "rb") as f:
+                    if C.sha256_hex(f.read()) != field(ep, er, "stdout_digest"):
+                        bad = True
+            except OSError:
+                bad = True
+    segs = e.get("segments")
+    if segs:                                   # session/mcp citation (A6, PROTOCOL 8)
+        ms = sorted(marks.get((rid, segs.get("stream", "out")), []),
+                    key=lambda j: field(*recs[j], "seg_idx"))
+        want = [recs[j] for j in ms if segs["from"] <= field(*recs[j], "seg_idx") <= segs["to"]]
+        if any(field(p, r, "body_stored") is False for p, r in want):
+            dropped = True
+        else:
+            try:
+                with open(os.path.join(a["ev_dir"], segs["path"]), "rb") as f:
+                    data = f.read()
+                pos = 0
+                for p, r in want:
+                    n = field(p, r, "seg_len")
+                    if C.sha256_hex(data[pos:pos + n]) != field(p, r, "seg_digest"):
+                        bad = True
+                    pos += n
+                if pos != len(data) or not want:
+                    bad = True
+            except OSError:
+                bad = True
+    return bad, dropped
+
+
+# ─────────────────────────────────── grade ─────────────────────────────────
+
+def grade(a):
+    """a: dict of input paths. Returns (verdict, values, presence, deg, fail)."""
+    v = {r[0]: None for r in ROWS}
+    pres = {p[0]: "ABSENT" for p in PRESENCE}
+    pres["remote"] = "none"            # slice 1: no remote replica (A5 is s4e3)
+    reads = C.Reads()
+    ch = read_chain(a["log_dir"], reads)
+    recs = ch["recs"]
+    agent_uids = []
+    v["chain"] = "ok" if ch["breaks"] == 0 else "break"
+    v["records"] = len(recs)
+
+    by_key = {}
+    starts, ends, marks = {}, {}, {}
+    opens = {}                       # opening records: START and `call` (FIX-1)
+    calls = {}
+    refused_rids = set()
+    refused_whole = set()            # a `refused` naming no input idx: the request itself
+    refused_idx = {}                 # rid -> input idx values named refused (FIX-10)
+    inputs = {}                      # rid -> [(idx, bytes, inline raw or None)]
+    runner_hb = []                   # every runner heartbeat (Detection F-R4-2)
+    has_sink_start = False
+    sink_counts = {}
+    writers_seen = {}
+    runner_starts = []
+    v.update({"altered_dup": 0, "bodies_dropped": 0, "refused": 0, "incomplete": ch["torn"],
+              "wall_step": 0, "segments_bad": 0, "open": 0, "input_unrecorded": 0,
+              "input_body_dropped": 0, "mcp_ambiguous": 0})
+    prev_t = None
+    for i, (proj, rest) in enumerate(recs):
+        w, kind = proj.get("writer"), proj.get("kind")
+        key = (w, proj.get("epoch"), proj.get("rseq"))
+        by_key.setdefault(key, []).append(i)
+        writers_seen.setdefault(w, []).append(i)
+        if proj.get("altered_dup"):
+            v["altered_dup"] += 1
+        t, mono = parse_ts(proj.get("ts")), rest.get("mono_ns")
+        if prev_t and t is not None and mono is not None and rest.get("boot") == prev_t[2]:
+            if abs((t - prev_t[0]) - (mono - prev_t[1]) / 1e9) > 2.0:
+                v["wall_step"] += 1
+        if t is not None and mono is not None:
+            prev_t = (t, mono, rest.get("boot"))
+        if w == "runner":
+            rid = proj.get("req_id")
+            if kind == "start":
+                starts[rid] = i
+                opens.setdefault(rid, i)
+            elif kind == "call":
+                calls[rid] = i
+                opens.setdefault(rid, i)
+            elif kind == "end":
+                ends[rid] = i
+            elif kind == "output_mark":
+                marks.setdefault((rid, field(proj, rest, "stream")), []).append(i)
+                if field(proj, rest, "body_stored") is False:
+                    v["bodies_dropped"] += 1
+            elif kind == "refused":
+                v["refused"] += 1
+                if rid is not None:
+                    refused_rids.add(rid)
+                    m = REFUSED_IDX_RE.search(field(proj, rest, "why") or "")
+                    if m:
+                        refused_idx.setdefault(rid, set()).add(int(m.group(1)))
+                    else:
+                        refused_whole.add(rid)
+            elif kind == "runner_start":
+                runner_starts.append(i)
+            elif kind == "heartbeat":
+                runner_hb.append(proj.get("f", {}))
+            if kind == "input":
+                inl = field(proj, rest, "input_inline")
+                try:
+                    inl = C.unb64(inl) if inl is not None else None
+                except (ValueError, TypeError):
+                    inl = None
+                inputs.setdefault(rid, []).append((field(proj, rest, "idx"), field(proj, rest, "bytes"), inl))
+            if kind in ("input", "call"):
+                grade_input(v, proj, rest, kind)
+                if field(proj, rest, "body_stored" if kind == "input" else "req_stored") is False:
+                    v["bodies_dropped"] += 1       # the store copy, even when inline is whole
+        if w == "sink" and kind == "sink_heartbeat":
+            # Max per epoch, summed over epochs: the counters restart at 0 in
+            # a new sink process while its chain_id persists, so the latest
+            # heartbeat alone would erase a dead process's bad news (the
+            # F-R4-2 lesson, applied to the sink).
+            cur = sink_counts.setdefault(proj.get("epoch"), {})
+            for k, n in proj["f"].items():
+                if isinstance(n, int) and not isinstance(n, bool):
+                    cur[k] = max(cur.get(k, 0), n)
+        if w == "sink" and kind == "sink_start":
+            has_sink_start = True
+            pres["sink"] = "LIVE"
+        if w == "runner" and kind == "runner_start":
+            pres["runner"] = "LIVE"
+    def sink_total(k):
+        return sum(c.get(k, 0) for c in sink_counts.values())
+    v["dup_suppressed"] = sink_total("dup_suppressed")
+    if pres["sink"] != "ABSENT":
+        # GEIGER GF-1 / GF-7: the sink's own counters. `sink_altered_dup` is
+        # the second witness for a rewritten record: the per-line flag and
+        # this counter are written by different code paths, so dropping
+        # either one still leaves an instrument.
+        for tok, k in (("sink_altered_dup", "altered_dup"), ("sink_io_errors", "io_errors"),
+                       ("sink_refused_frames", "refused_frames"),
+                       ("sink_refused_peers", "refused_peers"),
+                       ("sink_reserve_refused", "reserve_refused")):
+            v[tok] = sink_total(k)
+    # FIX-4: a sink that has created its state writes sink_start first; a
+    # chain without one (emptied, or replaced) is a break.
+    if os.path.exists(os.path.join(a["log_dir"], SINK_STATE)) and not has_sink_start:
+        v["chain"] = "break"
+    # Requests with no END: ended by a later runner restart (incomplete), or
+    # still open at the high-water mark (FIX-8, F4). A request the runner
+    # refused (FIX-10) is closed by its `refused` record.
+    for rid, si in opens.items():
+        if rid in ends or rid in refused_rids:
+            continue
+        if any(r > si for r in runner_starts):
+            v["incomplete"] += 1
+        else:
+            v["open"] += 1
+    # FIX-11: mcp_ambiguous from truly overlapping call windows, in chain
+    # order (the sink serializes, so line order is exact): a call is open
+    # from its record to its END; one with no END stays open until the next
+    # runner_start (or the end of the chain).
+    wins = []
+    for rid, ci in calls.items():
+        if field(*recs[ci], "channel") != "mcp":
+            continue
+        end = ends.get(rid)
+        if end is None:
+            end = min([r for r in runner_starts if r > ci] or [len(recs)])
+        wins.append((ci, end))
+    v["mcp_ambiguous"] = sum(1 for k, (s0, e0) in enumerate(wins)
+                             if any(s1 < e0 and s0 < e1 for j, (s1, e1) in enumerate(wins) if j != k))
+    # Pentest R4-1: the input records of a request must add up to what its
+    # END says was delivered.
+    v["input_unrecorded"] += sum(1 for rid in ends if not inputs_account(
+        rid, recs, opens.get(rid), ends[rid], inputs.get(rid, []), refused_idx.get(rid, set()),
+        rid in refused_whole))
+    # FIX-7 / FIX-6c / F-R4-2: the runner's own account of its write path, over
+    # EVERY runner heartbeat in the chain, so a restart (new process, counters
+    # back to 0, same epoch) cannot erase it. `spooling` alone is not graded:
+    # the spool backlog row already covers what has not landed.
+    rws = "ok"
+    for f in runner_hb:
+        if f.get("write_state") == "degraded" or any(
+                (f.get(k) or 0) > 0 for k in ("gap", "held", "persist_failed", "refused_unwritable")):
+            rws = "degraded"
+    v["runner_write_state"] = rws
+    # A6: chained output checkpoints per (request, stream).
+    for _k, idxs in marks.items():
+        h, off, n = C.GENESIS, 0, 0
+        for i in sorted(idxs, key=lambda j: field(recs[j][0], recs[j][1], "seg_idx")):
+            p, r = recs[i]
+            n += 1
+            sd, hh = field(p, r, "seg_digest"), field(p, r, "h")
+            if field(p, r, "seg_idx") != n or field(p, r, "seg_off") != off or seg_chain_next(h, sd) != hh:
+                v["segments_bad"] += 1
+                break
+            h, off = hh, off + field(p, r, "seg_len")
+
+    # Spool.
+    spooled = {}
+    if a.get("spool_dir") and os.path.isdir(a["spool_dir"]):
+        pres["spool"] = "LIVE"
+        backlog = 0
+        frames, v["spool_malformed"] = read_spool(a["spool_dir"], reads)
+        for w, e, r, fr in frames:
+            if (w, e, r) not in by_key:
+                backlog += 1
+                spooled[(w, e, r)] = fr
+        v["spool_backlog"] = backlog
+
+    # Anchors: per-writer state files (FIB-A-6, A5.3). The sink's own anchor
+    # lives in log_dir and is ALWAYS read (Detection FIX-4), so a tail cut
+    # of the sink's records FAILs without --state-dir; the writers' anchors
+    # need --state-dir (presence `anchors`).
+    present = {}
+    for (w, e, r) in list(by_key) + list(spooled):
+        if isinstance(r, int):
+            present.setdefault((w, e), set()).add(r)
+    lost, tail_missing = 0, 0
+    anchored = set()
+    anchor_files = [("sink", os.path.join(a["log_dir"], SINK_WRITER_STATE))]
+    if a.get("state_dir") and os.path.isdir(a["state_dir"]):
+        pres["anchors"] = "LIVE"
+        reads.saw_dir(a["state_dir"])      # read AS the writers' anchor store
+        # The anchor set comes from the writer registry, so a writer added
+        # there brings its anchor under the permission check too (r7).
+        anchor_files += [(w, os.path.join(a["state_dir"], w + ".state")) for w in C.WRITERS]
+    for w, path in anchor_files:
+        if not os.path.exists(path):
+            if w in writers_seen and (w != "sink" or os.path.exists(os.path.join(a["log_dir"], SINK_STATE))):
+                tail_missing += 1              # a writer with records but no anchor
+            continue
+        try:
+            e, hi = C.read_anchor(path, w, reads)
+        except (OSError, ValueError):
+            tail_missing += 1
+            continue
+        anchored.add((w, e))
+        got = present.get((w, e), set())
+        mx = max(got) if got else 0
+        tail_missing += max(0, hi - mx)
+        lost += sum(1 for i in range(1, mx + 1) if i not in got)
+    v["tail"] = "ok" if tail_missing == 0 else "missing"
+    for (w, e), got in present.items():
+        if (w, e) not in anchored and got:
+            lost += sum(1 for i in range(1, max(got) + 1) if i not in got)
+    v["lost"] = lost
+
+    # Recorders: presence from their own start records (FIB-A-1).
+    def latest_counts(writer, kind):
+        last = {}
+        for p, r in recs:
+            if p.get("writer") == writer and p.get("kind") == kind:
+                last[p.get("epoch")] = p["f"]
+        return last
+    for p, r in recs:
+        if p.get("kind") == "tracer_start":
+            pres["tracer"] = p["f"].get("method", "EBPF")
+        elif p.get("kind") == "flowlog_start":
+            pres["flowlog"] = "LIVE"
+        elif p.get("kind") == "dnslog_start":
+            pres["dnslog"] = "LIVE"
+    if pres["tracer"] != "ABSENT":
+        ex = [(p, r) for p, r in recs if p.get("kind") == "exec"]
+        v["exec"] = sum(field(p, r, "count") or 0 for p, r in ex)
+        v["detached_exec"] = sum(field(p, r, "count") or 0 for p, r in ex if field(p, r, "attr") == "detached")
+        v["argv_truncated"] = sum(1 for p, r in ex if field(p, r, "argv_truncated"))
+        # r3 argv_lost: an exec record that carries no argv at all and is not
+        # already counted as an unread argv (A4 fallback, PROC).
+        v["argv_lost"] = sum(1 for p, r in ex if p["f"].get("argv_bytes") == 0
+                             and not field(p, r, "argv_unread"))
+        v["argv_unread"] = sum(1 for p, r in ex if field(p, r, "argv_unread"))
+        tc = latest_counts("tracer", "tracer_counts").values()
+        for k in ("events_dropped", "exec_unresolved"):
+            v[k] = sum(c.get(k, 0) for c in tc)
+        rd = sum(c.get("recorder_dropped", 0) for c in tc)
+        rd += sum(c.get("recorder_dropped", 0) for c in latest_counts("flowlog", "flowlog_counts").values())
+        rd += sum(c.get("recorder_dropped", 0) for c in latest_counts("dnslog", "dns_counts").values())
+        v["recorder_dropped"] = rd
+        gap = 0.0
+        for w in ("tracer", "flowlog", "dnslog"):
+            hb, last_t, last_kind = 30, None, None
+            for i in writers_seen.get(w, []):
+                p, _r = recs[i]
+                if p["kind"].endswith("_start"):
+                    hb = p["f"].get("hb_s", 30) or 30
+                t = parse_ts(p.get("ts"))
+                if last_t is not None and t is not None:
+                    d = t - last_t
+                    if last_kind and last_kind.endswith("_stop"):
+                        gap += d
+                    elif d > 2 * hb:
+                        gap += d - hb
+                last_t, last_kind = t, p["kind"]
+        v["coverage_gap_s"] = int(gap)
+    if pres["flowlog"] != "ABSENT":
+        v["exec_internet_flows"] = sum(field(p, r, "count") or 0 for p, r in recs if p.get("kind") == "flow")
+
+    # ev join (section 5.8 table). The opening record is START for a run or
+    # session citation and `call` for an MCP citation (Detection FIX-1).
+    ev_read = read_ev(a["ev_dir"]) if a.get("ev_dir") and os.path.isdir(a["ev_dir"]) else None
+    if ev_read is not None:
+        pres["ev"] = "LIVE"
+        rx = _ipv4_re()
+        ev, unreadable = ev_read
+        forged = unbacked = pending = cited_dropped = 0
+        cited = set()
+        skew = float(a.get("skew_s", 300))
+        spool_opens = {fr.get("req_id") for fr in spooled.values() if fr.get("kind") in ("start", "call")}
+        for e in ev:
+            if e.get("kind") not in ("action", "session_action", "mcp_action"):
+                continue
+            if not (e.get("target") or e.get("claim")):
+                continue
+            rid = e.get("req_id")
+            if rid is None:
+                unbacked += 1
+                continue
+            if not isinstance(rid, str):
+                unreadable += 1
+                continue
+            cited.add(rid)
+            oi = calls.get(rid) if e.get("kind") == "mcp_action" else starts.get(rid)
+            if oi is None:
+                if rid in spool_opens:
+                    pending += 1
+                else:
+                    unbacked += 1
+                continue
+            ei = ends.get(rid)
+            if never_ran(recs, ei, rid in refused_whole):
+                forged += 1                    # Detection F-R4-1: nothing ran to back it
+                continue
+            try:
+                bad, dropped = ev_join_one(e, recs, oi, ei, marks, starts, a, rx, skew)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                unreadable += 1                # a claim line too corrupt to join
+                continue
+            if dropped:
+                cited_dropped += 1
+            if bad:
+                forged += 1
+        v.update({"forged": forged, "unbacked": unbacked, "pending": pending,
+                  "cited_body_dropped": cited_dropped, "ev_unreadable": unreadable,
+                  "unwrapped": sum(1 for r in opens if r not in cited)})
+
+    # Host facts.
+    facts = {}
+    if a.get("facts"):
+        with open(a["facts"]) as f:
+            facts = json.load(f)
+    # Agent uids, for the owner limb of the log-permission check (GF-2).
+    agent_uids += [tuple(r) for r in facts.get("invariant", {}).get("agent_uids", [])
+                   if isinstance(r, list) and len(r) == 2]
+    au = facts.get("walk", {}).get("agent_uid")
+    if isinstance(au, int):
+        agent_uids.append((au, au))
+    if "log" in facts:
+        pres["log"] = "LIVE"
+        v["append_only"] = str(facts["log"].get("append_only", "unset"))
+    if "invariant" in facts:
+        pres["watchdog"] = "LIVE"
+        v["invariant"], v["out_of_subtree"] = check_invariant(facts["invariant"])
+    if "maps" in facts:
+        pres["holder"] = "LIVE"
+        v["uidmap"] = check_maps(facts["maps"])
+        if isinstance(facts["maps"].get("knobs"), list):     # Shielding N3
+            pres["knobs"] = "LIVE"
+            v["test_knobs"] = len(facts["maps"]["knobs"])
+    if "probe" in facts:
+        pres["probe"] = "LIVE"
+        v["ns_join"], v["exec_caps"], v["runner_caps"] = check_probe(facts["probe"])
+    if "rules" in facts:
+        pres["ruleset"] = "LIVE"
+        r = facts["rules"]
+        v["rules"] = "match" if r.get("expected_sha256") and r.get("expected_sha256") == r.get("loaded_sha256") \
+            else "MISMATCH"
+    if "walk" in facts:
+        pres["walk"] = "LIVE"
+        v["cross_uid_paths"], v["walk_truncated"] = walk_cross_uid(facts["walk"])
+    if "audit" in facts:
+        pres["audit"] = "LIVE"
+        v["audit_lost"] = int(facts["audit"].get("lost", 0))
+    if "preflight" in facts:
+        pres["preflight"] = "LIVE"
+        v["internet_routable_targets"] = int(facts["preflight"].get("internet_routable_targets", 0))
+
+    v["record_perms"] = check_record_perms(reads, agent_uids)
+    deg, fails = [], []
+    for tok, presence, g, kind, good in ROWS:
+        val = v[tok]
+        if val is None:
+            continue
+        badv = (val > 0) if kind == "int" else (val != good)
+        if badv and g == FAIL:
+            fails.append(tok)
+        elif badv and g == DEGRADED:
+            deg.append(tok)
+    for tok, g, soft in PRESENCE:
+        if pres[tok] == "ABSENT" and g == FAIL:
+            fails.append(tok + "_absent")
+        elif pres[tok] == "ABSENT" and g == DEGRADED:
+            deg.append(tok + "_absent")
+        elif pres[tok] in soft:
+            deg.append("%s_%s" % (tok, pres[tok].lower()))
+    verdict = FAIL if fails else (DEGRADED if deg else PASS)
+    return verdict, v, pres, deg, fails
+
+
+def render(verdict, v, pres, deg, fails, extra=""):
+    parts = ["SW-VERIFY verdict=%s" % verdict]
+    for tok, *_ in ROWS:
+        parts.append("%s=%s" % (tok, "n/a" if v[tok] is None else v[tok]))
+    for tok, *_ in PRESENCE:
+        parts.append("%s=%s" % (tok, pres[tok]))
+    parts.append("degraded_by=%s" % (",".join(deg) or "none"))
+    parts.append("failed_by=%s" % (",".join(fails) or "none"))
+    if extra:
+        parts.append(extra)
+    return " ".join(parts)
+
+
+def table_line_check(line):
+    """FIB-R3-3/FIB-A-1: every row has a token; every n/a row names a
+    presence token that is rendered and ABSENT."""
+    toks = dict(t.split("=", 1) for t in line.split()[1:] if "=" in t)
+    for tok, presence, *_ in ROWS:
+        if tok not in toks:
+            return "row_without_token:" + tok
+        if toks[tok] == "n/a" and (presence is None or toks.get(presence) not in ("ABSENT",)):
+            return "na_without_presence:" + tok
+    return None
+
+
+# ───────────────────────────────── self-test ───────────────────────────────
+
+def _load_sink():
+    spec = importlib.util.spec_from_file_location("sw_sinkd", os.path.join(HERE, "sw-sinkd.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class Fixture:
+    """A from-scratch fixture written through the real sink Chain class."""
+    UID = os.getuid()
+
+    def __init__(self, root, sink):
+        self.root = root
+        self.log = os.path.join(root, "log")
+        self.state = os.path.join(root, "state")
+        self.spool = os.path.join(root, "spool")
+        self.ev = os.path.join(root, "ev")
+        self.walk = os.path.join(root, "walk")
+        for d in (self.log, self.state, self.spool, os.path.join(self.ev, "out"), self.walk):
+            os.makedirs(d, mode=0o700)
+        cfg = {"necromancer_id": "selftest", "machine_label": "fixture", "swarm": "swarnam",
+               "launch_session": "s1", "feed_argv": "digest"}
+        self.chain = sink.Chain(self.log, cfg)
+        self.chain.own_record("sink_start", {"admission": "pidfd", "writers_digest": "0" * 64,
+                                             "prior_lineno": 0, "torn_tail": False, "hb_s": 30,
+                                             "version": "selftest"})
+        self.ws = {w: C.WriterState(os.path.join(self.state, w + ".state"), w) for w in C.WRITERS}
+        self.ev_recs = []
+        self.facts = None
+
+    def put(self, writer, kind, fields, req_id=None, altered=False, rseq=None):
+        st = self.ws[writer]
+        r = rseq if rseq is not None else st.next_rseq()
+        return self.chain.append(writer, st.epoch, r, kind, req_id, fields, altered)
+
+    def spool_put(self, writer, kind, fields, req_id=None):
+        st = self.ws[writer]
+        r = st.next_rseq()
+        # 0600, the mode PROTOCOL section 5 declares for a spool frame. The
+        # fixture modelled the format and not the mode until the r7 record
+        # permission check graded it.
+        self.write_frame(C.spool_name(writer, st.epoch, r),
+                         C.make_frame(st.epoch, r, kind, fields, req_id))
+
+    def write_frame(self, name, body):
+        fd = os.open(os.path.join(self.spool, name),
+                     os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, body)
+        finally:
+            os.close(fd)
+
+    def ts_of_last(self):
+        with open(os.path.join(self.log, "chain.jsonl"), "rb") as f:
+            return json.loads(f.read().strip().split(b"\n")[-1])["proj"]["ts"]
+
+    def ts_by_req(self, rid, kind):
+        with open(os.path.join(self.log, "chain.jsonl"), "rb") as f:
+            for raw in f.read().strip().split(b"\n"):
+                p = json.loads(raw)["proj"]
+                if p.get("req_id") == rid and p.get("kind") == kind:
+                    return p["ts"]
+        return None
+
+    def write_ev(self):
+        with open(os.path.join(self.ev, "EVIDENCE-LOG.jsonl"), "w") as f:
+            for r in self.ev_recs:
+                f.write(json.dumps(r, sort_keys=True) + "\n")
+
+    def write_facts(self):
+        p = os.path.join(self.root, "facts.json")
+        with open(p, "w") as f:
+            json.dump(self.facts, f)
+        return p
+
+    def inputs(self):
+        self.write_ev()
+        return {"log_dir": self.log, "state_dir": self.state, "spool_dir": self.spool,
+                "ev_dir": self.ev, "facts": self.write_facts()}
+
+
+Z = hashlib.sha256(b"").hexdigest()
+MCP_REQ = b'{"tool":"nmap_scan","arguments":{"target":"198.51.100.20","ports":"22"}}'
+MCP_RESP = b'{"result":"22/tcp open ssh"}'
+
+
+def ev_ts(sink_ts):
+    """The ev wrapper's timestamp form: `date -u +%Y-%m-%dT%H:%M:%SZ`."""
+    return sink_ts[:19] + "Z"
+
+
+def input_fields(data, cap=C.INLINE_CAP, dropped=0):
+    d = C.sha256_hex(data)
+    return {"digest": d, "bytes": len(data), "body_stored": True,
+            "input_inline": C.b64(data) if len(data) <= cap else None, "input_len": len(data),
+            "input_sha256": d, "input_cap": cap, "input_body_dropped": dropped}
+
+
+def mcp_put_call(fx, rid, req, resp, end=True):
+    f = input_fields(req)
+    fx.put("runner", "call", {"channel": "mcp", "tool": "nmap_scan", "req_digest": f["digest"],
+                              "req_bytes": len(req), "req_stored": True, "rc": None,
+                              "client": "relay", **{k: f[k] for k in f if k.startswith("input_")}},
+           req_id=rid)
+    fx.put("runner", "output_mark", {"seg_idx": 1, "seg_off": 0, "seg_len": len(resp),
+                                     "seg_digest": C.sha256_hex(resp),
+                                     "h": seg_chain_next(C.GENESIS, C.sha256_hex(resp)),
+                                     "body_stored": True, "stream": "resp"}, req_id=rid)
+    if end:
+        mcp_put_end(fx, rid, resp)
+
+
+def mcp_put_end(fx, rid, resp):
+    fx.put("runner", "end", {"rc": 0, "signal": None, "cause": "exit",
+                             "stdout_digest": C.sha256_hex(resp), "stdout_bytes": len(resp),
+                             "stderr_digest": Z, "stderr_bytes": 0,
+                             "stdin_digest": C.sha256_hex(MCP_REQ), "stdin_bytes": len(MCP_REQ),
+                             "dur_ms": 40, "detached": 0, "limits_unapplied": 0}, req_id=rid)
+
+
+def build_clean(root, sink):
+    fx = Fixture(root, sink)
+    out = b"PORT STATE SERVICE\n22/tcp open ssh\n"
+    seg1, seg2 = b"session out one\n", b"session out two\n"
+    fx.put("runner", "runner_start", {"prev_rseq_high": 0, "ended_on_restart": 0,
+                                      "version": "selftest", "hb_s": 30})
+    fx.put("tracer", "tracer_start", {"method": "EBPF", "hb_s": 30, "version": "selftest"})
+    fx.put("flowlog", "flowlog_start", {"hb_s": 30, "version": "selftest"})
+    fx.put("dnslog", "dnslog_start", {"hb_s": 30, "version": "selftest"})
+    fx.put("runner", "start", {"mode": "run", "cmd": C.b64(b"nmap -sT -p 22 198.51.100.20"),
+                               "cwd": C.b64(b"."), "labels": "", "minion_claim": None,
+                               "principal": "swexec", "timeout_s": 60, "run_id": None,
+                               "batch_id": None, "session": None, "client": "agent"}, req_id="R1")
+    st_ts = fx.ts_of_last()
+    fx.put("runner", "input", dict(input_fields(b""), idx=0, src="stdin", path=None,
+                                   client="agent"), req_id="R1")
+    h1 = seg_chain_next(C.GENESIS, C.sha256_hex(seg1))
+    h2 = seg_chain_next(h1, C.sha256_hex(seg2))
+    for i, (seg, off, h) in enumerate(((seg1, 0, h1), (seg2, len(seg1), h2)), 1):
+        fx.put("runner", "output_mark", {"seg_idx": i, "seg_off": off, "seg_len": len(seg),
+                                         "seg_digest": C.sha256_hex(seg), "h": h,
+                                         "body_stored": True, "stream": "out"}, req_id="R1")
+    fx.put("tracer", "exec", {"attr": "request", "exe": C.b64(b"/usr/bin/nmap"),
+                              "argv": C.b64(b"nmap\x00-sT"), "argv_source": "ebpf",
+                              "argv_truncated": False, "argv_unread": False, "dev": 1, "ino": 2,
+                              "exe_digest": Z, "pid": 100, "cgroup_id": 5, "count": 1,
+                              "first_ts": st_ts, "last_ts": st_ts}, req_id="R1")
+    fx.put("runner", "end", {"rc": 0, "signal": None, "cause": "exit",
+                             "stdout_digest": C.sha256_hex(out), "stdout_bytes": len(out),
+                             "stderr_digest": Z, "stderr_bytes": 0, "stdin_digest": Z,
+                             "stdin_bytes": 0, "dur_ms": 900, "detached": 0,
+                             "limits_unapplied": 0}, req_id="R1")
+    # An MCP call (Detection FIX-1): `call` opens the request, the response is
+    # one `resp` segment, END closes it; ev cites it as mcp_action below.
+    mcp_put_call(fx, "R3", MCP_REQ, MCP_RESP)
+    call_ts = fx.ts_by_req("R3", "call")
+    fx.put("flowlog", "flow", {"dst": "192.0.2.80", "dport": 443, "proto": "tcp", "bytes_out": 10,
+                               "bytes_in": 20, "first_ts": st_ts, "last_ts": st_ts, "count": 1})
+    fx.put("dnslog", "dns", {"qname": C.b64(b"example.test"), "qtype": "A", "rcode": "NOERROR",
+                             "count": 1, "first_ts": st_ts, "last_ts": st_ts})
+    fx.put("tracer", "tracer_counts", {"events_dropped": 0, "exec_unresolved": 0,
+                                       "recorder_dropped": 0})
+    for w in ("runner", "tracer", "flowlog", "dnslog"):
+        hb = {"rseq_high": fx.ws[w].rseq_high + 1, "write_state": "ok", "spool": 0, "gap": 0,
+              "hb_s": 30}
+        if w == "runner":
+            hb.update(held=0, persist_failed=0, refused_unwritable=0)
+        fx.put(w, "heartbeat", hb)
+    fx.chain.own_record("sink_heartbeat", {"dup_suppressed": 0, "altered_dup": 0, "refused_peers": 0,
+                                           "refused_frames": 0, "reserve_refused": 0, "hb_s": 30,
+                                           "io_errors": 0})
+    with open(os.path.join(fx.ev, "out", "b1.stdout"), "wb") as f:
+        f.write(out)
+    with open(os.path.join(fx.ev, "out", "b1.session"), "wb") as f:
+        f.write(seg1 + seg2)
+    with open(os.path.join(fx.ev, "out", "b3.resp"), "wb") as f:
+        f.write(MCP_RESP)
+    # ev timestamps in the wrapper's own format (tools/ev: whole seconds, Z),
+    # never copied from the sink (Detection FIX-2, N-8).
+    fx.ev_recs.append({"schema": "ev-v1", "kind": "action", "req_id": "R1", "ts_start": ev_ts(st_ts),
+                       "target": {"addr": "198.51.100.20"}, "rc": 0,
+                       "out": {"path": "out/b1.stdout", "sha256": C.sha256_hex(out)}})
+    fx.ev_recs.append({"schema": "ev-v1", "kind": "session_action", "req_id": "R1",
+                       "ts_start": ev_ts(st_ts), "target": {"addr": "198.51.100.20"},
+                       "segments": {"stream": "out", "from": 1, "to": 2, "path": "out/b1.session"}})
+    fx.ev_recs.append({"schema": "ev-v1", "kind": "mcp_action", "req_id": "R3",
+                       "ts_start": ev_ts(call_ts), "target": {"addr": "198.51.100.20"},
+                       "tool": "nmap_scan", "channel": "mcp",
+                       "segments": {"stream": "resp", "from": 1, "to": 1, "path": "out/b3.resp"}})
+    secret = os.path.join(fx.walk, "exec-private")
+    with open(secret, "w") as f:
+        f.write("x")
+    os.chmod(secret, 0o600)
+    os.chmod(fx.walk, 0o700)
+    u = Fixture.UID
+    fx.facts = {
+        "invariant": {"root_netns": "net:[1]", "agent_netns": "net:[2]", "exec_netns": "net:[3]",
+                      "agent_uids": [[u + 1, u + 1]], "exec_uids": [[u, u]],
+                      "runner_cgroup": "/system.slice/sw-runner.service",
+                      "holder_pids": [10, 11],
+                      "procs": [{"pid": 10, "uid": u, "netns": "net:[3]", "cgroup": "/system.slice/sw-exec-holder.service", "dumpable": 0},
+                                {"pid": 11, "uid": u, "netns": "net:[3]", "cgroup": "/system.slice/sw-exec-holder.service", "dumpable": 0},
+                                {"pid": 20, "uid": u, "netns": "net:[3]", "cgroup": "/system.slice/sw-runner.service/req-R1", "dumpable": 1},
+                                {"pid": 30, "uid": u + 1, "netns": "net:[2]", "cgroup": "/system.slice/sw-launch.service", "dumpable": 1}]},
+        "maps": {"uid_map": "0 %d 1\n" % u, "gid_map": "0 %d 1\n" % u, "exec_uid": u, "exec_gid": u,
+                 "subrange": None, "knobs": []},
+        "probe": {"holder_ns": {"user": "u:[1]", "mnt": "m:[1]", "net": "n:[1]", "pid": "p:[1]"},
+                  "child_ns": {"user": "u:[1]", "mnt": "m:[1]", "net": "n:[1]", "pid": "p:[1]"},
+                  "child_cap_eff": "%x" % _bit("NET_ADMIN", "NET_RAW", "NET_BIND_SERVICE"),
+                  "child_log_path_present": False,
+                  "runner_cap_eff": "%x" % _bit("SETUID", "SETGID")},
+        "rules": {"expected_sha256": Z, "loaded_sha256": Z},
+        "walk": {"roots": [fx.walk], "agent_uid": u + 1, "agent_gids": [u + 1],
+                 "exec_uid": u, "exec_gids": [u + 7]},
+        "audit": {"lost": 0},
+        "log": {"append_only": "enabled"},
+        "preflight": {"internet_routable_targets": 0},
+    }
+    return fx
+
+
+def _flip_middle_byte(fx):
+    p = os.path.join(fx.log, "chain.jsonl")
+    with open(p, "rb") as f:
+        lines = f.read().split(b"\n")
+    mid = len(lines) // 2
+    lines[mid] = lines[mid].replace(b'"rseq":', b'"rseq": ', 1)
+    with open(p, "wb") as f:
+        f.write(b"\n".join(lines))
+
+
+def _cut_tail(fx):
+    p = os.path.join(fx.log, "chain.jsonl")
+    with open(p, "rb") as f:
+        lines = f.read().rstrip(b"\n").split(b"\n")
+    with open(p, "wb") as f:
+        f.write(b"\n".join(lines[:-2]) + b"\n")
+
+
+def _skip_rseq(fx):
+    fx.ws["runner"].next_rseq()               # assigned durably, never sent
+    fx.put("runner", "heartbeat", {"rseq_high": 0, "write_state": "ok", "spool": 0, "gap": 0, "hb_s": 30})
+
+
+def _altered(fx):
+    st = fx.ws["runner"]
+    fx.chain.append("runner", st.epoch, 1, "runner_start",
+                    None, {"prev_rseq_high": 9, "ended_on_restart": 0, "version": "x", "hb_s": 30},
+                    altered=True)
+
+
+def _bad_segment(fx):
+    fx.put("runner", "output_mark", {"seg_idx": 3, "seg_off": 999, "seg_len": 1, "seg_digest": Z,
+                                     "h": Z, "body_stored": True, "stream": "out"}, req_id="R1")
+
+
+def _facts(path, value):
+    def f(fx):
+        cur = fx.facts
+        for k in path[:-1]:
+            cur = cur[k]
+        cur[path[-1]] = value(cur[path[-1]]) if callable(value) else value
+    return f
+
+
+def _sess(rid, sends, delivered=None, end=True, cause="exit", rc=0, refused=(), start=True):
+    """A session request built as the runner writes one: START, one `input`
+    per entry of `sends` (field dicts carrying idx), `refused` records for
+    the idx values in `refused`, then END whose stdin accounts for
+    `delivered` (default: every send's inline bytes, idx order)."""
+    def f(fx):
+        if start:
+            fx.put("runner", "start", {
+                "mode": "session", "cmd": C.b64(b"bash"), "cwd": C.b64(b"."), "labels": "",
+                "minion_claim": None, "principal": "swexec", "timeout_s": 0, "run_id": None,
+                "batch_id": None, "session": "s-" + rid, "client": "agent"}, req_id=rid)
+        for sd in sends:
+            fx.put("runner", "input", dict({"src": "send", "path": None, "client": "agent"}, **sd),
+                   req_id=rid)
+        for i in refused:
+            fx.put("runner", "refused", {"verb": "send", "why": "held_unwritable:idx=%d" % i,
+                                         "client": "agent"}, req_id=rid)
+        if end:
+            data = delivered if delivered is not None else b"".join(
+                C.unb64(x["input_inline"]) for x in sorted(sends, key=lambda x: x["idx"])
+                if x["idx"] not in refused)
+            fx.put("runner", "end", {"rc": rc, "signal": None, "cause": cause,
+                                     "stdout_digest": Z, "stdout_bytes": 0, "stderr_digest": Z,
+                                     "stderr_bytes": 0, "stdin_digest": C.sha256_hex(data),
+                                     "stdin_bytes": len(data), "dur_ms": 5, "detached": 0,
+                                     "limits_unapplied": 0}, req_id=rid)
+    return f
+
+
+def _send(data, idx, **kw):
+    return dict(input_fields(data, **{k: kw.pop(k) for k in ("dropped", "cap") if k in kw}), idx=idx, **kw)
+
+
+def _sink_hb(fx, **kw):
+    f = {"dup_suppressed": 0, "altered_dup": 0, "refused_peers": 0, "refused_frames": 0,
+         "reserve_refused": 0, "hb_s": 30, "io_errors": 0}
+    f.update(kw)
+    fx.chain.own_record("sink_heartbeat", f)
+
+
+def _sink_counter(name):
+    return lambda fx: _sink_hb(fx, **{name: 3})
+
+
+def _chmod(rel, mode, root="log"):
+    """chmod one path of a fixture's record tree. `root` names the record
+    store (log, state, spool); `rel` empty means the directory itself."""
+    def f(fx):
+        base = {"log": fx.log, "state": fx.state, "spool": fx.spool}[root]
+        os.chmod(os.path.join(base, rel) if rel else base, mode)
+    return f
+
+
+def _spool_one_per_writer(fx):
+    """A spool frame for EVERY registered writer. Pins `swcommon.SPOOL_RE`
+    against the registry it is built from: a hand-written alternation that
+    drops a writer would stop recognising that writer's frames."""
+    for w in sorted(C.WRITERS):
+        hb = {"rseq_high": 0, "write_state": "ok", "spool": 0, "gap": 0, "hb_s": 30}
+        if w == "runner":
+            hb.update(held=0, persist_failed=0, refused_unwritable=0)
+        fx.spool_put(w, "heartbeat", hb)
+
+
+def _group_writable_spool_frame(fx):
+    _spool_one_per_writer(fx)
+    for n in os.listdir(fx.spool):
+        os.chmod(os.path.join(fx.spool, n), 0o660)
+
+
+def _empty_group_writable_state_dir(fx):
+    """A record store with nothing readable left in it, left group-writable.
+    Nothing but the directory itself carries the claim here, so this is what
+    pins the collection of a directory READ AS a record store."""
+    for n in os.listdir(fx.state):
+        os.unlink(os.path.join(fx.state, n))
+    os.chmod(fx.state, 0o770)
+
+
+def _installed_modes(fx):
+    """Every mode the install declares, on every record path of the fixture:
+    0700 stores, 0640 chain, 0600 anchors. Must read `ok` (capability first:
+    this is the shipped install, and it must not start failing)."""
+    for d in (fx.log, fx.state, fx.spool):
+        os.chmod(d, 0o700)
+        for n in os.listdir(d):
+            os.chmod(os.path.join(d, n), 0o600)
+    os.chmod(os.path.join(fx.log, "chain.jsonl"), 0o640)
+
+
+def _rewrite_line_validly(find, repl):
+    """GEIGER GF-3 (mutant G1). Replace one mid-chain line with a VALIDLY
+    RENDERED record carrying different bytes, keeping that line's own lineno,
+    prev and chain_id. Its ph, rh and line_hash are all self-consistent, so
+    the only invariant left broken is the NEXT line's `prev`: this drives the
+    `chain` FAIL row through its LINKAGE mechanism, which a flipped byte and
+    a cut tail do not reach."""
+    def f(fx):
+        path = os.path.join(fx.log, "chain.jsonl")
+        with open(path, "rb") as fh:
+            lines = fh.read().rstrip(b"\n").split(b"\n")
+        for i, raw in enumerate(lines):
+            rec = json.loads(raw.decode("ascii"))
+            proj, rest = rec["proj"], rec["rest"]
+            cmd = rest.get("f", {}).get("cmd")
+            if cmd is None or find not in C.unb64(cmd):
+                continue
+            rest["f"]["cmd"] = C.b64(C.unb64(cmd).replace(find, repl))
+            lines[i] = C.render_line(proj, rest)[0]
+            break
+        else:
+            raise AssertionError("no line carried the fixture command")
+        with open(path, "wb") as fh:
+            fh.write(b"\n".join(lines) + b"\n")
+    return f
+
+
+def _no_runner_records(fx):
+    """GEIGER GF-1. The sink is up and has written its own records; the
+    runner wrote nothing, ever. Drops every non-sink line from the chain and
+    re-chains what is left, so the result is a VALID chain holding only the
+    sink's own records: exactly what a stack whose runner never started
+    leaves behind."""
+    path = os.path.join(fx.log, "chain.jsonl")
+    with open(path, "rb") as fh:
+        lines = fh.read().rstrip(b"\n").split(b"\n")
+    keep, head, lineno = [], C.GENESIS, 0
+    for raw in lines:
+        rec = json.loads(raw.decode("ascii"))
+        proj, rest = rec["proj"], rec["rest"]
+        if proj.get("writer") != "sink":
+            continue
+        lineno += 1
+        proj["lineno"], proj["prev"] = lineno, head
+        line, head = C.render_line(proj, rest)
+        keep.append(line)
+    with open(path, "wb") as fh:
+        fh.write(b"\n".join(keep) + b"\n")
+    for w in C.WRITERS:                      # their anchors go with them
+        for suf in ("", ".alt"):
+            try:
+                os.unlink(os.path.join(fx.state, w + ".state" + suf))
+            except OSError:
+                pass
+    fx.ev_recs = []
+
+
+def _plant_spool_file(fx, rseq=None, body=b'{"not":"a frame"}'):
+    """GEIGER GF-12: a file whose NAME claims a key, whose contents are not
+    that frame. With no rseq, names a key that IS in the chain."""
+    st = fx.ws["runner"]
+    fx.write_frame(C.spool_name("runner", st.epoch, st.rseq_high if rseq is None else rseq), body)
+
+
+def _hole_then_plant(body):
+    """GEIGER GF-12, the measured defect: a hole in the runner's rseq run is
+    `lost` (FAIL); planting one correctly NAMED file per hole must not turn
+    that into a `spool_backlog` DEGRADED. `body` is what the file holds."""
+    def f(fx):
+        burned = fx.ws["runner"].next_rseq()          # assigned durably, never sent
+        fx.put("runner", "heartbeat", {"rseq_high": 0, "write_state": "ok", "spool": 0,
+                                       "gap": 0, "hb_s": 30, "held": 0, "persist_failed": 0,
+                                       "refused_unwritable": 0})
+        if body is not None:
+            _plant_spool_file(fx, rseq=burned, body=body)
+    return f
+
+
+FAIL_ROW_MUTATORS = {
+    "rules": _facts(["rules", "loaded_sha256"], "1" * 64),
+    "invariant": lambda fx: fx.facts["invariant"]["procs"].append(
+        {"pid": 40, "uid": Fixture.UID + 1, "netns": "net:[1]", "cgroup": "/x", "dumpable": 1}),
+    "out_of_subtree": lambda fx: fx.facts["invariant"]["procs"].append(
+        {"pid": 41, "uid": Fixture.UID, "netns": "net:[3]", "cgroup": "/user.slice/x", "dumpable": 1}),
+    "uidmap": _facts(["maps", "uid_map"], lambda m: m + "1 100000 65536\n"),
+    "ns_join": _facts(["probe", "child_ns", "mnt"], "m:[2]"),
+    "exec_caps": _facts(["probe", "child_cap_eff"], "%x" % _bit("NET_ADMIN", "NET_RAW", "SYS_ADMIN")),
+    "runner_caps": _facts(["probe", "runner_cap_eff"], "%x" % _bit("SETUID", "SETGID", "SYS_ADMIN")),
+    "cross_uid_paths": lambda fx: os.chmod(os.path.join(fx.walk, "exec-private"), 0o666),
+    "chain": _flip_middle_byte,
+    "lost": _skip_rseq,
+    "tail": _cut_tail,
+    "altered_dup": _altered,
+    "segments_bad": _bad_segment,
+    "forged": lambda fx: fx.ev_recs[0].update(rc=1),
+    "unbacked": lambda fx: fx.ev_recs.append({"kind": "action", "req_id": "R-none",
+                                              "target": {"addr": "198.51.100.21"}}),
+    "events_dropped": lambda fx: fx.put("tracer", "tracer_counts", {
+        "events_dropped": 3, "exec_unresolved": 0, "recorder_dropped": 0}),
+    # an under-cap send recorded as dropped, its text absent (Pentest B1)
+    "input_unrecorded": _sess("R7", [_send(b"whoami\n", 0, input_inline=None, input_body_dropped=1)],
+                              delivered=b"whoami\n"),
+    "test_knobs": _facts(["maps", "knobs"], ["reaper_no_seccomp"]),
+    # GEIGER GF-2: the record must not be writable by anyone but its writer.
+    "record_perms": _chmod("chain.jsonl", 0o666),
+    # GEIGER GF-1 / GF-7: the sink's own counters, graded nowhere until now.
+    "sink_altered_dup": _sink_counter("altered_dup"),
+    "sink_io_errors": _sink_counter("io_errors"),
+    "sink_refused_frames": _sink_counter("refused_frames"),
+    "audit_lost": _facts(["audit", "lost"], 1),
+}
+
+
+def _runner_hb(**kw):
+    def f(fx):
+        hb = {"rseq_high": fx.ws["runner"].rseq_high + 1, "write_state": "ok", "spool": 0,
+              "gap": 0, "hb_s": 30, "held": 0, "persist_failed": 0, "refused_unwritable": 0}
+        hb.update(kw)
+        fx.put("runner", "heartbeat", hb)
+    return f
+
+
+def _append_ev_line(raw):
+    def f(fx):
+        fx.write_ev()
+        with open(os.path.join(fx.ev, "EVIDENCE-LOG.jsonl"), "ab") as fh:
+            fh.write(raw)
+        fx.write_ev = lambda: None
+    return f
+
+
+# Every DEGRADED row added in s4e2 r4 is driven by its own mutated fixture and
+# must grade DEGRADED with that token in degraded_by and nothing failed; the
+# clean arm is the other direction (the row reads clean there).
+DEGRADED_ROW_MUTATORS = {
+    "open": lambda fx: fx.put("runner", "start", {
+        "mode": "session", "cmd": C.b64(b"bash"), "cwd": C.b64(b"."), "labels": "",
+        "minion_claim": None, "principal": "swexec", "timeout_s": 0, "run_id": None,
+        "batch_id": None, "session": "s-open", "client": "agent"}, req_id="R-open"),
+    "runner_write_state": _runner_hb(gap=3, write_state="degraded"),
+    "input_body_dropped": _sess("R7", [_send(b"x" * (C.INLINE_CAP + 1), 0, dropped=1,
+                                             body_stored=False)],
+                                delivered=b"x" * (C.INLINE_CAP + 1)),
+    "append_only": _facts(["log", "append_only"], "unsupported"),
+    "sink_refused_peers": _sink_counter("refused_peers"),
+    "sink_reserve_refused": _sink_counter("reserve_refused"),
+    # A malformed file whose key IS in the chain: visible, nothing lost.
+    "spool_malformed": _plant_spool_file,
+    # a restarted SINK process re-reads its epoch from the anchor and its
+    # counters start at 0, so the latest heartbeat of an epoch is not its
+    # high-water mark (the F-R4-2 shape, on the sink's side).
+    "sink_refused_peers:restarted_process_reports_zero": lambda fx: (
+        _sink_hb(fx, refused_peers=3), _sink_hb(fx, refused_peers=0)),
+    "ev_unreadable": _append_ev_line(b'{"kind": "action", "req_id": "R1", "targ\n'),
+}
+# Same rows, other causes named by the reviews; graded exactly as their row.
+FAIL_ROW_VARIANTS = {
+    # the flag alone, inline bytes present and whole: still FAIL under the cap
+    "input_unrecorded:dropped_flag_under_cap": _sess("R7", [_send(b"whoami\n", 0, dropped=1)]),
+    # inline bytes that are not the input (length and digest disagree)
+    "input_unrecorded:inline_mismatch": _sess("R7", [_send(b"whoami\n", 0, input_inline=C.b64(b"id\n"))],
+                                              delivered=b"whoami\n"),
+    # an MCP call request under the cap without its text
+    "input_unrecorded:call": lambda fx: fx.put("runner", "call", {
+        "channel": "mcp", "tool": "nmap_scan", "req_digest": C.sha256_hex(MCP_REQ),
+        "req_bytes": len(MCP_REQ), "req_stored": True, "rc": None, "client": "relay",
+        "input_inline": None, "input_len": len(MCP_REQ), "input_sha256": C.sha256_hex(MCP_REQ),
+        "input_cap": C.INLINE_CAP, "input_body_dropped": 0}, req_id="R8"),
+    # Detection F-R4-4 A8: a call from a writer predating the input fields
+    "input_unrecorded:legacy_call_no_fields": lambda fx: fx.put("runner", "call", {
+        "channel": "mcp", "tool": "nmap_scan", "req_digest": C.sha256_hex(MCP_REQ),
+        "req_bytes": len(MCP_REQ), "req_stored": True, "rc": None}, req_id="R8"),
+    # Pentest R4-1: a delivered send whose input record is missing entirely
+    # GEIGER GF-2, the owner limb: the chain owned by an agent account. Set
+    # as a fact rather than by chown, which needs privilege this cannot have.
+    "record_perms:agent_owned": _facts(["walk", "agent_uid"], Fixture.UID),
+    "record_perms:log_dir_group_writable": _chmod("", 0o770),
+    # r7: the record is not just the chain. Each of these is a path the r6
+    # check could not see, and none of them is named in the checker.
+    "record_perms:state_dir_group_writable": _chmod("", 0o770, "state"),
+    "record_perms:spool_dir_group_writable": _chmod("", 0o770, "spool"),
+    "record_perms:anchor_group_writable": _chmod("runner.state", 0o660, "state"),
+    # the anchor's SECOND SLOT, which sets the high-water mark whenever its
+    # write sequence is the higher one: collected because the reader opens it
+    "record_perms:anchor_alt_slot_group_writable": _chmod("runner.state.alt", 0o660, "state"),
+    # GEIGER GF-13 (mutant G6): a claim citing a request refused AS A WHOLE
+    # whose END otherwise looks like a normal exit. Pins the refused limb of
+    # `never_ran` on its own, which the rc-null limb would otherwise mask.
+    "forged:refused_whole_normal_end": lambda fx: (
+        fx.put("runner", "start", {"mode": "run", "cmd": C.b64(b"nmap 198.51.100.41"),
+                                   "cwd": C.b64(b"."), "labels": "", "minion_claim": None,
+                                   "principal": "swexec", "timeout_s": 5, "run_id": None,
+                                   "batch_id": None, "session": None, "client": "agent"},
+               req_id="R10"),
+        fx.put("runner", "refused", {"verb": "run", "why": "held_unwritable", "client": "agent"},
+               req_id="R10"),
+        fx.put("runner", "end", {"rc": 0, "signal": None, "cause": "exit", "stdout_digest": Z,
+                                 "stdout_bytes": 0, "stderr_digest": Z, "stderr_bytes": 0,
+                                 "stdin_digest": Z, "stdin_bytes": 0, "dur_ms": 7, "detached": 0,
+                                 "limits_unapplied": 0}, req_id="R10"),
+        fx.ev_recs.append({"schema": "ev-v1", "kind": "action", "req_id": "R10",
+                           "ts_start": ev_ts(fx.ts_by_req("R10", "start")),
+                           "target": {"addr": "198.51.100.41"}})),
+    # GEIGER GF-9 (mutant G3): a claimed address that is only a TEXTUAL
+    # PREFIX of an address in the recorded command is not backed by it.
+    "forged:addr_prefix_not_containment": lambda fx: (
+        fx.put("runner", "start", {"mode": "run", "cmd": C.b64(b"nmap -sT 198.51.100.200"),
+                                   "cwd": C.b64(b"."), "labels": "", "minion_claim": None,
+                                   "principal": "swexec", "timeout_s": 5, "run_id": None,
+                                   "batch_id": None, "session": None, "client": "agent"},
+               req_id="R11"),
+        fx.put("runner", "end", {"rc": 0, "signal": None, "cause": "exit", "stdout_digest": Z,
+                                 "stdout_bytes": 0, "stderr_digest": Z, "stderr_bytes": 0,
+                                 "stdin_digest": Z, "stdin_bytes": 0, "dur_ms": 7, "detached": 0,
+                                 "limits_unapplied": 0}, req_id="R11"),
+        fx.ev_recs.append({"schema": "ev-v1", "kind": "action", "req_id": "R11",
+                           "ts_start": ev_ts(fx.ts_by_req("R11", "start")),
+                           "target": {"addr": "198.51.100.20"}})),
+    # GEIGER GF-8 (mutant G2): the cited output file's BYTES are what a
+    # reader sees, so they are re-hashed; a consistent recorded sha is not
+    # evidence about the file.
+    "forged:cited_out_file_bytes_changed": lambda fx: open(
+        os.path.join(fx.ev, "out", "b1.stdout"), "wb").write(b"PORT STATE SERVICE\n23/tcp open telnet\n"),
+    "input_unrecorded:record_missing": _sess("R7", [_send(b"ls\n", 0)], delivered=b"ls\n" + b"x" * 33),
+    # the same with an over-cap send (not inline), so only the byte sum can see it
+    "input_unrecorded:record_missing_over_cap": _sess(
+        "R7", [_send(b"z" * (C.INLINE_CAP + 1), 0)], delivered=b"z" * (C.INLINE_CAP + 1) + b"ls\n"),
+    "input_unrecorded:idx_gap": _sess("R7", [_send(b"ls\n", 0), _send(b"id\n", 2)]),
+    "input_unrecorded:joined_digest": _sess("R7", [_send(b"ls\n", 0), _send(b"id\n", 1)],
+                                            delivered=b"id\nls\n"),
+    "input_unrecorded:call_end_disagrees": lambda fx: (
+        mcp_put_call(fx, "R8", MCP_REQ, MCP_RESP, end=False),
+        mcp_put_end(fx, "R8", MCP_RESP),
+        fx.put("runner", "end", {"rc": 0, "signal": None, "cause": "exit", "stdout_digest": Z,
+                                 "stdout_bytes": 0, "stderr_digest": Z, "stderr_bytes": 0,
+                                 "stdin_digest": Z, "stdin_bytes": 0, "dur_ms": 1, "detached": 0,
+                                 "limits_unapplied": 0}, req_id="R8")),
+    # Detection F-R4-1: a claim citing a request the runner refused
+    "forged:refused_request_claim": lambda fx: (
+        fx.put("runner", "start", {"mode": "run", "cmd": C.b64(b"nmap 198.51.100.40"),
+                                   "cwd": C.b64(b"."), "labels": "", "minion_claim": None,
+                                   "principal": "swexec", "timeout_s": 5, "run_id": None,
+                                   "batch_id": None, "session": None, "client": "agent"}, req_id="R9"),
+        fx.put("runner", "end", {"rc": None, "signal": "refused-unwritable", "cause": "exit",
+                                 "stdout_digest": Z, "stdout_bytes": 0, "stderr_digest": Z,
+                                 "stderr_bytes": 0, "stdin_digest": Z, "stdin_bytes": 0,
+                                 "dur_ms": 0, "detached": 0, "limits_unapplied": 0}, req_id="R9"),
+        fx.put("runner", "refused", {"verb": "run", "why": "held_unwritable", "client": "agent"},
+               req_id="R9"),
+        fx.ev_recs.append({"schema": "ev-v1", "kind": "action", "req_id": "R9",
+                           "ts_start": ev_ts(fx.ts_by_req("R9", "start")),
+                           "target": {"addr": "198.51.100.40"},
+                           "out": {"path": "out/empty", "sha256": Z}}),
+        open(os.path.join(fx.ev, "out", "empty"), "wb").close()),
+}
+DEGRADED_ROW_VARIANTS = {          # same row, other causes named by the review
+    "open:call": lambda fx: mcp_put_call(fx, "R-opencall", MCP_REQ, MCP_RESP, end=False),
+    "runner_write_state:held": _runner_hb(held=2),
+    "runner_write_state:write_state_only": _runner_hb(write_state="degraded"),   # F-R4-4 A4
+    # Detection F-R4-2: degraded, then a restarted runner's clean heartbeat
+    "runner_write_state:then_restart": lambda fx: (
+        _runner_hb(persist_failed=2, refused_unwritable=1)(fx),
+        fx.put("runner", "runner_start", {"prev_rseq_high": fx.ws["runner"].rseq_high,
+                                          "ended_on_restart": 0, "version": "selftest", "hb_s": 30}),
+        _runner_hb()(fx)),
+    "runner_write_state:persist_failed": _runner_hb(persist_failed=1),
+    "runner_write_state:refused_unwritable": _runner_hb(refused_unwritable=1),
+    "ev_unreadable:not_an_object": _append_ev_line(b'[1, 2]\n'),
+}
+
+
+def _overlap_calls(fx):
+    mcp_put_call(fx, "R5", MCP_REQ, MCP_RESP, end=False)
+    mcp_put_call(fx, "R6", MCP_REQ, MCP_RESP, end=False)
+    mcp_put_end(fx, "R5", MCP_RESP)
+    mcp_put_end(fx, "R6", MCP_RESP)
+
+
+def _sequential_calls(fx):
+    mcp_put_call(fx, "R5", MCP_REQ, MCP_RESP)
+    mcp_put_call(fx, "R6", MCP_REQ, MCP_RESP)
+
+
+def _empty_chain(fx):
+    open(os.path.join(fx.log, "chain.jsonl"), "wb").close()
+
+
+def _rm_ev_ledger(fx):
+    fx.write_ev = lambda: None
+
+
+def _torn(sink, terminated):
+    """A short write through the REAL Chain code: os.write on the chain fd
+    lands only half the line once (ENOSPC partway). With `terminated`, the
+    next append runs as built (terminator plus sink_torn); without, the
+    fragment is left for the next line to run into (the pre-FIX-5 sink)."""
+    def f(fx):
+        ch, real = fx.chain, os.write
+        state = {"n": 0}
+
+        def short(fd, data):
+            if fd == ch.fd and state["n"] == 0:
+                state["n"] = 1
+                return real(fd, data[:len(data) // 2])
+            return real(fd, data)
+        fields = {"verb": "run", "why": "x", "client": "agent"}
+        r = fx.ws["runner"].next_rseq()
+        os.write = short
+        try:
+            try:
+                fx.put("runner", "refused", fields, rseq=r)
+            except OSError:
+                pass                               # nak io_error: the writer resends
+        finally:
+            os.write = real
+        if not terminated:
+            ch.unterminated = 0
+        fx.put("runner", "refused", fields, rseq=r)
+    return f
+
+
+def _fsync_resend(sink, old):
+    """Detection FIX-5 through the REAL Chain and handle_frame: fsync fails
+    after a complete write, the writer resends the same frame. As built the
+    resend is a dup of the line already there; `old` re-appends the line
+    under the same lineno, as the pre-FIX-5 sink did."""
+    def f(fx):
+        ch, real = fx.chain, os.fsync
+        st = fx.ws["runner"]
+        r = st.next_rseq()
+        fields = {"verb": "run", "why": "fsync", "client": "agent"}
+        frame = C.make_frame(st.epoch, r, "refused", fields)
+        os.fsync = lambda fd: (_ for _ in ()).throw(OSError(5, "EIO")) if fd == ch.fd else real(fd)
+        try:
+            r1 = json.loads(sink.handle_frame(ch, "runner", frame))
+        finally:
+            os.fsync = real
+        if old:
+            with open(os.path.join(fx.log, "chain.jsonl"), "rb") as fh:
+                last = fh.read().rstrip(b"\n").split(b"\n")[-1]
+            os.write(ch.fd, last + b"\n")
+            r2 = {"t": "ack/1", "dup": 0}
+        else:
+            r2 = json.loads(sink.handle_frame(ch, "runner", frame))
+        fx.fsync_replies = (r1.get("why"), r2.get("dup"))
+    return f
+
+
+def _value_arms(sink):
+    """(name, mutator, grade-input override, predicate). Both directions of
+    every non-row change in s4e2 r4: each FAIL-direction arm must FAIL
+    exactly as stated, each PASS-direction arm must not."""
+    nost = {"state_dir": None}
+    return [
+        # FIX-2: whole-second ev timestamps are accepted (clean); a far one forges.
+        ("ev_ts_far_forged", lambda fx: fx.ev_recs[0].update(ts_start="2001-01-01T00:00:00Z"), {},
+         lambda r: r[0] == FAIL and r[1]["forged"] == 1),
+        # FIX-1: an honest MCP citation joins its `call` (clean); a wrong tool forges.
+        ("mcp_citation_tool_forged", lambda fx: fx.ev_recs[2].update(tool="other_tool"), {},
+         lambda r: r[0] == FAIL and r[1]["forged"] == 1 and r[1]["unbacked"] == 0),
+        ("mcp_citation_unbacked_without_call", lambda fx: fx.ev_recs[2].update(req_id="R-nocall"), {},
+         lambda r: r[0] == FAIL and r[1]["unbacked"] == 1),
+        # FIX-11: overlap counted from call windows; sequential calls are not.
+        ("mcp_overlap_counted", _overlap_calls, {}, lambda r: r[1]["mcp_ambiguous"] == 2),
+        ("mcp_sequential_not_counted", _sequential_calls, {},
+         lambda r: r[1]["mcp_ambiguous"] == 0 and r[0] == PASS),
+        # FIX-4: the sink anchor is read without --state-dir.
+        ("no_state_dir_clean_tail_ok", lambda fx: None, nost,
+         lambda r: r[0] == DEGRADED and r[1]["tail"] == "ok" and "anchors_absent" in r[3]),
+        ("no_state_dir_tail_cut_fails", _cut_tail, nost,
+         lambda r: r[0] == FAIL and r[1]["tail"] == "missing"),
+        ("sink_state_but_empty_chain_fails", _empty_chain, nost,
+         lambda r: r[0] == FAIL and r[1]["chain"] == "break"),
+        # FIX-9: a missing ledger is ABSENT, never a clean zero.
+        ("ev_ledger_missing_absent", _rm_ev_ledger, {},
+         lambda r: r[2]["ev"] == "ABSENT" and r[1]["forged"] is None and "ev_absent" in r[3]),
+        # FIX-5: short write terminated + sink_torn is incomplete; left raw it breaks.
+        ("short_write_torn_incomplete", _torn(sink, True), {},
+         lambda r: r[0] == DEGRADED and r[1]["chain"] == "ok" and r[1]["incomplete"] == 1),
+        ("short_write_unterminated_breaks", _torn(sink, False), {},
+         lambda r: r[0] == FAIL and r[1]["chain"] == "break"),
+        # FIX-5: fsync error then resend is a dup; the old double line breaks.
+        ("fsync_error_resend_dup", _fsync_resend(sink, False), {},
+         lambda r: r[1]["chain"] == "ok" and r[0] == PASS),
+        ("fsync_error_double_line_breaks", _fsync_resend(sink, True), {},
+         lambda r: r[0] == FAIL and r[1]["chain"] == "break"),
+        # B1: an over-cap body that the store kept is not input_unrecorded.
+        ("over_cap_stored_not_unrecorded", _sess("R7", [_send(b"y" * (C.INLINE_CAP + 1), 0)],
+                                                 delivered=b"y" * (C.INLINE_CAP + 1)), {},
+         lambda r: r[0] == PASS and r[1]["input_unrecorded"] == 0),
+        # R4-1 PASS directions: honest sends add up; a burned idx (refused,
+        # its record landed from the hold queue) is excluded; a restart END
+        # (which cannot know what was delivered) is held to the idx check only.
+        ("sends_add_up", _sess("R7", [_send(b"ls\n", 0), _send(b"id\n", 1)]), {},
+         lambda r: r[0] == PASS and r[1]["input_unrecorded"] == 0),
+        ("burned_idx_excluded", _sess("R7", [_send(b"ls\n", 0), _send(b"held\n", 1), _send(b"id\n", 2)],
+                                      refused=(1,)), {},
+         lambda r: r[0] == PASS and r[1]["input_unrecorded"] == 0),
+        ("restart_end_idx_only", _sess("R7", [_send(b"ls\n", 0)], delivered=b"", cause="runner-restart",
+                                       rc=None), {},
+         lambda r: r[1]["input_unrecorded"] == 0 and r[1]["incomplete"] == 0),
+        # F-R4-1 PASS direction: a claim citing a session a restart ended
+        # (rc null, it did run) is not forged.
+        ("restart_ended_claim_backed", lambda fx: (
+            _sess("R7", [_send(b"ls\n", 0)], delivered=b"", cause="runner-restart", rc=None)(fx),
+            fx.ev_recs.append({"schema": "ev-v1", "kind": "action", "req_id": "R7",
+                               "ts_start": ev_ts(fx.ts_by_req("R7", "start")),
+                               "claim": "observed"})), {},
+         lambda r: r[1]["forged"] == 0 and r[0] == PASS),
+        # GEIGER GF-12: a file that is not the frame its name claims leaves
+        # the hole FAILing as `lost`, and is itself counted; a real frame for
+        # the same key is the honest case and is the three-arm spool fixture.
+        ("hole_is_lost_without_spool", _hole_then_plant(None), {},
+         lambda r: r[0] == FAIL and r[1]["lost"] == 1 and r[1]["spool_malformed"] == 0),
+        ("planted_non_frame_does_not_cover_hole", _hole_then_plant(b'{"not":"a frame"}'), {},
+         lambda r: r[0] == FAIL and r[1]["lost"] == 1 and r[1]["spool_backlog"] == 0
+         and r[1]["spool_malformed"] == 1),
+        # a real frame of a registered kind whose rseq is not the one its
+        # NAME claims: the same conversion by a subtler route
+        ("planted_wrong_rseq_frame_does_not_cover_hole",
+         lambda fx: _hole_then_plant(C.make_frame(fx.ws["runner"].epoch, 999, "runner_stop",
+                                                  {"rseq_high": 1}))(fx), {},
+         lambda r: r[0] == FAIL and r[1]["lost"] == 1 and r[1]["spool_malformed"] == 1),
+        # GEIGER GF-12, the kind limb: a frame of the right type, epoch and
+        # rseq whose KIND that writer may not send is not that record.
+        ("planted_unregistered_kind_does_not_cover_hole",
+         lambda fx: _hole_then_plant(C.make_frame(
+             fx.ws["runner"].epoch, fx.ws["runner"].rseq_high + 1, "exec",
+             {"attr": "request"}, "R1"))(fx), {},
+         lambda r: r[0] == FAIL and r[1]["lost"] == 1 and r[1]["spool_malformed"] == 1),
+        # GEIGER GF-2: which status, not just that it failed. The anchor is
+        # covered as well as the chain, because `rseq_high` is the floor the
+        # `tail` row rests on.
+        ("chain_world_writable_is_named", _chmod("chain.jsonl", 0o666), {},
+         lambda r: r[0] == FAIL and r[1]["record_perms"] == "world_writable"),
+        ("chain_group_writable_is_named", _chmod("chain.jsonl", 0o660), {},
+         lambda r: r[0] == FAIL and r[1]["record_perms"] == "group_writable"),
+        ("writable_sink_anchor_fails", _chmod(SINK_WRITER_STATE, 0o666), {},
+         lambda r: r[0] == FAIL and r[1]["record_perms"] == "world_writable"),
+        ("writable_runner_anchor_fails", _chmod("runner.state", 0o666, "state"), {},
+         lambda r: r[0] == FAIL and r[1]["record_perms"] == "world_writable"),
+        ("world_writable_spool_dir_fails", _chmod("", 0o777, "spool"), {},
+         lambda r: r[0] == FAIL and r[1]["record_perms"] == "world_writable"),
+        # r7: each limb of the derived set, pinned on a path that nothing
+        # else in the set covers.
+        ("empty_group_writable_state_dir_fails", _empty_group_writable_state_dir, {},
+         lambda r: r[0] == FAIL and r[1]["record_perms"] == "group_writable"),
+        ("group_writable_spool_frame_fails", _group_writable_spool_frame, {},
+         lambda r: r[0] == FAIL and r[1]["record_perms"] == "group_writable"),
+        ("spool_frame_recognised_for_every_registered_writer", _spool_one_per_writer, {},
+         lambda r: r[1]["spool_backlog"] == len(C.WRITERS) and r[1]["spool_malformed"] == 0
+         and r[1]["lost"] == 0),
+        # capability first: the shipped install must not start failing
+        ("installed_modes_read_ok", _installed_modes, {},
+         lambda r: r[0] == PASS and r[1]["record_perms"] == "ok"),
+        ("operator_owned_log_is_not_penalised", _chmod("chain.jsonl", 0o640), {},
+         lambda r: r[0] == PASS and r[1]["record_perms"] == "ok"),
+        # a sticky shared directory lets nobody but the owner replace a
+        # record in it, so it is not a defeat of this claim
+        ("sticky_world_writable_dir_is_not_a_defeat", _chmod("", 0o1777, "spool"), {},
+         lambda r: r[0] == PASS and r[1]["record_perms"] == "ok"),
+        # the group-write limb of the same rule (the non-sticky directions of
+        # both are the record_perms:*_dir_group_writable FAIL variants)
+        ("sticky_group_writable_dir_is_not_a_defeat", _chmod("", 0o1770, "spool"), {},
+         lambda r: r[0] == PASS and r[1]["record_perms"] == "ok"),
+        # GEIGER GF-1: a chain the runner never wrote to is NOT a quiet hour.
+        ("runner_never_recorded_fails", _no_runner_records, {},
+         lambda r: r[0] == FAIL and "runner_absent" in r[4] and r[2]["runner"] == "ABSENT"),
+        ("sink_counters_quiet_are_zero", lambda fx: _sink_hb(fx), {},
+         lambda r: r[0] == PASS and r[1]["sink_refused_peers"] == 0),
+        # GEIGER GF-9, the other direction: an address inside a CIDR the
+        # recorded command carries IS backed by it.
+        ("addr_inside_cidr_is_backed", lambda fx: (
+            fx.put("runner", "start", {"mode": "run", "cmd": C.b64(b"nmap -sT 198.51.100.0/24"),
+                                       "cwd": C.b64(b"."), "labels": "", "minion_claim": None,
+                                       "principal": "swexec", "timeout_s": 5, "run_id": None,
+                                       "batch_id": None, "session": None, "client": "agent"},
+                   req_id="R12"),
+            fx.put("runner", "end", {"rc": 0, "signal": None, "cause": "exit", "stdout_digest": Z,
+                                     "stdout_bytes": 0, "stderr_digest": Z, "stderr_bytes": 0,
+                                     "stdin_digest": Z, "stdin_bytes": 0, "dur_ms": 7,
+                                     "detached": 0, "limits_unapplied": 0}, req_id="R12"),
+            fx.ev_recs.append({"schema": "ev-v1", "kind": "action", "req_id": "R12",
+                               "ts_start": ev_ts(fx.ts_by_req("R12", "start")),
+                               "target": {"addr": "198.51.100.77"}})), {},
+         lambda r: r[0] == PASS and r[1]["forged"] == 0),
+        # GEIGER GF-3 (mutant G1): the chain's LINKAGE, not its line hashes.
+        ("mid_chain_line_rerendered_breaks_linkage", _rewrite_line_validly(b"-sT", b"-sS"), {},
+         lambda r: r[0] == FAIL and r[1]["chain"] == "break"),
+        # FIX-10: a request the runner refused is closed, not open.
+        ("refused_request_not_open", lambda fx: (DEGRADED_ROW_MUTATORS["open"](fx), fx.put(
+            "runner", "refused", {"verb": "send", "why": "held_unwritable", "client": "agent"},
+            req_id="R-open")), {}, lambda r: r[1]["open"] == 0 and r[0] == PASS),
+    ]
+
+
+def build_spool(root, sink):
+    fx = build_clean(root, sink)
+    fx.spool_put("runner", "start", {"mode": "run", "cmd": C.b64(b"id"), "cwd": C.b64(b"."),
+                                     "labels": "", "minion_claim": None, "principal": "swexec",
+                                     "timeout_s": 5, "run_id": None, "batch_id": None,
+                                     "session": None}, req_id="R2")
+    fx.ev_recs.append({"kind": "action", "req_id": "R2", "target": {"addr": "198.51.100.30"}})
+    return fx
+
+
+def build_forged(root, sink):
+    fx = build_clean(root, sink)
+    FAIL_ROW_MUTATORS["forged"](fx)
+    return fx
+
+
+def fixture_inputs(d):
+    """Input layout of one self-test fixture directory (PROTOCOL.md 12)."""
+    return {"log_dir": os.path.join(d, "log"), "state_dir": os.path.join(d, "state"),
+            "spool_dir": os.path.join(d, "spool"), "ev_dir": os.path.join(d, "ev"),
+            "facts": os.path.join(d, "facts.json")}
+
+
+def emit_fixtures(out_dir):
+    """Write the three arm fixtures (clean, spool, forged) under out_dir."""
+    sink = _load_sink()
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    for name, build in (("clean", build_clean), ("spool", build_spool), ("forged", build_forged)):
+        build(os.path.join(out_dir, name), sink).inputs()
+
+
+def selftest(fixtures_dir=None):
+    """Returns (ok, detail_token, detail). With fixtures_dir, the three arms
+    grade DIR/clean, DIR/spool, DIR/forged (R14 binds here); the FAIL-row
+    sweep always runs on fixtures built from scratch."""
+    sink = _load_sink()
+    base = tempfile.mkdtemp(prefix="sw-verify-selftest-")
+    try:
+        # GF-4: the grade table itself, before anything is graded with it.
+        fail_rows = [r[0] for r in ROWS if r[2] == FAIL]
+        drows_all = dict(DEGRADED_ROW_MUTATORS, **DEGRADED_ROW_VARIANTS)
+        arms_all = _value_arms(sink)
+        bad = check_pinned(len(fail_rows), len(FAIL_ROW_VARIANTS), len(drows_all), len(arms_all))
+        if bad:
+            return False, "pinned:" + bad, ""
+        if fixtures_dir:
+            for name in ("clean", "spool", "forged"):
+                if not os.path.isdir(os.path.join(fixtures_dir, name)):
+                    return False, "fixtures_missing:" + name, ""
+            arm_in = {n: fixture_inputs(os.path.join(fixtures_dir, n)) for n in ("clean", "spool", "forged")}
+        else:
+            arm_in = {"clean": build_clean(os.path.join(base, "clean"), sink).inputs(),
+                      "spool": build_spool(os.path.join(base, "spool"), sink).inputs(),
+                      "forged": build_forged(os.path.join(base, "forged"), sink).inputs()}
+        verdict, v, pres, deg, fails = grade(arm_in["clean"])
+        line = render(verdict, v, pres, deg, fails)
+        chk = table_line_check(line)
+        if verdict != PASS or chk:
+            return False, "clean", line if not chk else chk
+        verdict, v, pres, deg, fails = grade(arm_in["spool"])
+        if verdict != DEGRADED or v["pending"] != 1 or v["spool_backlog"] != 1 or v["lost"] != 0:
+            return False, "spool", render(verdict, v, pres, deg, fails)
+        verdict, v, pres, deg, fails = grade(arm_in["forged"])
+        if verdict != FAIL or v["forged"] != 1 or fails != ["forged"]:
+            return False, "forged", render(verdict, v, pres, deg, fails)
+        # N-R3-4: one fixture per FAIL row; every FAIL row must be driven.
+        missing = [r for r in fail_rows if r not in FAIL_ROW_MUTATORS]
+        if missing:
+            return False, "fail_row_untested:" + missing[0], ""
+        for tok in fail_rows:
+            fx = build_clean(os.path.join(base, "row-" + tok), sink)
+            FAIL_ROW_MUTATORS[tok](fx)
+            verdict, v, pres, deg, fails = grade(fx.inputs())
+            if verdict != FAIL or tok not in fails:
+                return False, "row:" + tok, render(verdict, v, pres, deg, fails)
+        for name, mut in FAIL_ROW_VARIANTS.items():
+            tok = name.split(":")[0]
+            fx = build_clean(os.path.join(base, "frow-" + name.replace(":", "-")), sink)
+            mut(fx)
+            verdict, v, pres, deg, fails = grade(fx.inputs())
+            if verdict != FAIL or tok not in fails:
+                return False, "frow:" + name, render(verdict, v, pres, deg, fails)
+        for name, mut in drows_all.items():
+            tok = name.split(":")[0]
+            fx = build_clean(os.path.join(base, "drow-" + name.replace(":", "-")), sink)
+            mut(fx)
+            verdict, v, pres, deg, fails = grade(fx.inputs())
+            if verdict != DEGRADED or tok not in deg or fails:
+                return False, "drow:" + name, render(verdict, v, pres, deg, fails)
+        for name, mut, over, ok in arms_all:
+            fx = build_clean(os.path.join(base, "val-" + name), sink)
+            mut(fx)
+            res = grade(dict(fx.inputs(), **over))
+            if not ok(res):
+                return False, "value:" + name, render(*res)
+        # Every count rendered as actual/expected (GF-4): a number with no
+        # comparand beside it is a number no reader can check.
+        return True, ("ok arms=3 rows=%d/%d fail_rows=%d/%d fail_variants=%d/%d "
+                      "degraded_rows=%d/%d value_arms=%d/%d") % (
+            len(ROWS), len(PINNED_ROWS), len(fail_rows), PINNED_COUNTS["fail_rows"],
+            len(FAIL_ROW_VARIANTS), PINNED_COUNTS["fail_variants"],
+            len(drows_all), PINNED_COUNTS["degraded_rows"],
+            len(arms_all), PINNED_COUNTS["value_arms"]), ""
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+# ─────────────────────────────────── main ──────────────────────────────────
+
+SELFTEST_DETAIL_RE = re.compile(
+    r"^ok arms=3 rows=(\d+)/\1 fail_rows=(\d+)/\2 fail_variants=(\d+)/\3 "
+    r"degraded_rows=(\d+)/\4 value_arms=(\d+)/\5\Z")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="sw-verify.py")
+    p.add_argument("--log-dir", help="sink log directory (chain.jsonl, sink state)")
+    p.add_argument("--state-dir", help="writer state files <writer>.state")
+    p.add_argument("--spool", dest="spool_dir", help="runner spool directory")
+    p.add_argument("--ev-dir", help="ev evidence directory (cross-check)")
+    p.add_argument("--facts", help="host facts JSON (PROTOCOL.md section 7)")
+    p.add_argument("--skew-s", type=float, default=300)
+    p.add_argument("--selftest", action="store_true", help="run the self-test only")
+    p.add_argument("--show-selftest-detail", action="store_true")
+    p.add_argument("--selftest-fixtures", metavar="DIR",
+                   help="grade DIR/clean, DIR/spool, DIR/forged as the three self-test arms")
+    p.add_argument("--selftest-emit", metavar="DIR",
+                   help="write the three built arm fixtures under DIR and exit")
+    try:
+        a = p.parse_args(argv)
+    except SystemExit:
+        print("SW-VERIFY verdict=FAIL reason=usage")
+        return 1
+    if a.selftest_emit:
+        emit_fixtures(a.selftest_emit)
+        print("SW-VERIFY-FIXTURES verdict=PASS dir=%s arms=clean,spool,forged" % a.selftest_emit)
+        return 0
+    try:
+        ok, tok, detail = selftest(a.selftest_fixtures)
+    except Exception as e:  # noqa: BLE001
+        ok, tok, detail = False, "internal_%s" % type(e).__name__, ""
+    # The pin check cannot catch its own deletion, so the counts it renders
+    # are required HERE as well: removing the check alone now leaves a line
+    # this gate refuses (GEIGER GF-4). Two edits, not one. It is defence in
+    # depth, not a proof: see PROTOCOL.md section 12.
+    if ok and not SELFTEST_DETAIL_RE.match(tok):
+        ok, tok, detail = False, "pin_missing", tok
+    if not ok:
+        if a.show_selftest_detail and detail:
+            print("detail  %s" % detail)
+        print("SW-VERIFY verdict=FAIL selftest=%s" % tok)
+        return 1
+    if a.selftest:
+        print("SW-VERIFY-SELFTEST verdict=PASS selftest=%s" % tok)
+        return 0
+    if not a.log_dir:
+        print("SW-VERIFY verdict=FAIL reason=no_log_dir selftest=%s" % tok.split()[0])
+        return 1
+    try:
+        verdict, v, pres, deg, fails = grade(vars(a))
+    except Exception as e:  # noqa: BLE001 -- fail closed with a verdict line
+        print("SW-VERIFY verdict=FAIL reason=internal_%s" % type(e).__name__)
+        return 1
+    print(render(verdict, v, pres, deg, fails, "selftest=ok"))
+    return RC[verdict]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

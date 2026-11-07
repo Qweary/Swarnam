@@ -29,13 +29,42 @@ taken afterwards.
 
 ```bash
 tools/ev --init        # creates this dir 0700, out/ img/ bundles/, and .hmac-key (0600) if absent
-tools/ev --clock       # one `clock` record of the jumpbox's `date -u` (hop host: $EV_JUMPBOX, default jumpbox)
+tools/ev --clock [--target <IPv4>]   # one `clock` record: the jumpbox's `date -u` if reachable, else the target's SMB time through the runner; `source` names which answered
 tools/ev --verify      # walk the chain; exit 1 names the first bad seq
 ```
 
 The key is created **only** by `--init`. If it is missing when `ev` runs, that is a
 logging fault (`EV-LOG-FAIL hmac-key-absent`): `cmd_hmac` is null and there is no
 fallback to a bare sha256, which would be a password oracle for short command lines.
+
+## Through the runner (s4e2)
+
+When the runner socket exists, `ev` submits every command with `sw run` (it never runs a
+target command itself) and binds each record to the runner's receipt:
+
+```bash
+tools/ev -a <class> [-t <team>] [-c <claim>] -- '<tool and args>'   # EV-OK req_id=<id> <event ids>
+tools/ev --session -a <class> -- '<long job>'                       # prints the session req_id
+tools/ev --cite <req_id> <A-B> [-a <class>] [-c <claim>]            # session_action over stored segments A..B
+tools/ev --paste < block.txt                                        # shown only after the runner recorded it
+tools/ev --backing                                                  # EV-BACKING: claim-bearing records with no req_id
+```
+
+- `action` records carry `req_id` and `run_id`. `out` is `out/<batch>.stdout` (stdout only,
+  the bytes the runner digested); `hdr` is `out/<batch>.txt` (header + stdout, the gate
+  format); `err` is `out/<batch>.stderr`.
+- A claim-bearing record with no `req_id`, or one the runner never recorded, is UNBACKED
+  (`sw-verify` FAILs it). Local mode (no runner socket) writes such records by design.
+- `SW-LOG-REFUSED` means nothing ran: no record, exit 75. `ev` never falls back to running
+  the command elsewhere and never asks the operator to run it.
+- `paste_issued` records use the runner's req_id (the `SW-PASTE req_id=` line).
+- The gate and finding-pack read a runner record's header from `hdr` and accept it only when
+  `hdr`, the stdout file `out` and the runner end line all hold (`hdr` output byte-identical
+  to `out`). A record without `hdr` is read exactly as before.
+- `mcp_action` is a registered kind with no writer yet. Deferred to s4e3 (cut line), owed by
+  another unit before a writer is useful: the agent needs a way to learn the runner req_id
+  of an MCP call (the relay records it only in its own log today).
+- Timestamps stay second-precision UTC (`%Y-%m-%dT%H:%M:%SZ`).
 
 ### Team and host derivation
 

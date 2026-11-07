@@ -11,11 +11,13 @@ When the operator invokes /status, INTEL-001 generates a concise situation repor
 
 ### Step 1: Read All Coordination Files
 
-Read TARGET-STATUS.md, PERSISTENCE-MANIFEST.md, BURNED-TECHNIQUES.md, and OPERATION-LOG.md to build the current operational picture, and run `python3 -I tools/evidence-check.py F<NN>` for each packed finding in `coordination/evidence/bundles/`.
+Read TARGET-STATUS.md, PERSISTENCE-MANIFEST.md, BURNED-TECHNIQUES.md, and OPERATION-LOG.md to build the current operational picture, print the runner status line with `sw status; echo "rc=$?"`, and run `python3 -I tools/evidence-check.py F<NN>` for each packed finding in `coordination/evidence/bundles/`.
 
 ### Step 2: Generate SITREP
 
 Produce a situation report with the following sections.
+
+Runner: the `SW-STATUS` line verbatim. `log=` is the runner's write state (`ok`, `spooling`, `degraded`), never a verify verdict; `tracer=ABSENT` is expected in this build. Report any non-zero `spool`, `held`, `gap`, `ended_on_restart`, `limit_hits`, `bodies_dropped` or `refused_unwritable`, and list open sessions from `sw sessions list`. If the runner is unreachable, say so first: target work through the swarm has stopped.
 
 Operational Summary: One-line status — "X of Y targets owned, Z persistence mechanisms active, W techniques burned. Phase: [1/2/3]."
 

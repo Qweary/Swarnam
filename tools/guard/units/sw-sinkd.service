@@ -1,0 +1,24 @@
+# Swarnam sink (C2): the only writer of /var/log/swarnam/chain.jsonl. Admits
+# writers by exact (uid, leaf cgroup) only (S-FIB-5). Config written by
+# `sw-guard apply` (PROTOCOL.md section 6). The chain carries the append-only
+# attribute where the filesystem supports it (install.sh and apply set it).
+[Unit]
+Description=Swarnam command-log sink
+After=local-fs.target
+
+[Service]
+Type=simple
+User=swsink
+Group=swlog
+ExecStart=/usr/bin/python3 -I @GUARD@/sw-sinkd.py --config /run/swarnam/sink.json --log-dir /var/log/swarnam --socket /run/swarnam/sink/sink.sock --socket-mode 660
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/log/swarnam /run/swarnam/sink
+PrivateTmp=yes
+PrivateNetwork=yes
+OOMScoreAdjust=-950
+Restart=on-failure
+RestartSec=1

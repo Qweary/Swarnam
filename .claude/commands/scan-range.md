@@ -1,6 +1,6 @@
 ---
 name: "scan-range"
-description: "Execute a structured reconnaissance sweep of a target subnet or IP range. RECON-001 plans and analyzes the scan, the operator executes the commands, and OPS-001 prioritizes findings. Usage: /scan-range <target-range> [--quick|--full|--stealth]"
+description: "Execute a structured reconnaissance sweep of a target subnet or IP range. RECON-001 plans and analyzes the scan, the commands run through the runner on operator approval, and OPS-001 prioritizes findings. Usage: /scan-range <target-range> [--quick|--full|--stealth]"
 ---
 
 # /scan-range — Structured Reconnaissance Sweep
@@ -17,7 +17,8 @@ Quick scan (default during Phase 1, or --quick flag): fast, *targeted* service d
 ports that matter. Use:
 
 ```
-nmap -sV -T2 -p 22,53,80,88,389,443,445,636,3306,3389,5985,9090 --open <known-host-list> -oA coordination/scans/services-<group>
+sw run -- nmap -sV -T2 -p 22,53,80,88,389,443,445,636,3306,3389,5985,9090 --open <known-host-list> -oA scans/services-<group>
+sw fetch scans/services-<group>.xml -o coordination/scans/services-<group>.xml
 ```
 
 ⛔ **DO NOT raise this to `-T4`, add `--min-rate`, or substitute masscan.** This is not a style
@@ -52,21 +53,21 @@ defensive team.
 
 ### Step 2: Execute Discovery Phase
 
-Invoke RECON-001 to generate the discovery commands. The commands should be provided to the operator for execution. After the operator runs them, RECON-001 analyzes the output.
+Invoke RECON-001 to generate the discovery commands. Once the operator approves, they are submitted through the runner (`sw run`, or `sw sessions start` for long scans), which records and executes them; RECON-001 then analyzes the output. Never ask the operator to run a scan by hand to capture its output.
 
 For the quick profile, the sequence is a ping sweep to identify live hosts, followed by a targeted service scan on discovered hosts. For the full profile, skip the ping sweep and scan all IPs in the range. For the stealth profile, probe specific ports on specific hosts based on intelligence from prior scanning.
 
-#### ROE gate — before any scan command reaches the operator
+#### ROE gate: before any scan command is submitted
 
 Lint every generated scan command and paste the verdict beside it:
 
 ```bash
-python3 tools/roe-lint.py --command '<the exact nmap command>'; echo "rc=$?"
+python3 tools/roe-lint.py --command '<the exact sw run line>'; echo "rc=$?"
 ```
 
 `0` PASS · `1` DENY (out of scope, or it reaches the derived deny floor — the `.1` gateway,
 network/broadcast, loopback, link-local, multicast) · `2` FAIL (profile unfit, or the target
-cannot be verified). **On anything but 0, do not hand the command over as written.**
+cannot be verified). **On anything but 0, do not submit the command as written.**
 
 Note the common correct form: a declared CIDR passes only when every derived floor address inside
 it is explicitly excluded, e.g.
@@ -76,16 +77,16 @@ Do not pipe the gate — a status read through a pipe is the pipe's status.
 
 #### Background Execution Model
 
-Any scan command expected to take longer than 30 seconds MUST be launched in the background so the operator and agents can immediately proceed to other targets or actions. Use this pattern:
+Any scan command expected to take longer than 30 seconds MUST be launched as a recorded runner session so the operator and agents can immediately proceed to other targets or actions. Use this pattern (never `nohup ... &`):
 
 ```
-nohup <scan-command> > /tmp/scan-<target-description>.log 2>&1 &
-echo "PID: $! — Log: /tmp/scan-<target-description>.log"
+sw sessions start --name scan-<target-description> -- <scan-command>
+sw sessions read <id> --text --timeout 30
 ```
 
-Record the PID and log path in OPERATION-LOG with status RUNNING. When pivoting back to this target later, check the log file for results.
+Record the session id in OPERATION-LOG with status RUNNING. When pivoting back to this target later, read the session for results.
 
-**Resource gate:** Before launching a new background scan, check active background tasks. If more than 3 background scan/brute-force processes are running, or any single process is consuming >60% CPU (check with `ps aux --sort=-%cpu | head -5`), add the new task to OPERATION-LOG with status QUEUED and revisit after an existing task completes. Oversubscribing the jumpbox during a time-critical engagement window risks destabilizing all concurrent operations.
+**Resource gate:** Before launching a new background scan, check active sessions with `sw sessions list`. If more than 3 scan/brute-force sessions are running, or any single process is consuming >60% CPU (check with `sw run -- 'ps aux --sort=-%cpu | head -5'`), add the new task to OPERATION-LOG with status QUEUED and revisit after an existing task completes. Oversubscribing the exec namespace during a time-critical engagement window risks destabilizing all concurrent operations.
 
 Do NOT wait for scan completion before recommending next actions. After launching a background scan, immediately proceed to Step 3 for any already-available results and recommend the operator's next action (e.g., /attack-plan on a target with existing recon, or /scan-range on the next target range).
 

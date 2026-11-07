@@ -1,0 +1,1273 @@
+#!/usr/bin/env python3
+"""
+sw-guard -- apply, teardown, verify, status and watchdog (unit C9; L3 laptop
+side of C8). Root, operator-run. Value-free.
+
+  sudo sw-guard apply --profile <profile> [--preflight DIR]
+        success: "SW-GEN verdict=PASS ..." then "SW-VERIFY verdict=..." then
+                 "SW-GUARD apply verdict=PASS ..."
+  sudo sw-guard teardown            success: "SW-GUARD teardown verdict=PASS residue=0"
+  sudo sw-guard verify [--cross-check --ev-dir DIR]
+                                    "SW-VERIFY verdict=PASS|DEGRADED|FAIL ..." rc 0/2/1
+  sudo sw-guard status              one "SW-GUARD status ..." line
+  sudo sw-guard l3-key              laptop WireGuard key; prints the public key
+  sudo sw-guard l3-cmd --jumpbox <alias> --profile <profile>
+                                    prints the exact jumpbox setup line to paste
+  sudo sw-guard l3-peer '<SW-L3 line or key>'   stores the jumpbox key line
+  sudo sw-guard zone add <zone> --resolver <addr>   exec-only competition zone (FI-6)
+  sudo sw-guard view-check [--agent-path P] [--exec-path P]
+                                    measured: each bound path is the host inode inside
+                                    its view; "SW-GUARD view-check verdict=PASS|FAIL ..."
+  (internal) ns-up, cgroup-prep, watchdog, facts
+
+Apply refuses, before changing anything: mode TCP-ONLY (built in s4e3); a
+preflight older than --max-preflight-age-s or measured against another site
+file or profile; a preflight mode different from the site mode; a mode the
+laptop's routes contradict (DIRECT with no competition route, L3 while plugged
+in); an account that is not dedicated (uid or gid 0, or a shared uid: SF1);
+any generator FAIL (an infra_endpoints entry in the deny set names itself); a
+generator line with host_unresolved>0 on an installed host (the host-netns
+drop would miss an account); a bound path (workspace, agent home, runner
+socket directory) where the CONTRACT says its view hides it (a pseudo root the
+view builds itself, or a root in view_binds_hidden_under_private; /tmp and
+/run are fine, binds go on top), a contract without those rows, or a
+workspace that is not 0700 and owned by swexec. After `up` it MEASURES that each bound
+path (workspace, agent home, runner socket directory) is the host inode inside
+its view, and FAILs naming the first that is not.
+
+Atomicity (Pentest N-5): apply holds /run/swarnam/apply.lock exclusively while
+`sw-ns.py load` swaps the table and records its digest; the watchdog compares
+only under the shared lock, so it never sees a table without its digest.
+Fail-closed routing (F20) is the safety; the watchdog reports.
+
+Dev: --prefix DIR relocates every path, --no-systemd runs ns-up inline and
+starts no service, --accounts FILE and --route-oracle FILE stand in for
+passwd and routes. Production uses none of them.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import swhost as H  # noqa: E402
+
+PY = [sys.executable, "-I"]
+SERVICES = ("sw-sinkd", "sw-runner", "sw-relay", "sw-watchdog")
+PROBE = r"""
+import json, os
+ns = {k: os.stat("/proc/self/ns/" + k).st_ino for k in ("user", "mnt", "net", "pid")}
+cap = [l.split()[1] for l in open("/proc/self/status") if l.startswith("CapEff:")][0]
+import sys
+print(json.dumps({"ns": ns, "cap": cap, "log": os.path.exists(sys.argv[1])}))
+"""
+
+
+class Fail(Exception):
+    pass
+
+
+def tool(name):
+    return os.path.join(HERE, name)
+
+
+def run(cmd, check=True, **kw):
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if check and r.returncode != 0:
+        last = (r.stdout.strip().splitlines() or r.stderr.strip().splitlines() or ["(no output)"])[-1]
+        raise Fail("%s:%s" % (os.path.basename(cmd[2] if cmd[0] == sys.executable else cmd[0]), last[:200]))
+    return r
+
+
+def last_line(r):
+    lines = r.stdout.strip().splitlines()
+    return lines[-1] if lines else ""
+
+
+def token_int(line, key):
+    m = re.search(r"\b%s=(\d+)\b" % re.escape(key), line)
+    return int(m.group(1)) if m else None
+
+
+def verdict_of(line):
+    m = re.search(r"verdict=([A-Z]+)", line)
+    return m.group(1) if m else "NONE"
+
+
+def inode_str(path):
+    return "net:[%d]" % os.stat(path).st_ino
+
+
+class Ctx:
+    def __init__(self, a):
+        self.a = a
+        self.P = H.Paths(getattr(a, "prefix", "/") or "/")
+        self.dev = getattr(a, "no_systemd", False)
+        self.knobs = set(getattr(a, "test_build", []) or [])
+
+    def accounts(self):
+        pw = None
+        if getattr(self.a, "accounts", None):
+            with open(self.a.accounts) as f:
+                pw = [tuple(x) for x in json.load(f)]
+        try:
+            return H.accounts(pw)
+        except H.HostFail as e:
+            raise Fail("%s (dedicated non-zero uid and gid required: SF1)" % e)
+
+    def ns(self, *args):
+        return run(PY + [tool("sw-ns.py")] + list(args) + ["--run", self.P.run])
+
+
+# ------------------------------- preflight input ----------------------------
+
+def operator_home():
+    u = os.environ.get("SUDO_USER")
+    if u:
+        import pwd
+        try:
+            return pwd.getpwnam(u).pw_dir
+        except KeyError:
+            pass
+    return os.path.expanduser("~")
+
+
+def default_preflight():
+    return os.path.join(operator_home(), ".local", "state", "swarnam", "preflight")
+
+
+def read_preflight(c, site_path, profile_path, mode):
+    d = c.a.preflight or default_preflight()
+    try:
+        pf = json.loads(H.read_untrusted(os.path.join(d, "preflight.json"), 1 << 20))
+    except (H.HostFail, ValueError) as e:
+        raise Fail("preflight_missing_or_unreadable:%s run sw-preflight first" % e)
+    if pf.get("mode") != mode:
+        raise Fail("mode_mismatch preflight=%s site=%s run sw-preflight again" % (pf.get("mode"), mode))
+    if pf.get("site_sha256") != H.sha256_file(site_path):
+        raise Fail("preflight_stale site.yaml changed since preflight; run sw-preflight again")
+    if pf.get("profile_sha256") != H.sha256_file(profile_path):
+        raise Fail("preflight_stale profile changed since preflight; run sw-preflight again")
+    age = time.time() - float(pf.get("ts", 0))
+    if age > c.a.max_preflight_age_s or age < -300:
+        raise Fail("preflight_stale age_s=%d max=%d run sw-preflight again" % (age, c.a.max_preflight_age_s))
+    if mode == "L3" and pf.get("l3") != "ok":
+        raise Fail("preflight_l3_%s" % pf.get("l3"))
+    jb = None
+    if mode == "L3":
+        jb = H.read_untrusted(os.path.join(d, "jumpbox-addrs.txt"), 1 << 16)
+    return pf, jb
+
+
+# ----------------------------------- apply ----------------------------------
+
+def cmd_apply(a):
+    c = Ctx(a)
+    P = c.P
+    gen = H.gen_module()
+    try:
+        site = gen.load_site(P.site)
+    except gen.GenFail as e:
+        raise Fail("site:%s" % e)
+    mode = site.get("mode")
+    if mode == "TCP-ONLY":
+        raise Fail("mode TCP-ONLY is designed but built in %s (TCP-ONLY front and helper); "
+                   "use L3 or DIRECT" % H.SLICE2)
+    if mode not in ("DIRECT", "L3"):
+        raise Fail("site mode must be L3 or DIRECT")
+    if not a.profile:
+        raise Fail("--profile is required")
+    acc = c.accounts()
+    inst = {}
+    if os.path.exists(P.install_rec):
+        with open(P.install_rec) as f:
+            inst = json.load(f)
+    elif not c.dev:
+        raise Fail("not_installed: run install.sh first")
+    pf, jb_bytes = read_preflight(c, P.site, a.profile, mode)
+    placement_check(c, acc)
+    for d in (P.run, P.gen):
+        os.makedirs(d, mode=0o755, exist_ok=True)
+    # Root reads operator-owned inputs as untrusted copies (design 5.9).
+    try:
+        H.write_atomic(os.path.join(P.gen, "profile.yaml"), H.read_untrusted(a.profile, 4 << 20), 0o600)
+    except H.HostFail as e:
+        raise Fail("profile:%s" % e)
+    jb_file = None
+    if jb_bytes is not None:
+        jb_file = os.path.join(P.gen, "jumpbox-addrs.txt")
+        H.write_atomic(jb_file, jb_bytes, 0o644)
+    peer = None
+    if mode == "L3":
+        if not os.path.exists(P.l3_key):
+            raise Fail("l3_key_missing: run sudo sw-guard l3-key, then the jumpbox line from l3-cmd")
+        try:
+            with open(P.l3_peer) as f:
+                peer = json.load(f)
+        except (OSError, ValueError):
+            raise Fail("l3_peer_missing: paste the jumpbox's SW-L3 key line into sudo sw-guard l3-peer")
+        if not pf.get("jb_endpoint") and not peer.get("endpoint"):
+            raise Fail("l3_endpoint_unknown: re-run sw-preflight with --endpoint <address>")
+
+    applied = os.path.exists(P.applied)
+    lockfd = os.open(P.lock, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lockfd, fcntl.LOCK_EX)
+    try:
+        prior = os.path.join(P.gen, "prior.json")
+        if not applied or not os.path.exists(prior):
+            r = run(PY + [tool("sw-guard-gen.py"), "prior", "--out", prior])
+        gargs = PY + [tool("sw-guard-gen.py"), "gen", "--profile", os.path.join(P.gen, "profile.yaml"),
+                      "--site", P.site, "--prior", prior, "--out", P.gen]
+        if jb_file:
+            gargs += ["--jumpbox-addrs", jb_file]
+        if inst.get("roe_lint_sha256"):
+            gargs += ["--expect-roe-digest", inst["roe_lint_sha256"]]
+        if a.route_oracle:
+            gargs += ["--route-oracle", a.route_oracle]
+        # the generator resolves host_netns_absent uids from the SAME account
+        # source and subordinate range sw-guard uses (one truth, not two)
+        if getattr(a, "accounts", None):
+            gargs += ["--accounts", a.accounts]
+        if a.subuid:
+            sf = os.path.join(P.gen, "subuid")
+            H.write_atomic(sf, "swexec:%s\n" % a.subuid, 0o644)
+            gargs += ["--subuid-file", sf]
+        r = run(gargs, check=False)
+        gl = last_line(r)
+        for l in r.stdout.splitlines():
+            if l.startswith("warn "):
+                print("SW-GEN " + l)        # the operator sees what a refusal below points at
+        print(gl)
+        if verdict_of(gl) != "PASS":
+            raise Fail("generator refused (line above); nothing changed")
+        unres = token_int(gl, "host_unresolved")
+        if unres is None:
+            raise Fail("generator line carries no host_unresolved token (generator older than this "
+                       "sw-guard); nothing changed")
+        if unres and os.path.exists(P.install_rec):
+            raise Fail("host_unresolved=%d: an account or subordinate range the host-netns drop needs "
+                       "is absent on this installed host (generator warning above); re-run install.sh; "
+                       "nothing changed" % unres)
+        with open(os.path.join(P.gen, "plan.json")) as f:
+            plan = json.load(f)
+        roe = gen.import_roe_lint(os.path.join(HERE, os.pardir, "roe-lint.py"))
+        m = gen.build_model(H.model_args(profile=os.path.join(P.gen, "profile.yaml"), site=P.site,
+                                         prior=prior, jumpbox_addrs=jb_file,
+                                         route_oracle=a.route_oracle), roe)
+        detect_mode(gen, m, mode, a.route_oracle)
+        # the runner socket directory is bound into the agent view by `up`,
+        # so it must exist first
+        service_dirs(c, acc)
+        # namespaces: one code path, sw-ns.py up (inside sw-ns.service)
+        H.write_atomic(P.nsup, H.json_dump(ns_up_config(c, acc, plan)), 0o644)
+        if c.dev:
+            ns_up(c)
+        else:
+            # first apply starts the unit; a re-apply reloads it, which re-runs
+            # ns-up inside the unit: holders untouched, DNS re-read (never a stop)
+            act = run(["systemctl", "is-active", "sw-ns.service"], check=False).stdout.strip()
+            run(["systemctl", "reload" if act == "active" else "start", "sw-ns.service"])
+        vc = view_check(c, acc)
+        print(vc["line"])
+        if vc["hidden"]:
+            raise Fail("view_check: %s is not the host path inside its view; the agent or exec "
+                       "side cannot use it (line above)" % ",".join(vc["hidden"]))
+        r = c.ns("load", "--ruleset", os.path.join(P.gen, "ruleset.nft"))
+        print(last_line(r))
+        callback = None
+        if mode == "L3":
+            callback = l3_up(c, m, plan, peer, pf)
+        else:
+            callback = direct_callback(gen, m, a.route_oracle)
+        write_service_configs(c, site, acc, mode, callback, pf, a)
+        services = start_services(c, applied)
+        ao = append_only(P.chain, P)
+        H.write_atomic(P.applied, H.json_dump({
+            "ts": int(time.time()), "mode": mode, "site_sha256": H.sha256_file(P.site),
+            "ruleset_sha256": plan.get("ruleset_sha256"), "callback": callback,
+            "internet_routable_targets": pf.get("internet_routable_targets"),
+            "infra_reach": pf.get("infra_reach"), "append_only": ao,
+            "tunnel": m["tun_if"] if mode == "L3" else None}), 0o644)
+    finally:
+        fcntl.flock(lockfd, fcntl.LOCK_UN)
+        os.close(lockfd)
+    vline, vrc = verify(c, cross=False)
+    print(vline)
+    print("SW-GUARD apply verdict=PASS mode=%s callback=%s services=%s append_only=%s "
+          "internet_routable_targets=%s infra_reach=%s clock_source=%s verify=%s"
+          % (mode, callback or "none", services, ao, pf.get("internet_routable_targets"),
+             "%d/%d" % tuple(pf.get("infra_reach", [0, 0])[:2]), pf.get("clock_source", "target"),
+             verdict_of(vline)))
+    return 0
+
+
+def detect_mode(gen, m, mode, oracle_path):
+    """The mode-mismatch refusal at apply, from the laptop's own routes."""
+    oracle = None
+    if oracle_path:
+        with open(oracle_path) as f:
+            oracle = json.load(f)
+    direct = None
+    for net in m["allow"]:
+        host = str(net.network_address if net.num_addresses == 1 else next(net.hosts()))
+        dev = gen.route_dev(host, oracle)
+        if dev and dev not in (m["inet_if"], m["tun_if"], "lo"):
+            direct = dev
+            break
+    if mode == "DIRECT" and not direct:
+        raise Fail("mode_mismatch site=DIRECT detected=none: no declared target routes via a "
+                   "competition interface")
+    if mode == "L3" and direct:
+        raise Fail("mode_mismatch site=L3 detected=DIRECT: a declared target routes via %s "
+                   "(plugged in means DIRECT)" % direct)
+
+
+def direct_callback(gen, m, oracle_path):
+    net = m["allow"][0]
+    host = str(net.network_address if net.num_addresses == 1 else next(net.hosts()))
+    if oracle_path:
+        return None
+    r = run(["ip", "-j", "route", "get", host], check=False)
+    try:
+        return json.loads(r.stdout)[0].get("prefsrc")
+    except (ValueError, IndexError):
+        return None
+
+
+# ----------------------------- L3 laptop side -------------------------------
+
+def l3_allowed(m):
+    nets = list(m["allow"])
+    for addr, _, _ in m["infra"]:
+        if any(addr in n for n in m["comp"]):
+            nets.append(ipaddress.ip_network("%s/32" % addr))
+    return sorted(set(nets), key=lambda n: (int(n.network_address), n.prefixlen))
+
+
+def l3_up(c, m, plan, peer, pf):
+    tun = m["tun_if"]
+    ep = peer.get("endpoint") or pf.get("jb_endpoint")
+    allowed = l3_allowed(m)
+    if not H.link_exists(tun):
+        run(["ip", "link", "add", tun, "type", "wireguard"])
+    run(["wg", "set", tun, "private-key", c.P.l3_key, "peer", peer["pub"], "endpoint",
+         "%s:%d" % (ep, peer["port"]), "allowed-ips", H.cidr_list(allowed), "persistent-keepalive", "25"])
+    run(["ip", "addr", "replace", "%s/%d" % (H.L3_LAPTOP_TUN, H.L3_PLEN), "dev", tun])
+    path_mtu = 1500
+    r = run(["ip", "-j", "route", "get", ep], check=False)
+    try:
+        path_mtu = H.link_mtu(json.loads(r.stdout)[0]["dev"])
+    except (ValueError, IndexError, KeyError):
+        pass
+    mtu = max(1280, min(peer["mtu"], path_mtu - 80))
+    run(["ip", "link", "set", tun, "mtu", str(mtu), "up"])
+    want = {str(n) for n in allowed}
+    have = set()
+    r = run(["ip", "-j", "-4", "route", "show", "dev", tun], check=False)
+    for x in json.loads(r.stdout or "[]"):
+        d = x.get("dst", "")
+        if x.get("protocol") == "kernel":
+            continue
+        have.add(d if "/" in d else d + "/32")
+    for d in sorted(have - want):
+        run(["ip", "route", "del", d, "dev", tun], check=False)
+    for d in sorted(want):
+        run(["ip", "route", "replace", d, "dev", tun])
+    print("SW-GUARD l3 tunnel=%s state=up routes=%d mtu=%d callback=%s" % (tun, len(want), mtu, peer["cf_addr"]))
+    return peer["cf_addr"]
+
+
+def l3_down(c, tun):
+    if H.link_exists(tun):
+        run(["ip", "link", "del", tun], check=False)
+    return int(H.link_exists(tun))
+
+
+def cmd_l3_key(a):
+    c = Ctx(a)
+    os.makedirs(c.P.l3, mode=0o700, exist_ok=True)
+    if not os.path.exists(c.P.l3_key):
+        k = run(["wg", "genkey"]).stdout.strip()
+        H.write_atomic(c.P.l3_key, k + "\n", 0o600)
+    with open(c.P.l3_key) as f:
+        pub = run(["wg", "pubkey"], input=f.read()).stdout.strip()
+    if not H.WGKEY_RE.match(pub):
+        raise Fail("l3_key_unusable")
+    print("SW-GUARD l3-key verdict=PASS pub=%s" % pub)
+    return 0
+
+
+def cmd_l3_peer(a):
+    c = Ctx(a)
+    try:
+        k = H.parse_keyline(a.line)
+    except H.HostFail as e:
+        raise Fail(str(e))
+    if a.endpoint:
+        ipaddress.ip_address(a.endpoint)
+        k["endpoint"] = a.endpoint
+    os.makedirs(c.P.l3, mode=0o700, exist_ok=True)
+    H.write_atomic(c.P.l3_peer, H.json_dump(k), 0o600)
+    print("SW-GUARD l3-peer verdict=PASS port=%d mtu=%d callback=%s" % (k["port"], k["mtu"], k["cf_addr"]))
+    return 0
+
+
+def cmd_l3_cmd(a):
+    c = Ctx(a)
+    gen = H.gen_module()
+    if not os.path.exists(c.P.l3_key):
+        raise Fail("l3_key_missing: run sudo sw-guard l3-key first")
+    with open(c.P.l3_key) as f:
+        pub = run(["wg", "pubkey"], input=f.read()).stdout.strip()
+    pf, jb = read_preflight(c, c.P.site, a.profile, "L3")
+    with tempfile.TemporaryDirectory() as td:
+        jf = os.path.join(td, "jb.txt")
+        with open(jf, "wb") as f:
+            f.write(jb)
+        pr = os.path.join(td, "prior.json")
+        with open(pr, "w") as f:
+            json.dump({"ip_forward": 0}, f)
+        prof = os.path.join(td, "profile.yaml")
+        with open(prof, "wb") as f:
+            f.write(H.read_untrusted(a.profile, 4 << 20))
+        roe = gen.import_roe_lint(os.path.join(HERE, os.pardir, "roe-lint.py"))
+        try:
+            m = gen.build_model(H.model_args(profile=prof, site=c.P.site, prior=pr, jumpbox_addrs=jf,
+                                             route_oracle=a.route_oracle), roe)
+        except gen.GenFail as e:
+            raise Fail("gen:%s" % e)
+    allow = l3_allowed(m)
+    deny = m["deny"]
+    args = "--peer %s --allow %s" % (pub, H.cidr_list(allow))
+    if deny:
+        args += " --deny %s" % H.cidr_list(deny)
+    script = os.path.join(HERE, "jumpbox-l3.sh")
+    if pf.get("jb_sudo") == "password":
+        print("# sudo on the jumpbox asks for a password: -t gives it a terminal; the script travels")
+        print("# inside the command, nothing is written to jumpbox disk.")
+        print("ssh -t %s \"echo $(base64 -w0 < %s) | base64 -d | sudo bash -s -- %s\"" % (a.jumpbox, script, args))
+    else:
+        print("ssh %s 'sudo bash -s -- %s' < %s" % (a.jumpbox, args, script))
+    print("# success: SW-L3 verdict=PASS key=<line>; then: sudo sw-guard l3-peer '<that line>'")
+    return 0
+
+
+# ------------------------------ namespaces ----------------------------------
+
+def ns_alive(st):
+    for pid in (st.get("pids") or {}).values():
+        try:
+            os.kill(pid, 0)
+        except (ProcessLookupError, TypeError):
+            return False
+        except PermissionError:
+            pass
+    return bool(st.get("pids"))
+
+
+def etc_subrange(name="swexec"):
+    try:
+        with open("/etc/subuid") as f:
+            for l in f:
+                n, a, b = l.strip().split(":")
+                if n == name:
+                    return "%s:%s" % (a, b)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def ns_up_config(c, acc, plan):
+    """Everything `sw-ns.py up` and `dns-up` take, decided at apply (where the
+    operator's uid is known) and replayed by the unit. Flag names are the
+    ones `sw-ns.py up --help` / `dns-up --help` declare (C3 round 3)."""
+    P = c.P
+    reserved = sorted({u for n, (u, g) in acc.items() if n != "swexec"}
+                      | ({int(os.environ["SUDO_UID"])} if os.environ.get("SUDO_UID", "0") not in ("", "0") else set()))
+    dns = []
+    for k in H.dns_kinds():
+        u, g = acc[H.DNS_ACCOUNT_FMT % k]
+        dns += ["--%s-dns-uid" % k, str(u), "--%s-dns-gid" % k, str(g)]
+    return {"uid": acc["swexec"][0], "gid": acc["swexec"][1], "workspace": P.ws,
+            "subuid": c.a.subuid or etc_subrange(), "reserved_uids": reserved,
+            "agent_home": P.agent_home, "agent_rw": [], "runner_dir": P.runner_dir,
+            "dns_args": plan["dns"]["sw_ns_dns_up_args"] + dns, "run": P.run}
+
+
+def ns_up_args(cfg):
+    args = ["up", "--uid", str(cfg["uid"]), "--gid", str(cfg["gid"]), "--workspace", cfg["workspace"]]
+    if cfg.get("subuid"):
+        args += ["--subuid", cfg["subuid"]]       # N2 runs in `up` only when the range is given
+    for u in cfg.get("reserved_uids", []):
+        args += ["--reserved-uid", str(u)]
+    if cfg.get("agent_home"):
+        args += ["--agent-home", cfg["agent_home"]]
+    for p in cfg.get("agent_rw", []):
+        args += ["--agent-rw", p]
+    if cfg.get("runner_dir"):
+        args += ["--runner-dir", cfg["runner_dir"]]
+    return args
+
+
+def ns_up(c):
+    """sw-ns.service ExecStart (and dev inline): `sw-ns.py up`, then dns-up."""
+    P = c.P
+    with open(P.nsup) as f:
+        cfg = json.load(f)
+    ns = H.ns_module()
+    st = ns.load_state(P.run)
+    if not ns_alive(st):
+        r = run(PY + [tool("sw-ns.py")] + ns_up_args(cfg) + ["--run", P.run], check=False)
+        print(last_line(r))
+        if verdict_of(last_line(r)) != "PASS":
+            raise Fail("sw-ns up refused: %s" % last_line(r)[:200])
+    st = ns.load_state(P.run)
+    if st.get("dns_pids"):
+        c.ns("dns-down")
+    r = run(PY + [tool("sw-ns.py"), "dns-up", "--run", P.run] + cfg["dns_args"], check=False)
+    print(last_line(r))
+    if verdict_of(last_line(r)) not in ("PASS", "DEGRADED"):
+        raise Fail("dns-up refused: %s" % last_line(r)[:160])
+    return 0
+
+
+def cmd_ns_up(a):
+    return ns_up(Ctx(a))
+
+
+def placement_check(c, acc):
+    """Operator-facing, before anything changes: no path the views bind may sit
+    where the CONTRACT says that view would hide it (pseudo roots; binds
+    hidden under private roots), and the workspace must be what sw-ns F5
+    requires. sw-ns refuses both itself; this says why and what to do, first."""
+    try:
+        layout = H.view_layout()
+    except H.HostFail as e:
+        raise Fail(str(e))
+    bad = H.placement_refusals(c.P, layout)
+    if bad:
+        raise Fail("%s (contract: pseudo roots %s; binds hidden %s); remedy: place the guard tree on "
+                   "a path the views bind (production: /var/lib/swarnam and /run/swarnam, install.sh "
+                   "creates them)" % (bad[0], ",".join(layout["view_pseudo_roots"]),
+                                      json.dumps(layout["view_binds_hidden_under_private"], sort_keys=True)))
+    why = H.workspace_refusal(c.P.ws, acc["swexec"][0], acc["swexec"][1])
+    if why:
+        raise Fail("%s; remedy: install -d -m 0700 -o swexec -g swexec %s (0711 and wider are refused: "
+                   "another uid could reach what exec makes there)" % (why, c.P.ws))
+
+
+VIEW_PROBE = r"""
+import json, os, sys
+out = {}
+for p in sys.argv[1:]:
+    try:
+        st = os.stat(p)
+        out[p] = [st.st_dev, st.st_ino]
+    except OSError:
+        out[p] = None
+print(json.dumps(out))
+"""
+
+
+def view_check(c, acc, agent_paths=None, exec_paths=None):
+    """MEASURED, after `up`: each path bound into a view must be the SAME
+    inode inside the view as on the host (a private mount laid over it shows
+    an empty directory with another inode, or nothing). Agent side through
+    the pinned agent net+mnt namespaces; exec side through the runner's own
+    join path. Nothing is listed: a path is proven present or reported."""
+    P = c.P
+    ap = agent_paths if agent_paths is not None else [P.agent_home, P.runner_dir]
+    ep = exec_paths if exec_paths is not None else [P.ws]
+    host = {}
+    for p in ap + ep:
+        try:
+            st = os.stat(p)
+            host[p] = [st.st_dev, st.st_ino]
+        except OSError:
+            host[p] = None
+
+    def inside(r):
+        try:
+            return json.loads(r.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return {}
+    got = {}
+    if ap:
+        got.update(inside(run(["nsenter", "--net=%s" % P.agent_net, "--mount=%s" % P.agent_mnt, "--",
+                               "python3", "-I", "-c", VIEW_PROBE] + ap, check=False)))
+    if ep:
+        got.update(inside(run(PY + [tool("sw-ns.py"), "exec-join", "--run", P.run, "--principal", "swexec",
+                                    "--uid", str(acc["swexec"][0]), "--gid", str(acc["swexec"][1]), "--",
+                                    "python3", "-I", "-c", VIEW_PROBE] + ep, check=False)))
+    hidden = []
+    for p in ap + ep:
+        if host[p] is None or got.get(p) != host[p]:
+            hidden.append("%s:%s" % ("agent" if p in ap else "exec", p))
+    line = "SW-GUARD view-check verdict=%s agent_paths=%d exec_paths=%d hidden=%d%s" % (
+        "FAIL" if hidden else "PASS", len(ap), len(ep), len(hidden),
+        (" first=" + hidden[0]) if hidden else "")
+    return {"line": line, "hidden": hidden}
+
+
+def cmd_view_check(a):
+    c = Ctx(a)
+    acc = c.accounts()
+    vc = view_check(c, acc, a.agent_path or None, a.exec_path or None)
+    print(vc["line"])
+    return 1 if vc["hidden"] else 0
+
+
+def cmd_cgroup_prep(a):
+    """sw-runner ExecStartPre (+root): request parent beside the runner leaf,
+    controllers on, swap off, aggregate limits, owned by swrun."""
+    c = Ctx(a)
+    acc = c.accounts()
+    svc = "/sys/fs/cgroup/system.slice/sw-runner.service"
+    req = os.path.join(svc, "req")
+    os.makedirs(req, exist_ok=True)
+    with open(os.path.join(svc, "cgroup.subtree_control"), "w") as f:
+        f.write("+pids +memory")
+    with open(os.path.join(req, "cgroup.subtree_control"), "w") as f:
+        f.write("+pids +memory")
+    with open(os.path.join(req, "memory.swap.max"), "w") as f:
+        f.write("0")
+    run(PY + [tool("sw-ns.py"), "limits", "--apply-to", req])
+    uid, gid = acc["swrun"]
+    for n in [""] + os.listdir(req):
+        p = os.path.join(req, n)
+        if n == "" or os.path.isfile(p):
+            os.chown(p, uid, gid)
+    print("SW-GUARD cgroup-prep verdict=PASS req=%s swap_max=0" % req)
+    return 0
+
+
+# ------------------------------- services -----------------------------------
+
+def service_dirs(c, acc):
+    P = c.P
+    for d, owner, mode_ in ((P.sink_dir, acc["swsink"], 0o750), (P.runner_dir, acc["swrun"], 0o755)):
+        os.makedirs(d, exist_ok=True)
+        os.chmod(d, mode_)
+        if not c.dev:
+            os.chown(d, owner[0], H.group_gid(H.LOG_GROUP) if d == P.sink_dir else owner[1])
+
+
+def write_service_configs(c, site, acc, mode, callback, pf, a):
+    P = c.P
+    service_dirs(c, acc)
+    sink = {"necromancer_id": site["necromancer_id"], "machine_label": site["machine_label"],
+            "swarm": "swarnam", "launch_session": "none", "launch_state_path": P.launch_session,
+            "feed_argv": site.get("feed_argv") or "digest", "hb_s": 30, "reserve_bytes": 256 << 20,
+            "writers": [{"name": "runner", "uid": acc["swrun"][0],
+                         "cgroup": "/system.slice/sw-runner.service/rn"}]}
+    runner = {"socket": P.runner_sock, "socket_mode": "666", "sink_socket": P.sink_sock,
+              "store": P.store, "ns_run": P.run, "ns_tool": tool("sw-ns.py"), "workspace": P.ws,
+              "req_parent": "/sys/fs/cgroup/system.slice/sw-runner.service/req",
+              # F7, explicit (the default-deny form): only the agent client runs
+              # as swexec directly; the relay reaches it only through its channel
+              "principals": {"swexec": {"uid": acc["swexec"][0], "gid": acc["swexec"][1],
+                                        "clients": [H.AGENT_CLIENT]}},
+              "clients": {"swarnam": acc["swarnam"][0], "swrelay": acc["swrelay"][0]},
+              "channels": {"mcp": {"principal": "swexec", "host": "127.0.0.1", "port": a.mcp_port,
+                                   "clients": ["swrelay"], "timeout_s": 3600}},
+              "mode": mode, "callback_addr": callback,
+              "internet_routable_targets": pf.get("internet_routable_targets"), "tracer": "ABSENT"}
+    H.write_atomic(P.sink_cfg, H.json_dump(sink), 0o644)
+    H.write_atomic(P.runner_cfg, H.json_dump(runner), 0o644)
+    srv = a.mcp_server_cmd or "kali-server-mcp --ip 127.0.0.1 --port %d" % a.mcp_port
+    if "--debug" in srv.split():
+        raise Fail("mcp server command must not enable debug (N10)")
+    H.write_atomic(P.relay_env, "SW_RELAY_LISTEN=127.0.0.1:%d\nSW_MCP_SERVER_CMD=%s\n" % (a.mcp_port, srv), 0o644)
+    if not os.path.lexists(P.runner_sock_link):
+        os.symlink(P.runner_sock, P.runner_sock_link)
+
+
+def start_services(c, applied):
+    if c.dev:
+        return "skipped"
+    states = []
+    for s in SERVICES:
+        verb = "restart" if applied and s in ("sw-runner", "sw-relay") and config_changed(c, s) else "start"
+        r = run(["systemctl", verb, s + ".service"], check=False)
+        states.append("%s:%s" % (s[3:], "active" if r.returncode == 0 else "FAILED"))
+    return ",".join(states)
+
+
+def config_changed(c, svc):
+    """Restart the runner only when its config changed: a restart ends live
+    sessions (N-R3-3), so an unchanged re-apply keeps them."""
+    path = c.P.runner_cfg if svc == "sw-runner" else c.P.relay_env
+    mark = path + ".applied"
+    now = H.sha256_file(path)
+    old = open(mark).read().strip() if os.path.exists(mark) else None
+    H.write_atomic(mark, now + "\n", 0o644)
+    return old is not None and old != now
+
+
+def attr_token(rc, out, recorded=None):
+    """GEIGER GF-2. The append-only state of the chain, as a token sw-verify
+    grades: `enabled` only when the attribute is REALLY set, measured with
+    lsattr rather than inferred from chattr's exit status.
+
+    When it is not set, the honest reason comes from what install.sh recorded,
+    because the install is the only step that can tell a filesystem which
+    REFUSES the attribute from one that merely does not carry it: measured,
+    lsattr succeeds and prints an empty attribute field on tmpfs, so a reader
+    here cannot distinguish the two."""
+    field = out.split()[0] if out.split() else ""
+    if rc == 0 and "a" in field:
+        return "enabled"
+    if recorded in ("unsupported", "off"):
+        return recorded
+    return "off" if rc == 0 else "unsupported"
+
+
+def install_record(P):
+    try:
+        with open(P.install_rec) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def append_only(path, P=None):
+    """Apply-time: set the attribute if the filesystem takes it, then report
+    the measured token. Never refuses: a filesystem without the feature still
+    gets a working install and reads DEGRADED (D8-A, capability first)."""
+    if not os.path.exists(path):
+        return "absent"
+    r = run(["chattr", "+a", path], check=False)
+    attempted = r.returncode
+    r = run(["lsattr", "-d", path], check=False)
+    rec = install_record(P).get("append_only") if P is not None else None
+    tok = attr_token(r.returncode, r.stdout, rec)
+    if tok != "enabled" and attempted != 0 and rec not in ("unsupported", "off"):
+        tok = "unsupported"
+    return tok
+
+
+def log_facts(P):
+    """The facts `log` section sw-verify reads (GEIGER GF-2): the real
+    append-only state, plus the record's own directory and file mode and owner
+    as evidence. sw-verify measures the permission limb itself from the log
+    directory, so these fields are evidence for the operator and AUTOPSY, not
+    the grading input."""
+    def ms(path):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        return {"mode": "%04o" % stat.S_IMODE(st.st_mode), "uid": st.st_uid, "gid": st.st_gid}
+    sec = {"dir": ms(P.log), "chain": ms(P.chain)}
+    if sec["chain"] is None:
+        sec["append_only"] = "absent"
+    else:
+        r = run(["lsattr", "-d", P.chain], check=False)
+        sec["append_only"] = attr_token(r.returncode, r.stdout, install_record(P).get("append_only"))
+    return sec
+
+
+# --------------------------------- teardown ---------------------------------
+
+def cmd_teardown(a):
+    c = Ctx(a)
+    P = c.P
+    residue = 0
+    tun = None
+    if os.path.exists(P.applied):
+        with open(P.applied) as f:
+            tun = json.load(f).get("tunnel")
+    lockfd = os.open(P.lock, os.O_RDWR | os.O_CREAT, 0o600) if os.path.isdir(P.run) else None
+    if lockfd is not None:
+        fcntl.flock(lockfd, fcntl.LOCK_EX)
+    try:
+        if not c.dev:
+            for s in reversed(SERVICES):
+                run(["systemctl", "stop", s + ".service"], check=False)
+            run(["systemctl", "stop", "sw-ns.service"], check=False)
+        else:
+            run(PY + [tool("sw-ns.py"), "down", "--run", P.run], check=False)
+        if tun:
+            residue += l3_down(c, tun)
+        ns = H.ns_module()
+        st = ns.load_state(P.run)
+        live = set(nft_tables())
+        residue += sum(1 for t in st.get("ruleset_tables", []) if t in live)
+        residue += sum(1 for t in live if t in ("inet sw_guard",) or t.startswith("netdev sw_p_"))
+        r = run(["ip", "-j", "rule", "show"], check=False)
+        for x in json.loads(r.stdout or "[]"):
+            if 1 <= int(x.get("priority", 0)) <= 9:
+                residue += 1
+        rules = json.loads(r.stdout or "[]")
+        if rules and not any(int(x.get("priority", -1)) == 0 and x.get("table") == "local" for x in rules):
+            residue += 1          # the local lookup was moved and not put back
+        for name in ("sw-ex0", "sw-ag0"):
+            residue += int(H.link_exists(name))
+        for p in (P.applied, P.nsup):
+            if os.path.exists(p):
+                os.unlink(p)
+        if os.path.exists(P.watchdog):
+            # the event's watchdog record ends with the event (verify runs
+            # before teardown); kept beside it, never carried into the next apply
+            os.replace(P.watchdog, "%s.%d" % (P.watchdog, int(time.time())))
+    finally:
+        if lockfd is not None:
+            fcntl.flock(lockfd, fcntl.LOCK_UN)
+            os.close(lockfd)
+    with open("/proc/sys/net/ipv4/ip_forward") as f:
+        fwd = f.read().strip()
+    v = "PASS" if residue == 0 else "FAIL"
+    print("SW-GUARD teardown verdict=%s residue=%d ip_forward=%s jumpbox=run_the_teardown_line"
+          % (v, residue, fwd))
+    return 0 if v == "PASS" else 1
+
+
+def nft_tables():
+    r = run(["nft", "list", "tables"], check=False)
+    return [l.split(None, 1)[1] for l in r.stdout.splitlines() if l.startswith("table ")]
+
+
+# ------------------------------ facts / verify ------------------------------
+
+def scan_procs():
+    out = []
+    for n in os.listdir("/proc"):
+        if not n.isdigit():
+            continue
+        pid = int(n)
+        try:
+            with open("/proc/%d/status" % pid) as f:
+                uid = next(int(l.split()[1]) for l in f if l.startswith("Uid:"))
+            netns = os.readlink("/proc/%d/ns/net" % pid)
+            with open("/proc/%d/cgroup" % pid) as f:
+                cg = next((l[3:].strip() for l in f if l.startswith("0::")), "")
+            # a FILE, not the directory: the kernel gives /proc/<pid> itself the
+            # task's euid always, and only its files the "some root" owner of a
+            # non-dumpable task
+            st = os.stat("/proc/%d/stat" % pid)
+            start = open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[19]
+        except (OSError, StopIteration, IndexError):
+            continue
+        dumpable = 0 if (st.st_uid != uid and uid != 0) else 1
+        out.append({"pid": pid, "uid": uid, "netns": netns, "cgroup": cg, "dumpable": dumpable,
+                    "start": start})
+    return out
+
+
+def subrange(c):
+    try:
+        with open(c.P.nsup) as f:
+            s = json.load(f).get("subuid")
+        if s:
+            a, b = s.split(":")
+            return [int(a), int(b)]
+    except (OSError, ValueError):
+        pass
+    try:
+        with open("/etc/subuid") as f:
+            for l in f:
+                n, a, b = l.strip().split(":")
+                if n == "swexec":
+                    return [int(a), int(b)]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def invariant_frame(c, acc):
+    ns = H.ns_module()
+    st = ns.load_state(c.P.run)
+    h = (st.get("holders") or {}).get("swexec") or {}
+    if not h or not os.path.exists(c.P.agent_net):
+        return None
+    sr = subrange(c)
+    ex = [[acc["swexec"][0], acc["swexec"][0]]]
+    if sr:
+        ex.append([sr[0], sr[0] + sr[1] - 1])
+    return {"root_netns": os.readlink("/proc/self/ns/net"),
+            "agent_netns": inode_str(c.P.agent_net),
+            "exec_netns": inode_str(os.path.join(c.P.exec_ns, "net")),
+            "agent_uids": [[acc[n][0], acc[n][0]] for n in H.AGENT_SIDE],
+            "exec_uids": ex,
+            "runner_cgroup": c.a.runner_cgroup,
+            "holder_pids": [p for p in (h.get("holder_pid"), h.get("reaper_pid")) if p]}
+
+
+def b4_bad(inv, p):
+    rng = lambda u, rs: any(lo <= u <= hi for lo, hi in rs)
+    if rng(p["uid"], inv["agent_uids"]) and p["netns"] in (inv["root_netns"], inv["exec_netns"]):
+        return True
+    if rng(p["uid"], inv["exec_uids"]) and p["netns"] in (inv["root_netns"], inv["agent_netns"]):
+        return p["pid"] not in inv["holder_pids"]
+    return False
+
+
+def collect_facts(c, acc):
+    P = c.P
+    facts = {}
+    inv = invariant_frame(c, acc)
+    if inv:
+        procs = scan_procs()
+        try:
+            with open(P.watchdog) as f:
+                wd = json.load(f)
+            procs += [dict(x, observed_by="watchdog") for x in wd.get("observed", [])]
+        except (OSError, ValueError):
+            pass
+        facts["invariant"] = dict(inv, procs=[{k: p[k] for k in ("pid", "uid", "netns", "cgroup", "dumpable")}
+                                              for p in procs])
+        ns = H.ns_module()
+        h = ns.load_state(P.run)["holders"]["swexec"]
+        try:
+            facts["maps"] = {"uid_map": open("/proc/%d/uid_map" % h["holder_pid"]).read(),
+                             "gid_map": open("/proc/%d/gid_map" % h["holder_pid"]).read(),
+                             "exec_uid": acc["swexec"][0], "exec_gid": acc["swexec"][1],
+                             "subrange": subrange(c),
+                             # Shielding N3: every test-build knob either holder runs with
+                             "knobs": holder_knobs(P, h)}
+        except OSError:
+            pass
+        rpid = runner_pid(c)
+        if rpid:
+            pr = probe(c, acc)
+            if pr:
+                with open("/proc/%d/status" % rpid) as f:
+                    rcap = next(l.split()[1] for l in f if l.startswith("CapEff:"))
+                holder_ns = {k: os.stat(os.path.join(P.exec_ns, k)).st_ino for k in ("user", "mnt", "net", "pid")}
+                facts["probe"] = {"holder_ns": holder_ns, "child_ns": pr["ns"], "child_cap_eff": pr["cap"],
+                                  "child_log_path_present": pr["log"], "runner_cap_eff": rcap}
+        st = ns.load_state(P.run)
+        if st.get("ruleset_tables"):
+            facts["rules"] = {"expected_sha256": st.get("ruleset_live_digest"),
+                              "loaded_sha256": ns.live_digest(st["ruleset_tables"])}
+    if os.path.isdir(P.lib):
+        import grp
+        gl = lambda n, g: sorted(set([g] + [x.gr_gid for x in grp.getgrall() if n in x.gr_mem]))
+        facts["walk"] = {"roots": [P.lib], "agent_uid": acc["swarnam"][0],
+                         "agent_gids": gl("swarnam", acc["swarnam"][1]),
+                         "exec_uid": acc["swexec"][0], "exec_gids": gl("swexec", acc["swexec"][1]),
+                         "max_entries": 200000}
+    if os.path.exists(P.applied):
+        with open(P.applied) as f:
+            ap = json.load(f)
+        if ap.get("internet_routable_targets") is not None:
+            facts["preflight"] = {"internet_routable_targets": ap["internet_routable_targets"]}
+    # GEIGER GF-2: the central claim is that the agent cannot ALTER the record.
+    # Always present, so the token is LIVE rather than ABSENT, and `n/a` in a
+    # verdict means the log itself was unreachable rather than unexamined.
+    facts["log"] = log_facts(P)
+    return facts
+
+
+def holder_knobs(P, h):
+    k = set(h.get("knobs") or [])
+    try:
+        with open(os.path.join(P.run, "agent-holder.json")) as f:
+            k |= set(json.load(f).get("knobs") or [])
+    except (OSError, ValueError):
+        pass
+    return sorted(k)
+
+
+def runner_pid(c):
+    if c.a.runner_pid:
+        return c.a.runner_pid
+    if c.dev:
+        return None
+    r = run(["systemctl", "show", "-p", "MainPID", "--value", "sw-runner.service"], check=False)
+    try:
+        return int(r.stdout.strip()) or None
+    except ValueError:
+        return None
+
+
+def probe(c, acc):
+    """A request child built by the runner's own join path (exec-join)."""
+    r = run(PY + [tool("sw-ns.py"), "exec-join", "--run", c.P.run, "--principal", "swexec",
+                  "--uid", str(acc["swexec"][0]), "--gid", str(acc["swexec"][1]), "--",
+                  "python3", "-I", "-c", PROBE, c.P.log], check=False)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+
+
+def copy_ev(src, dst):
+    """Agent-owned ev files copied as root with no-follow, regular-file and
+    size checks (design 5.9) before anything parses them."""
+    os.makedirs(os.path.join(dst, "out"), exist_ok=True)
+    n = 0
+    for rel in ["EVIDENCE-LOG.jsonl"] + [os.path.join("out", x) for x in safe_list(os.path.join(src, "out"))]:
+        try:
+            data = H.read_untrusted(os.path.join(src, rel), 256 << 20)
+        except H.HostFail:
+            continue
+        with open(os.path.join(dst, rel), "wb") as f:
+            f.write(data)
+        n += 1
+    return n
+
+
+def safe_list(d):
+    try:
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return []
+    try:
+        return [x for x in os.listdir(fd) if "/" not in x][:100000]
+    finally:
+        os.close(fd)
+
+
+def verify(c, cross, ev_dir=None):
+    P = c.P
+    acc = c.accounts()
+    facts = collect_facts(c, acc)
+    with tempfile.TemporaryDirectory(prefix="sw-verify-") as td:
+        fp = os.path.join(td, "facts.json")
+        with open(fp, "w") as f:
+            json.dump(facts, f)
+        args = PY + [tool("sw-verify.py"), "--facts", fp]
+        if os.path.isdir(P.log):
+            args += ["--log-dir", P.log]
+        if os.path.isdir(os.path.join(P.store, "state")):
+            args += ["--state-dir", os.path.join(P.store, "state"), "--spool", os.path.join(P.store, "spool")]
+        if cross and ev_dir:
+            evc = os.path.join(td, "ev")
+            copy_ev(ev_dir, evc)
+            args += ["--ev-dir", evc]
+        r = run(args, check=False)
+    return last_line(r), r.returncode
+
+
+def cmd_verify(a):
+    c = Ctx(a)
+    if a.cross_check and not a.ev_dir:
+        raise Fail("--cross-check needs --ev-dir <the agent's ev directory>")
+    line, rc = verify(c, a.cross_check, a.ev_dir)
+    print(line)
+    return rc
+
+
+def cmd_facts(a):
+    c = Ctx(a)
+    print(json.dumps(collect_facts(c, c.accounts()), indent=1, sort_keys=True))
+    return 0
+
+
+# --------------------------------- watchdog ---------------------------------
+
+def watchdog_tick(c, acc, state):
+    ns = H.ns_module()
+    st = ns.load_state(c.P.run)
+    tables = st.get("ruleset_tables", [])
+    if not tables:
+        dig = "NONE"
+    else:
+        dig = "MATCH" if ns.live_digest(tables) == st.get("ruleset_live_digest") else "MISMATCH"
+    inv = invariant_frame(c, acc)
+    killed, oos = 0, 0
+    if inv:
+        first = {}
+        for p in scan_procs():
+            if b4_bad(inv, p):
+                first[p["pid"]] = p
+        if first:
+            time.sleep(0.2)       # a runner child between its uid drop and its netns join
+        for p in scan_procs():
+            q = first.get(p["pid"])
+            if q and q["start"] == p["start"] and b4_bad(inv, p):
+                if "report_only" not in c.knobs:
+                    try:
+                        os.kill(p["pid"], signal.SIGKILL)
+                        killed += 1
+                    except OSError:
+                        pass
+                state["observed"] = (state.get("observed", []) + [p])[-1000:]
+                state["violations_total"] = state.get("violations_total", 0) + 1
+            if any(lo <= p["uid"] <= hi for lo, hi in inv["exec_uids"]) and p["pid"] not in inv["holder_pids"] \
+                    and not p["cgroup"].startswith(inv["runner_cgroup"].rstrip("/") + "/"):
+                oos += 1
+    state.update(ts=int(time.time()), digest=dig, killed_last=killed, out_of_subtree=oos,
+                 ticks=state.get("ticks", 0) + 1)
+    return state
+
+
+def cmd_watchdog(a):
+    c = Ctx(a)
+    acc = c.accounts()
+    state = {}
+    try:
+        with open(c.P.watchdog) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        pass
+    while True:
+        got = True
+        if "no_lock" not in c.knobs:
+            fd = os.open(c.P.lock, os.O_RDWR | os.O_CREAT, 0o600)
+            got = False
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < a.lock_wait_s:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    got = True
+                    break
+                except BlockingIOError:
+                    time.sleep(0.05)
+        try:
+            if got:
+                state = watchdog_tick(c, acc, state)
+            else:
+                state.update(ts=int(time.time()), digest="busy")
+        finally:
+            if "no_lock" not in c.knobs:
+                os.close(fd)
+        H.write_atomic(c.P.watchdog, H.json_dump(state), 0o644)
+        if a.once:
+            print("SW-WATCHDOG digest=%s violations_total=%d killed=%d out_of_subtree=%d"
+                  % (state["digest"], state.get("violations_total", 0), state.get("killed_last", 0),
+                     state.get("out_of_subtree", 0)))
+            return 0
+        time.sleep(a.interval)
+
+
+# ---------------------------------- status ----------------------------------
+
+def cmd_status(a):
+    c = Ctx(a)
+    P = c.P
+    ap = {}
+    if os.path.exists(P.applied):
+        with open(P.applied) as f:
+            ap = json.load(f)
+    nsl = last_line(run(PY + [tool("sw-ns.py"), "status", "--run", P.run], check=False))
+    kv = dict(t.split("=", 1) for t in nsl.split()[2:] if "=" in t)
+    wd = "ABSENT"
+    viol = "n/a"
+    try:
+        with open(P.watchdog) as f:
+            w = json.load(f)
+        wd = "LIVE" if time.time() - w.get("ts", 0) < 60 else "STALE"
+        viol = w.get("violations_total", 0)
+    except (OSError, ValueError):
+        pass
+    svc = "skipped"
+    if not c.dev:
+        svc = ",".join("%s:%s" % (s[3:], run(["systemctl", "is-active", s + ".service"], check=False).stdout.strip())
+                       for s in ("sw-ns",) + SERVICES)
+    l3 = "n/a"
+    if ap.get("tunnel"):
+        l3 = "up" if H.link_exists(ap["tunnel"]) else "DOWN"
+    ir = ap.get("infra_reach") or [0, 0]
+    print("SW-GUARD status applied=%d mode=%s table_loaded=%s live_digest=%s fail_closed=%s "
+          "dns_qtype_allowlist=%s watchdog=%s watchdog_violations=%s services=%s l3=%s callback=%s "
+          "append_only=%s internet_routable_targets=%s infra_reach=%d/%d"
+          % (int(bool(ap)), ap.get("mode", "none"), kv.get("table_loaded", "0"), kv.get("live_digest", "NONE"),
+             kv.get("fail_closed", "off"), kv.get("dns_qtype_allowlist", "NONE"), wd, viol, svc, l3,
+             ap.get("callback") or "none", ap.get("append_only", "n/a"),
+             ap.get("internet_routable_targets", "n/a"), ir[0], ir[1]))
+    return 0
+
+
+def cmd_zone(a):
+    c = Ctx(a)
+    if a.verb != "add":
+        raise Fail("zone verb must be add")
+    args = ["dns-zone-add", a.zone]
+    for r in a.resolver:
+        args += ["--resolver", r]
+    print(last_line(c.ns(*args)))
+    return 0
+
+
+# ----------------------------------- main -----------------------------------
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="sw-guard")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp):
+        sp.add_argument("--prefix", default="/", help=argparse.SUPPRESS)
+        sp.add_argument("--no-systemd", action="store_true", help=argparse.SUPPRESS)
+        sp.add_argument("--accounts", help=argparse.SUPPRESS)
+        sp.add_argument("--test-build", action="append", default=[], help=argparse.SUPPRESS)
+        sp.add_argument("--runner-cgroup", default="/system.slice/sw-runner.service/req")
+        sp.add_argument("--runner-pid", type=int, help=argparse.SUPPRESS)
+        return sp
+    s = common(sub.add_parser("apply"))
+    s.add_argument("--profile")
+    s.add_argument("--preflight")
+    s.add_argument("--max-preflight-age-s", type=int, default=12 * 3600)
+    s.add_argument("--mcp-server-cmd")
+    s.add_argument("--mcp-port", type=int, default=5000)
+    s.add_argument("--route-oracle", help=argparse.SUPPRESS)
+    s.add_argument("--subuid", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_apply)
+    common(sub.add_parser("teardown")).set_defaults(fn=cmd_teardown)
+    s = common(sub.add_parser("verify"))
+    s.add_argument("--cross-check", action="store_true")
+    s.add_argument("--ev-dir")
+    s.set_defaults(fn=cmd_verify)
+    common(sub.add_parser("status")).set_defaults(fn=cmd_status)
+    common(sub.add_parser("facts")).set_defaults(fn=cmd_facts)
+    s = common(sub.add_parser("watchdog"))
+    s.add_argument("--interval", type=float, default=5)
+    s.add_argument("--once", action="store_true")
+    s.add_argument("--lock-wait-s", type=float, default=2)
+    s.set_defaults(fn=cmd_watchdog)
+    common(sub.add_parser("ns-up")).set_defaults(fn=cmd_ns_up)
+    s = common(sub.add_parser("view-check"))
+    s.add_argument("--agent-path", action="append", default=[])
+    s.add_argument("--exec-path", action="append", default=[])
+    s.set_defaults(fn=cmd_view_check)
+    common(sub.add_parser("cgroup-prep")).set_defaults(fn=cmd_cgroup_prep)
+    common(sub.add_parser("l3-key")).set_defaults(fn=cmd_l3_key)
+    s = common(sub.add_parser("l3-peer"))
+    s.add_argument("line")
+    s.add_argument("--endpoint")
+    s.set_defaults(fn=cmd_l3_peer)
+    s = common(sub.add_parser("l3-cmd"))
+    s.add_argument("--jumpbox", required=True)
+    s.add_argument("--profile", required=True)
+    s.add_argument("--preflight")
+    s.add_argument("--max-preflight-age-s", type=int, default=12 * 3600)
+    s.add_argument("--route-oracle", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_l3_cmd)
+    s = common(sub.add_parser("zone"))
+    s.add_argument("verb")
+    s.add_argument("zone")
+    s.add_argument("--resolver", action="append", required=True)
+    s.set_defaults(fn=cmd_zone)
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:
+        if e.code:
+            print("SW-GUARD verdict=USAGE")
+            return 3
+        raise
+    if os.geteuid() != 0:
+        print("SW-GUARD %s verdict=FAIL reason=not_root (sudo sw-guard %s)" % (a.cmd, a.cmd))
+        return 1
+    try:
+        return a.fn(a)
+    except Fail as e:
+        print("SW-GUARD %s verdict=FAIL reason=%s" % (a.cmd, " ".join(str(e).split())[:300]))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

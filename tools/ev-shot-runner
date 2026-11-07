@@ -1,0 +1,98 @@
+#!/usr/bin/env -S python3 -I
+"""
+ev-shot-runner -- an ev-shot capture BACKEND that captures through the runner
+(s4e2 C10, Pentest FI-4). Under the s4e guard the agent namespace has no route
+to any competition address, so a capture must run in the exec namespace like
+every other target action: submitted with `sw run`, recorded by the runner
+before it runs, and the image fetched back with `sw get`.
+
+Configure it in <evdir>/ev-shot.json (fixed args only; ev-shot adds the rest):
+  {"backend": ["/abs/path/tools/ev-shot-runner", "--browser", "chromium"], ...}
+
+ev-shot execs it as an argv list with
+  --mode authenticated|public_state --url <url> --out <local path> --remote-name <name>
+  [--cookie-file <path>]
+It submits, through the runner, one headless-browser screenshot of <url> into
+the workspace file shots/<name>, fetches that file to --out, and prints ONE
+JSON line on stdout. The browser runs as mapped root in exec, so its sandbox
+flag is set (FI-4). The browser's command line reports no final URL, HTTP
+status or title, so those are omitted (recorded null; the gate treats a null
+final_url as a failure for an access claim, which is the honest outcome).
+
+NOT IN SLICE 1: --cookie-file. A cookie-bearing capture needs a browser driver
+in exec; until it exists this backend refuses with exit 3 and says so, instead
+of capturing an unauthenticated page under an authenticated label.
+
+The receipt req_id of the capture request is printed on stderr
+(`EV-SHOT-RUNNER req_id=<id>`), so the capture is joined to its runner record.
+Value-free. Exit: 0 image written, 2 usage, 3 refused (cookie), 4 runner or
+capture failure, 75 the runner refused (nothing ran).
+"""
+
+import argparse
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SW = os.environ.get("EV_SW") or os.path.join(HERE, "guard", "sw")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}\Z")
+BROWSER_RE = re.compile(r"^[A-Za-z0-9/._-]{1,200}\Z")
+URL_RE = re.compile(r"^https?://[^\s/?#]+[^\s]*\Z")
+REQ_RE = re.compile(r"SW-RUN req_id=([A-Za-z0-9][A-Za-z0-9._:-]{0,63})(?![A-Za-z0-9._:-])")
+
+
+def sw(args, **kw):
+    return subprocess.run([sys.executable, "-I", SW] + args, stdin=subprocess.DEVNULL, **kw)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="ev-shot-runner")
+    p.add_argument("--browser", default="chromium")
+    p.add_argument("--timeout", type=int, default=90)
+    p.add_argument("--mode", required=True, choices=["authenticated", "public_state"])
+    p.add_argument("--url", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--remote-name", required=True)
+    p.add_argument("--cookie-file")
+    a = p.parse_args()
+    if a.cookie_file:
+        sys.stderr.write("ev-shot-runner: cookie capture through the runner is not built in slice 1; "
+                         "nothing was captured\n")
+        return 3
+    if not (NAME_RE.match(a.remote_name) and BROWSER_RE.match(a.browser) and URL_RE.match(a.url)
+            and 10 <= a.timeout <= 600):
+        sys.stderr.write("ev-shot-runner: bad argument\n")
+        return 2
+    rel = "shots/%s" % a.remote_name
+    cmd = ("mkdir -p shots && %s --headless=new --no-sandbox --disable-gpu --hide-scrollbars "
+           "--window-size=1366,900 --screenshot=%s %s"
+           % (shlex.quote(a.browser), shlex.quote(rel), shlex.quote(a.url)))
+    r = sw(["run", "--label", "ev-shot", "--timeout", str(a.timeout), "--", cmd],
+           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    err = r.stderr.decode("ascii", "replace")
+    m = None
+    for m in REQ_RE.finditer(err):
+        pass
+    if m:
+        sys.stderr.write("EV-SHOT-RUNNER req_id=%s\n" % m.group(1))
+    for line in err.splitlines():
+        if line.startswith("SW-LOG-"):
+            sys.stderr.write(line + "\n")
+    if r.returncode == 75:
+        return 75
+    if r.returncode != 0:
+        sys.stderr.write("ev-shot-runner: capture request ended rc=%d\n" % r.returncode)
+        return 4
+    g = sw(["get", rel, "-o", a.out], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if g.returncode != 0 or not os.path.isfile(a.out) or os.path.getsize(a.out) == 0:
+        sys.stderr.write("ev-shot-runner: image fetch failed\n")
+        return 4
+    print("{}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

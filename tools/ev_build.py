@@ -908,12 +908,18 @@ def add_args(p):
     p.add_argument("--ts-end", default="")
     p.add_argument("--interrupted", default="0")
     p.add_argument("--fault", action="append", default=[])
+    # runner mode (design 5.7, PROTOCOL 9): tools/ev submitted the command with `sw run`
+    p.add_argument("--mode", choices=["local", "runner"], default="local")
+    p.add_argument("--req-id", default="")
+    p.add_argument("--run-id", default="")
+    p.add_argument("--stderr-pending", default="")
+    p.add_argument("--stdout-bytes", default="")
     p.add_argument("--profile", default=os.environ.get("EV_PROFILE")
                    or os.path.join(evlog.HERE, os.pardir, "engagement-profile.yaml"))
 
 
 def _read_pending(evdir, name):
-    """Read out/<name> (the tee target) safely. Returns bytes or None."""
+    """Read out/<name> (a tee target) safely. Returns bytes or None."""
     if not name or "/" in name or not name.startswith(".pending-"):
         return None
     try:
@@ -958,6 +964,10 @@ def _hdr_value(k, v):
 # The writer's end-of-header line. The outward renderer keeps a line in this
 # position only when it is exactly this text.
 HEADER_END_LINE = "# --- output begins (raw, as captured; stdout+stderr) ---"
+# Runner mode (record carries `hdr`): the raw section is the runner's stdout only and
+# stderr is the record's `err` file. The gate accepts exactly one of the two lines,
+# chosen by the record's class, never either.
+HEADER_END_LINE_RUNNER = "# --- output begins (raw, as captured; stdout only; stderr in err) ---"
 
 
 def _header(assign, meta):
@@ -981,12 +991,13 @@ def _header(assign, meta):
         ("log_faults", ",".join(meta["faults"]) or "-"),
     ]
     lines = ["# ev-v1 out header"] + ["# %s: %s" % (k, _hdr_value(k, v)) for k, v in rows]
-    lines.append(HEADER_END_LINE)
+    lines.append(HEADER_END_LINE_RUNNER if meta.get("runner") else HEADER_END_LINE)
     return ("\n".join(lines) + "\n").encode("ascii", "replace")
 
 
 # The --fault values tools/ev may pass. Anything else is replaced by bad-fault.
-EV_FAULTS = frozenset(["output-not-captured"])
+EV_FAULTS = frozenset(["output-not-captured", "runner-read-failed", "runner-bypassed",
+                       "stdout-incomplete", "stderr-not-captured", "runner-ended-unknown"])
 
 
 def commit(args):
@@ -1002,6 +1013,15 @@ def commit(args):
         args.operator = None
         faults.append("bad-operator-label")
     cmd_text = sys.stdin.buffer.read(65536).decode("utf-8", "surrogateescape")
+    runner = args.mode == "runner"
+    req_id = run_id = None
+    if runner:
+        if evlog.REQ_ID_RE.match(args.req_id or ""):
+            req_id = args.req_id
+        else:
+            faults.append("bad-req-id")
+        if evlog.RUN_ID_RE.match(args.run_id or ""):
+            run_id = args.run_id
     interrupted = args.interrupted == "1"
     rc = None
     if not interrupted:
@@ -1038,6 +1058,20 @@ def commit(args):
     if raw is None:
         faults.append("output-not-captured")
         raw = b""
+    raw_err = None
+    stdout_whole = False
+    if runner:
+        # runner mode: `raw` is the command's stdout ONLY, as the runner served it
+        # (sw read from cursor 0). It is whole only if its length equals the cursor
+        # the runner reported; anything else (a body-quota marker, a cut read) is not
+        # cited as stdout, because it cannot hash to END stdout_digest.
+        raw_err = _read_pending(evdir, os.path.basename(args.stderr_pending)) if args.stderr_pending else None
+        if raw_err is None:
+            faults.append("stderr-not-captured")
+        stdout_whole = ("output-not-captured" not in faults and args.stdout_bytes.isdigit()
+                        and int(args.stdout_bytes) == len(raw))
+        if not stdout_whole and "stdout-incomplete" not in faults:
+            faults.append("stdout-incomplete")
     claim = args.claim or None
     if claim is not None and claim not in evlog.CLAIMS:
         faults.append("bad-claim")
@@ -1120,6 +1154,10 @@ def commit(args):
             "parser": pres.parser_id if pres is not None else None,
             "_lines": pr["lines"],        # writer-private; never persisted
         }
+        if req_id is not None:
+            rec["req_id"] = req_id
+        if run_id is not None:
+            rec["run_id"] = run_id
         if interrupted:
             rec["interrupted"] = True
         if conflict:
@@ -1140,7 +1178,8 @@ def commit(args):
     meta = {"ts_start": args.ts_start, "ts_end": args.ts_end, "operator": args.operator,
             "agent": args.agent, "action_class": action_class, "target_desc": descs,
             "interrupted": interrupted, "rc": rc, "parser": pres.parser_id if pres else None,
-            "cmd_masked": mr.masked, "cmd_text": mr.text, "faults": sorted(set(faults))}
+            "cmd_masked": mr.masked, "cmd_text": mr.text, "faults": sorted(set(faults)),
+            "runner": runner}
     created = []
 
     def finalize(assign, recs):
@@ -1148,12 +1187,22 @@ def commit(args):
         hlines = hdr.count(b"\n")
         data = hdr + raw
         name = "%s.txt" % assign["batch_id"]
+        stem = assign["batch_id"]
+        files = [(name, data)]
+        if runner:
+            # out/<batch>.stdout: the stdout bytes exactly (design 5.7), which sw-verify
+            # re-hashes against END stdout_digest; out/<batch>.stderr beside it. The .txt
+            # keeps the header format the gate and finding-pack read, raw = stdout.
+            if stdout_whole:
+                files.append(("%s.stdout" % stem, raw))
+            files.append(("%s.stderr" % stem, raw_err or b""))
         dfd = evlog.open_evdir(evdir, create=False)
         try:
             ofd = evlog.open_subdir(dfd, "out", create=True)
             try:
-                evlog.create_new_file(ofd, name, data)
-                created.append(name)
+                for fname, fdata in files:
+                    evlog.create_new_file(ofd, fname, fdata)
+                    created.append(fname)
             finally:
                 os.close(ofd)
         finally:
@@ -1168,16 +1217,37 @@ def commit(args):
                 lines = "%d-%d" % (a + hlines, b + hlines)
                 if key is not None:
                     ex = evlog.keyed_digest(key, b"\n".join(file_lines[a + hlines - 1:b + hlines]) + b"\n")
-            patches.append({"out": {"path": "out/%s" % name, "sha256": digest, "bytes": len(data),
-                                    "lines": lines, "excerpt_hmac": ex,
-                                    "contains_secrets": secrets_flag, "cmd_masked": mr.masked,
-                                    "truncated": truncated}})
+            legacy = {"path": "out/%s" % name, "sha256": digest, "bytes": len(data),
+                      "lines": lines, "excerpt_hmac": ex,
+                      "contains_secrets": secrets_flag, "cmd_masked": mr.masked,
+                      "truncated": truncated}
+            if not runner:
+                patches.append({"out": legacy})
+                continue
+            patch = {"hdr": legacy,
+                     "err": {"path": "out/%s.stderr" % stem,
+                             "sha256": hashlib.sha256(raw_err or b"").hexdigest(),
+                             "bytes": len(raw_err or b"")}}
+            if stdout_whole:
+                slines = sex = None
+                if r.get("_lines"):
+                    a, b = map(int, r["_lines"].split("-"))
+                    slines = "%d-%d" % (a, b)
+                    if key is not None:
+                        sex = evlog.keyed_digest(key, b"\n".join(raw.split(b"\n")[a - 1:b]) + b"\n")
+                patch["out"] = {"path": "out/%s.stdout" % stem, "sha256": hashlib.sha256(raw).hexdigest(),
+                                "bytes": len(raw), "lines": slines, "excerpt_hmac": sex,
+                                "contains_secrets": secrets_flag, "cmd_masked": mr.masked,
+                                "truncated": truncated}
+            patches.append(patch)
         return patches
 
     res = evlog.append(records, evdir=evdir, batch=True, finalize=finalize)
     # remove the pending tee file only once the output landed in a final file
     if res.status != "none" and created:
         _unlink_pending(evdir, os.path.basename(args.pending))
+        if runner and args.stderr_pending:
+            _unlink_pending(evdir, os.path.basename(args.stderr_pending))
     if res.status == "ledger" and not faults and not res.faults:
         print("OK %s" % " ".join(i or "-" for i in res.ids))
         return 0
@@ -1222,3 +1292,254 @@ def _unlink_pending(evdir, name):
             os.close(dfd)
     except (OSError, evlog.EvLogError):
         pass
+
+
+# ─────────────────── runner sessions, citations, paste (C10) ───────────────────
+# A session started through `tools/ev --session` leaves a small index beside the
+# out/ files: out/.session-<req_id>.json, holding what the later citation needs
+# and cannot learn from the runner (ev's ts_start and run_id, and the targets
+# derived from the session command by the same extractor ev uses for one-shot
+# runs). It holds the masked command's digest, never the command text.
+# The index is agent-writable like every file here: sw-verify re-checks each
+# field it uses against the runner's own START, so it is a convenience, not a
+# source of trust.
+
+SESSION_INDEX_RE = re.compile(r"^\.session-[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\.json\Z")
+
+
+def _session_index_name(req_id):
+    return ".session-%s.json" % req_id
+
+
+def add_session_args(p):
+    p.add_argument("--req-id", required=True)
+    p.add_argument("--run-id", default="")
+    p.add_argument("--class", dest="action_class", default="")
+    p.add_argument("--team", default="")
+    p.add_argument("--agent", default="manual")
+    p.add_argument("--ts-start", default="")
+    p.add_argument("--profile", default=os.environ.get("EV_PROFILE")
+                   or os.path.join(evlog.HERE, os.pardir, "engagement-profile.yaml"))
+
+
+def commit_session(args):
+    """Write the session index. Prints `OK <req_id>` or `FAIL <reason>`."""
+    if not evlog.REQ_ID_RE.match(args.req_id or ""):
+        print("FAIL bad-req-id")
+        return 4
+    cmd_text = sys.stdin.buffer.read(65536).decode("utf-8", "surrogateescape")
+    bmap, _ = load_box_map(args.dir, args.profile)
+    try:
+        key = evlog.load_key(args.dir)
+    except evlog.EvLogError:
+        key = None
+    jump = bmap["jump_hosts"] if bmap else ("jumpbox",)
+    try:
+        mr = mask_command(cmd_text, key, jump)
+        addrs, cidrs = extract_targets(mr.segments, bmap)
+        unreadable = targets_unreadable(mr.segments)
+    except Exception:
+        addrs, cidrs, unreadable = [], [], True
+    targets = []
+    if not unreadable:
+        for a in addrs:
+            team, host, ip_ref = resolve_addr(a, bmap)
+            targets.append({"team": team, "host": host, "ip_ref": ip_ref, "addr": a, "service": None})
+        for c in cidrs:
+            targets.append({"team": None, "host": None, "ip_ref": None, "addr": c, "service": None})
+    idx = {"req_id": args.req_id,
+           "run_id": args.run_id if evlog.RUN_ID_RE.match(args.run_id or "") else None,
+           "ts_start": args.ts_start if evlog.UTC_RE.match(args.ts_start or "") else None,
+           "action_class": args.action_class if args.action_class in evlog.ACTION_CLASSES else None,
+           "agent": args.agent if evlog.LABEL_RE.match(args.agent or "") else None,
+           "team_hint": int(args.team) if args.team.isdigit() else None,
+           "targets": targets, "target_unreadable": bool(unreadable),
+           "cmd_hmac": evlog.keyed_digest(key, cmd_text) if key else None}
+    try:
+        dfd = evlog.open_evdir(args.dir, create=False)
+        try:
+            ofd = evlog.open_subdir(dfd, "out", create=True)
+            try:
+                evlog.create_new_file(ofd, _session_index_name(args.req_id),
+                                      json.dumps(idx, sort_keys=True).encode("ascii"))
+            finally:
+                os.close(ofd)
+        finally:
+            os.close(dfd)
+    except (OSError, evlog.EvLogError) as e:
+        print("FAIL session-index-unwritable:%s" % type(e).__name__)
+        return 4
+    print("OK %s" % args.req_id)
+    return 0
+
+
+def _load_session_index(evdir, req_id):
+    name = _session_index_name(req_id)
+    if not SESSION_INDEX_RE.match(name):
+        return None
+    try:
+        dfd = evlog.open_evdir(evdir, create=False)
+        try:
+            ofd = evlog.open_subdir(dfd, "out", create=False)
+            try:
+                fd = evlog._open_regular(ofd, name, os.O_RDONLY)
+                try:
+                    data = os.read(fd, 1 << 16)
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(ofd)
+        finally:
+            os.close(dfd)
+        o = json.loads(data.decode("ascii"))
+        return o if isinstance(o, dict) and o.get("req_id") == req_id else None
+    except (OSError, ValueError, UnicodeDecodeError, evlog.EvLogError):
+        return None
+
+
+def add_cite_args(p):
+    p.add_argument("--req-id", required=True)
+    p.add_argument("--range", required=True)
+    p.add_argument("--stream", default="out", choices=["out"])
+    p.add_argument("--pending", default="")
+    p.add_argument("--seg-bytes", default="")
+    p.add_argument("--class", dest="action_class", default="")
+    p.add_argument("--claim", default="")
+    p.add_argument("--team", default="")
+    p.add_argument("--agent", default="")
+    p.add_argument("--operator", default="")
+    p.add_argument("--input-idx", default="")
+
+
+def commit_cite(args):
+    """One session_action record per session target, citing stored runner
+    segments A..B that tools/ev fetched with `sw read --segments` into the
+    pending file. result is always unknown (no parser over citations in slice
+    1; a claim needs an attest). Status line as ev-commit."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    evdir = args.dir
+    faults = []
+    m = re.match(r"^([0-9]{1,9})-([0-9]{1,9})\Z", args.range or "")
+    if not evlog.REQ_ID_RE.match(args.req_id or "") or not m or int(m.group(1)) < 1 \
+            or int(m.group(2)) < int(m.group(1)):
+        print("FAIL NO-RECORD bad-citation")
+        return 5
+    a, b = int(m.group(1)), int(m.group(2))
+    raw = _read_pending(evdir, os.path.basename(args.pending)) if args.pending else None
+    if raw is None or not args.seg_bytes.isdigit() or int(args.seg_bytes) != len(raw):
+        print("FAIL NO-RECORD segments-not-fetched")
+        return 5
+    idx = _load_session_index(evdir, args.req_id)
+    now = evlog.utc_now()
+    if idx is None or not idx.get("ts_start"):
+        faults.append("session-start-unknown")
+        idx = idx or {}
+    claim = args.claim or None
+    if claim is not None and claim not in evlog.CLAIMS:
+        faults.append("bad-claim")
+        claim = None
+    agent = args.agent or idx.get("agent") or "manual"
+    if not evlog.LABEL_RE.match(agent):
+        agent, _ = None, faults.append("bad-agent-label")
+    operator = args.operator or None
+    if operator and not evlog.LABEL_RE.match(operator):
+        operator, _ = None, faults.append("bad-operator-label")
+    hint = int(args.team) if args.team.isdigit() else idx.get("team_hint")
+    targets = list(idx.get("targets") or [])
+    if not targets:
+        targets = [{"team": None, "host": None, "ip_ref": None, "addr": None, "service": None}]
+    records = []
+    for t in targets:
+        t = {k: t.get(k) for k in ("team", "host", "ip_ref", "addr", "service")}
+        rec = {"kind": "session_action", "action_class": args.action_class or idx.get("action_class") or "",
+               "ts_start": idx.get("ts_start") or now, "ts_end": None, "ts_cited": now,
+               "start_source": "ev-index" if idx.get("ts_start") else "cited",
+               "operator": operator, "agent": agent, "target": t, "result": "unknown",
+               "indicator": None, "claim": claim, "req_id": args.req_id, "cmd_ref": "ev",
+               "cmd_hmac": idx.get("cmd_hmac"), "parser": None}
+        if idx.get("run_id"):
+            rec["run_id"] = idx["run_id"]
+        if args.input_idx.isdigit():
+            rec["input_idx"] = int(args.input_idx)
+        if t["team"] is None and hint is not None:
+            t["team"] = hint
+            rec["team_source"] = "hint"
+        elif hint is not None and t["team"] != hint:
+            rec["team_hint_conflict"] = True
+        if faults:
+            rec["log_faults"] = sorted(set(faults))
+        records.append(rec)
+    created = []
+
+    def finalize(assign, recs):
+        name = "%s.session" % assign["batch_id"]
+        dfd = evlog.open_evdir(evdir, create=False)
+        try:
+            ofd = evlog.open_subdir(dfd, "out", create=True)
+            try:
+                evlog.create_new_file(ofd, name, raw)
+                created.append(name)
+            finally:
+                os.close(ofd)
+        finally:
+            os.close(dfd)
+        seg = {"stream": args.stream, "from": a, "to": b, "path": "out/%s" % name,
+               "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+        return [{"segments": dict(seg)} for _ in recs]
+
+    # segments is required by validate(); a placeholder that finalize replaces with the real file
+    for r in records:
+        r["segments"] = {"stream": args.stream, "from": a, "to": b, "path": "out/pending",
+                         "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+    res = evlog.append(records, evdir=evdir, batch=True, finalize=finalize)
+    if res.status != "none" and created:
+        _unlink_pending(evdir, os.path.basename(args.pending))
+    if res.status == "ledger" and not faults and not res.faults:
+        print("OK %s" % " ".join(i or "-" for i in res.ids))
+        return 0
+    if res.status == "none":
+        print("FAIL NO-RECORD %s" % (res.reason or "unknown"))
+        return 5
+    reason = (res.faults[0] if res.faults else faults[0]) if (res.faults or faults) else "spilled"
+    print("FAIL %s %s" % (reason, next((i for i in res.ids if i), "-")))
+    return 4
+
+
+def add_paste_args(p):
+    p.add_argument("--req-id", required=True)
+    p.add_argument("--digest", required=True)
+    p.add_argument("--bytes", required=True)
+    p.add_argument("--agent", default="")
+
+
+def commit_paste(args):
+    """One paste_issued record: the runner's req_id for the block (the id the
+    prompts show from the `SW-PASTE req_id=` line), its digest and length.
+    The block text itself lives in the runner's record, not here."""
+    ok = (evlog.REQ_ID_RE.match(args.req_id or "") and evlog.HEX64_RE.match(args.digest or "")
+          and args.bytes.isdigit())
+    if not ok:
+        print("FAIL NO-RECORD bad-paste-receipt")
+        return 5
+    agent = args.agent if evlog.LABEL_RE.match(args.agent or "") else None
+    res = evlog.append([{"kind": "paste_issued", "ts": evlog.utc_now(), "req_id": args.req_id,
+                         "digest": args.digest, "bytes": int(args.bytes), "agent": agent}], evdir=args.dir)
+    if res.status == "ledger" and not res.faults:
+        print("OK %s" % " ".join(i or "-" for i in res.ids))
+        return 0
+    if res.status == "none":
+        print("FAIL NO-RECORD %s" % (res.reason or "unknown"))
+        return 5
+    print("FAIL %s %s" % (res.faults[0] if res.faults else "spilled", next((i for i in res.ids if i), "-")))
+    return 4
+
+
+# `nmap --script smb2-time` prints the server time as `date: YYYY-MM-DDTHH:MM:SS`
+# (UTC). Only that one shape is read from the target-derived output.
+SMB_DATE_RE = re.compile(r"\|[ _]+date: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?![\d.:+-])")
+
+
+def smb_time(out_bytes):
+    """The first smb2-time date in nmap output, as a UTC stamp, else None."""
+    m = SMB_DATE_RE.search(out_bytes[:65536].decode("latin-1"))
+    return (m.group(1) + "Z") if m else None

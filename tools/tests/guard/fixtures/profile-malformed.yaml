@@ -1,0 +1,14 @@
+# Synthetic guard-suite profile, deliberately malformed: a /33 prefix.
+# The profile reader must FAIL it, so the generator must emit no script.
+engagement:
+  name: "guard suite fixture (malformed)"
+  type: competition
+authorization:
+  authorizing_party: "synthetic test fixture"
+  authorization_method: "fixture for guard tests; authorizes nothing"
+scope:
+  target_ranges:
+    - 192.0.2.0/33
+  roe_constraints:
+    off_limits_addresses:
+      - 192.0.2.70

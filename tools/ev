@@ -2,7 +2,30 @@
 # ev -- run one target-facing command and write one ev-v1 record per target.
 #
 #   ev -a <class> [-t <team>] [-c <claim>] [-g <agent>] -- '<cmd>'
-#   ev --reconcile | --verify | --init | --clock
+#   ev --session -a <class> [-t <team>] [-g <agent>] -- '<cmd>'   (prints the req_id)
+#   ev --cite <req_id> <A-B> [-a <class>] [-t <team>] [-c <claim>] [-g <agent>]
+#   ev --paste [-g <agent>] < block.txt
+#   ev --clock [--target <IPv4>]
+#   ev --reconcile | --verify | --init | --backing
+#
+# THROUGH THE RUNNER (s4e2 C10, design 5.7, tools/guard/PROTOCOL.md section 9).
+# When the runner socket exists ($SW_RUNNER_SOCK, default /run/swarnam/runner.sock)
+# ev submits the command itself with `sw run` (tools/guard/sw) and records the
+# runner's receipt req_id and its own run_id in every record; the command runs in
+# the exec namespace, never here. stdout goes to out/<batch>.stdout (exactly the
+# bytes the runner digested), stderr to out/<batch>.stderr, and out/<batch>.txt
+# keeps the header format (raw = stdout) for the gate. A runner refusal
+# (SW-LOG-REFUSED, nothing ran) writes no record and exits 75; an unreachable
+# runner writes no record either. ev never falls back to running a target
+# command anywhere else, and never asks the operator to run one.
+#   EV_RUNNER=auto (default) runner if the socket exists, else local
+#   EV_RUNNER=1    runner required          EV_RUNNER=0  local (if a runner socket
+#                  exists the records carry fault runner-bypassed: never success)
+# LOCAL mode is the pre-guard behaviour below, unchanged. Its records carry no
+# req_id, so sw-verify counts every claim-bearing one UNBACKED (FAIL), and
+# `ev --backing` counts them on this side.
+# Timestamps: second precision UTC, `%Y-%m-%dT%H:%M:%SZ`, unchanged (the format
+# every existing record and the gate use).
 #
 # FAILURE SEMANTICS (non-negotiable; evidence design debrief §3.3a, not published):
 #   * the command runs FIRST, exactly once, unconditionally;
@@ -21,11 +44,33 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 EVLOG="$HERE/evlog.py"
 EVDIR="${EV_DIR:-$HERE/../coordination/evidence}"
 PY="${EV_PYTHON:-python3}"
+SW="${EV_SW:-$HERE/guard/sw}"
+SOCK="${SW_RUNNER_SOCK:-/run/swarnam/runner.sock}"
+FOLLOW_S=100000000          # `sw read --timeout`: follow until the request ends
+REQ_ID_RE='^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$'
+
+ev_mode() {   # -> runner | local | bypass
+  case "${EV_RUNNER:-auto}" in
+    1|on|yes|required) echo runner ;;
+    0|off|no|local) if [ -S "$SOCK" ]; then echo bypass; else echo local; fi ;;
+    *) if [ -S "$SOCK" ] && [ -f "$SW" ]; then echo runner; else echo local; fi ;;
+  esac
+}
+sw() { "$PY" -I "$SW" "$@"; }
+relay_sw() {  # the runner's own status lines (SW-LOG-DEGRADED, SW-LOG-REFUSED, SW-*) reach the agent
+  [ -f "$1" ] && grep -a '^SW-' -- "$1" >&2
+  return 0
+}
+swtok() { grep -a "^$1 " -- "$3" 2>/dev/null | tail -n 1 | tr ' ' '\n' | sed -n "s/^$2=//p" | head -n 1; }
 
 usage() {
   cat >&2 <<'EOF'
 usage: ev -a <action_class> [-t <team>] [-c <claim>] [-g <agent>] -- '<command>'
-       ev --init | --verify | --reconcile | --clock
+       ev --session -a <action_class> [-t <team>] [-g <agent>] -- '<command>'
+       ev --cite <req_id> <A-B> [-a <action_class>] [-t <team>] [-c <claim>] [-g <agent>]
+       ev --paste [-g <agent>] < block
+       ev --clock [--target <IPv4>]
+       ev --init | --verify | --reconcile | --backing
 action_class: access_check priv_esc cred_recovery data_recovery persistence impact defacement verify
 EOF
 }
@@ -35,7 +80,7 @@ _fail() {   # _fail <reason> <id>  -- loud, stderr only, after the command's out
   else printf 'EV-LOG-FAIL %s %s\n' "$1" "$2" >&2; fi
 }
 
-cls="" team="" claim="" agent="${EV_AGENT:-manual}"
+cls="" team="" claim="" agent="${EV_AGENT:-manual}" verb=run cite_id="" cite_range="" clock_target="${EV_CLOCK_TARGET:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     -a) cls="${2-}"; shift 2 || shift ;;
@@ -45,15 +90,126 @@ while [ $# -gt 0 ]; do
     --init)      exec "$PY" -I "$EVLOG" --dir "$EVDIR" init ;;
     --verify)    exec "$PY" -I "$EVLOG" --dir "$EVDIR" verify ;;
     --reconcile) exec "$PY" -I "$EVLOG" --dir "$EVDIR" reconcile ;;
-    --clock)
-      # one record of the jumpbox's UTC clock; the hop host is configurable
-      remote="$(ssh "${EV_JUMPBOX:-jumpbox}" 'date -u +%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)"
-      exec "$PY" -I "$EVLOG" --dir "$EVDIR" clock --remote-utc "${remote:-}" --source "${EV_JUMPBOX:-jumpbox}" ;;
+    --backing)   exec "$PY" -I "$EVLOG" --dir "$EVDIR" backing ;;
+    --clock)     verb=clock; shift ;;
+    --target)    clock_target="${2-}"; shift 2 || shift ;;
+    --session)   verb=session; shift ;;
+    --paste)     verb=paste; shift ;;
+    --cite)      verb=cite; cite_id="${2-}"; cite_range="${3-}"; shift 3 || shift $# ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     *) echo "ev: unknown option: $1" >&2; usage; exit 64 ;;
   esac
 done
+
+umask 077
+MODE="$(ev_mode)"
+runid="$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM$RANDOM"
+OUTD="$EVDIR/out"
+outd_ok() { [ -d "$OUTD" ] && [ ! -L "$OUTD" ] && [ ! -L "$EVDIR" ]; }
+newpend() {   # newpend <suffix> -> name of a fresh 0600 file in out/, or nothing
+  local n=".pending-$runid.$1"
+  outd_ok && ( set -o noclobber; : > "$OUTD/$n" ) 2>/dev/null && printf '%s' "$n"
+}
+rmpend() { local n; for n in "$@"; do [ -n "$n" ] && rm -f -- "$OUTD/$n"; done; }
+
+# submit <swlog> <sw run options...> -- <cmd>: sets RID; returns sw's status.
+# Nothing has run unless RID is set (refused: 75; unreachable: sw's own code).
+submit() {
+  local log="$1"; shift
+  RID="$(sw run "$@" 2>"$OUTD/$log")"; local src=$?
+  relay_sw "$OUTD/$log"
+  if [ $src -ne 0 ] || ! printf '%s' "$RID" | grep -Eq "$REQ_ID_RE"; then
+    RID=""; [ $src -eq 0 ] && src=70
+  fi
+  return $src
+}
+no_run() {    # no_run <sw status>: nothing ran; say why, write nothing
+  if [ "$1" -eq 75 ]; then _fail NO-RECORD runner-refused; else _fail NO-RECORD runner-unreachable; fi
+  echo "ev: the runner did not run the command (status $1); no record was written" >&2
+  exit "$1"
+}
+
+# ── clock (P4-6): jumpbox if reachable from here, else the target's SMB time
+#    through the runner; the record names the source that answered.
+if [ "$verb" = clock ]; then
+  jb="${EV_JUMPBOX:-jumpbox}" remote="" source=none addr="" rid="" tried=""
+  if [ "$jb" != none ]; then
+    tried="jumpbox"
+    remote="$(timeout 10 ssh -o BatchMode=yes -o ConnectTimeout=5 "$jb" 'date -u +%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)"
+    printf '%s' "$remote" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' && source="$jb" || remote=""
+  fi
+  if [ -z "$remote" ] && [ -n "$clock_target" ]; then
+    tried="${tried:+$tried,}smb2-time"
+    if printf '%s' "$clock_target" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+      ccmd="nmap -Pn -p 445 --script smb2-time $clock_target"
+      if [ "$MODE" = runner ]; then
+        lg="$(newpend clk.sw)"; o="$(newpend clk.out)"
+        if [ -n "$lg" ] && [ -n "$o" ] && submit "$lg" --detach --run-id "$runid" --label "ev:clock" -- "$ccmd"; then
+          rid="$RID"
+          sw read "$RID" --timeout 120 > "$OUTD/$o" 2>/dev/null
+        fi
+      else
+        o="$(newpend clk.out)"; [ -n "$o" ] && timeout 120 bash -c -- "$ccmd" > "$OUTD/$o" 2>/dev/null
+      fi
+      if [ -n "${o:-}" ]; then
+        remote="$("$PY" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import ev_build
+print(ev_build.smb_time(open(sys.argv[2], "rb").read()) or "")' "$HERE" "$OUTD/$o" 2>/dev/null)"
+      fi
+      rmpend "${lg:-}" "${o:-}"
+      [ -n "$remote" ] && source="smb2-time" addr="$clock_target"
+    fi
+  fi
+  echo "EV-CLOCK source=$source remote_utc=${remote:-none} tried=${tried:-none} req_id=${rid:--}" >&2
+  exec "$PY" -I "$EVLOG" --dir "$EVDIR" clock --remote-utc "${remote:-}" --source "$source" \
+       --req-id "$rid" --source-addr "$addr" --tried "$tried"
+fi
+
+# ── paste: the runner records the block BEFORE it is shown; the ev record's
+#    key is the runner's req_id (the `SW-PASTE req_id=` line the prompts cite).
+if [ "$verb" = paste ]; then
+  [ "$MODE" = runner ] || { echo "ev: --paste needs the runner (no runner socket); nothing recorded" >&2; exit 69; }
+  blk="$(newpend paste.in)"; shown="$(newpend paste.out)"; lg="$(newpend paste.sw)"
+  [ -n "$blk" ] && [ -n "$shown" ] && [ -n "$lg" ] || { _fail NO-RECORD output-not-captured; exit 70; }
+  cat > "$OUTD/$blk"
+  sw paste < "$OUTD/$blk" > "$OUTD/$shown" 2>"$OUTD/$lg"; src=$?
+  relay_sw "$OUTD/$lg"
+  rid="$(swtok SW-PASTE req_id "$OUTD/$lg")"; dg="$(swtok SW-PASTE digest "$OUTD/$lg")"
+  if [ $src -ne 0 ] || [ -z "$rid" ]; then rmpend "$blk" "$shown" "$lg"; no_run $(( src ? src : 70 )); fi
+  cat -- "$OUTD/$shown"
+  n="$(wc -c < "$OUTD/$blk" | tr -d ' ')"
+  status="$("$PY" -I "$EVLOG" --dir "$EVDIR" ev-paste --req-id "$rid" --digest "$dg" --bytes "$n" --agent "$agent" 2>/dev/null)"
+  rmpend "$blk" "$shown" "$lg"
+  case "$status" in OK\ *) : ;; FAIL\ NO-RECORD\ *) _fail NO-RECORD "${status#FAIL NO-RECORD }" ;;
+    FAIL\ *) set -- $status; _fail "${2:-unknown}" "${3:--}" ;; *) _fail NO-RECORD evlog-unavailable ;; esac
+  exit 0
+fi
+
+# ── cite: stored segments A..B of a session, fetched whole from the runner
+#    (A6.3), recorded as session_action. Never re-reads a workspace file.
+if [ "$verb" = cite ]; then
+  [ "$MODE" = runner ] || { echo "ev: --cite needs the runner (no runner socket); nothing recorded" >&2; exit 69; }
+  printf '%s' "$cite_id" | grep -Eq "$REQ_ID_RE" && printf '%s' "$cite_range" | grep -Eq '^[0-9]{1,9}-[0-9]{1,9}$' \
+    || { echo "ev: --cite <req_id> <A-B>" >&2; usage; exit 64; }
+  seg="$(newpend seg)"; lg="$(newpend seg.sw)"
+  [ -n "$seg" ] && [ -n "$lg" ] || { _fail NO-RECORD output-not-captured; exit 70; }
+  sw read --segments "$cite_id" "$cite_range" --stream out >| "$OUTD/$seg" 2>"$OUTD/$lg"; src=$?
+  relay_sw "$OUTD/$lg"
+  nb="$(swtok SW-SEGMENTS bytes "$OUTD/$lg")"
+  if [ $src -ne 0 ] || [ -z "$nb" ]; then
+    why="$(grep -ao 'why=[a-z_]*' "$OUTD/$lg" | head -n 1)"
+    rmpend "$seg" "$lg"; _fail NO-RECORD "segments-unavailable${why:+:${why#why=}}"; exit 1
+  fi
+  rmpend "$lg"
+  status="$("$PY" -I "$EVLOG" --dir "$EVDIR" ev-cite --req-id "$cite_id" --range "$cite_range" \
+      --pending "$seg" --seg-bytes "$nb" --class "$cls" --claim "$claim" --team "$team" --agent "$agent" \
+      --operator "${EV_OPERATOR:-}" 2>/dev/null)"
+  status="${status%%$'\n'*}"
+  case "$status" in OK\ *) echo "EV-CITE ${status#OK }" >&2 ;; FAIL\ NO-RECORD\ *) _fail NO-RECORD "${status#FAIL NO-RECORD }" ;;
+    FAIL\ *) set -- $status; _fail "${2:-unknown}" "${3:--}" ;; *) _fail NO-RECORD evlog-unavailable ;; esac
+  case "$status" in OK\ *|FAIL\ [!N]*) exit 0 ;; esac
+  rmpend "$seg"; exit 1
+fi
 
 if [ $# -eq 0 ]; then
   echo "ev: no command given (nothing was run)" >&2; usage; exit 64
@@ -63,32 +219,90 @@ else
   cmd="$(printf '%q ' "$@")"; cmd="${cmd% }"
 fi
 
-umask 077
 ts_start="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-runid="$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM$RANDOM"
+
+# ── session: a long job through the runner; prints its req_id for --cite
+if [ "$verb" = session ]; then
+  [ "$MODE" = runner ] || { echo "ev: --session needs the runner (no runner socket); nothing ran" >&2; exit 69; }
+  lg="$(newpend ses.sw)" || true
+  [ -n "$lg" ] || { echo "ev: evidence out/ unusable; nothing ran" >&2; exit 70; }
+  submit "$lg" --session --run-id "$runid" --label "ev:${cls:-session}" --minion "$agent" -- "$cmd" || { rmpend "$lg"; no_run $?; }
+  rmpend "$lg"
+  printf '%s\n' "$RID"
+  status="$(printf '%s' "$cmd" | "$PY" -I "$EVLOG" --dir "$EVDIR" ev-session --req-id "$RID" --run-id "$runid" \
+      --class "$cls" --team "$team" --agent "$agent" --ts-start "$ts_start" 2>/dev/null)"
+  case "$status" in OK\ *) echo "EV-SESSION req_id=$RID run_id=$runid" >&2 ;;
+    *) _fail session-index-unwritable "$RID" ;; esac
+  exit 0
+fi
+
 pending=""
 faults=()
-if [ -d "$EVDIR/out" ] && [ ! -L "$EVDIR/out" ] && [ ! -L "$EVDIR" ] \
-   && ( set -o noclobber; : > "$EVDIR/out/.pending-$runid.txt" ) 2>/dev/null; then
-  pending="$EVDIR/out/.pending-$runid.txt"
+if outd_ok && ( set -o noclobber; : > "$OUTD/.pending-$runid.txt" ) 2>/dev/null; then
+  pending="$OUTD/.pending-$runid.txt"
 else
   faults+=(--fault output-not-captured)
 fi
 
 interrupted=0
-trap 'interrupted=1' INT TERM
+runner_args=()
 
-# ── the command: first, once, unconditionally ──
-if [ -n "$pending" ]; then
-  exec {__ev_efd}> >(tee -i -a -- "$pending" >&2)
-  __ev_epid=$!
-  bash -c -- "$cmd" 2>&"$__ev_efd" | tee -i -a -- "$pending"
-  rc=${PIPESTATUS[0]}
-  exec {__ev_efd}>&-
-  wait "$__ev_epid" 2>/dev/null
+if [ "$MODE" = runner ]; then
+  # ── the command: submitted once to the runner, which records it before it runs ──
+  lg="$(newpend sw)"; errp="$(newpend err)"; rdo="$(newpend rdo)"; rde="$(newpend rde)"
+  if [ -z "$lg" ] || [ -z "$rdo" ] || [ -z "$rde" ]; then
+    echo "ev: evidence out/ unusable; nothing ran" >&2; rmpend "${pending##*/}" "$lg" "$errp" "$rdo" "$rde"; exit 70
+  fi
+  submit "$lg" --detach --run-id "$runid" --label "ev:$cls" --minion "$agent" -- "$cmd" \
+    || { s=$?; rmpend "${pending##*/}" "$lg" "$errp" "$rdo" "$rde"; no_run $s; }
+  rid="$RID"
+  trap 'interrupted=1; sw signal "$rid" INT >/dev/null 2>&1' INT TERM
+  if [ -n "$pending" ]; then
+    sw read "$rid" --timeout "$FOLLOW_S" 2>"$OUTD/$rdo" | tee -i -a -- "$pending"
+  else
+    sw read "$rid" --timeout "$FOLLOW_S" 2>"$OUTD/$rdo"
+  fi
+  if [ -n "$errp" ]; then
+    sw read "$rid" --err --timeout "$FOLLOW_S" 2>"$OUTD/$rde" | tee -i -a -- "$OUTD/$errp" >&2
+  else
+    sw read "$rid" --err --timeout "$FOLLOW_S" 2>"$OUTD/$rde" >&2
+  fi
+  if [ "$interrupted" = 1 ]; then
+    # the live reads were cut; the runner kept everything: re-read both from 0
+    [ -n "$pending" ] && sw read "$rid" --timeout 30 2>"$OUTD/$rdo" >| "$pending"
+    [ -n "$errp" ] && sw read "$rid" --err --timeout 30 2>"$OUTD/$rde" >| "$OUTD/$errp"
+  fi
+  trap - INT TERM
+  relay_sw "$OUTD/$rde"
+  ended="$(swtok SW-READ ended "$OUTD/$rdo")"; rrc="$(swtok SW-READ rc "$OUTD/$rdo")"
+  cur="$(swtok SW-READ cursor "$OUTD/$rdo")"
+  rmpend "$lg" "$rdo" "$rde"
+  runner_args=(--mode runner --req-id "$rid" --run-id "$runid" --stderr-pending "$errp" --stdout-bytes "$cur")
+  if [ "$ended" = 1 ] && printf '%s' "$rrc" | grep -Eq '^-?[0-9]+$'; then
+    # the runner's END rc is known even after an INT: record it (not "interrupted")
+    rc="$rrc"; exit_rc=$(( rrc >= 0 && rrc < 256 ? rrc : 1 )); interrupted=0
+  else
+    # the runner holds the truth (END); ev does not know it: rc null, result unknown
+    interrupted=1; rc=""; exit_rc=1
+    [ "$ended" = 1 ] || faults+=(--fault runner-read-failed)
+    [ "$ended" = 1 ] && faults+=(--fault runner-ended-unknown)
+  fi
 else
-  bash -c -- "$cmd"
-  rc=$?
+  [ "$MODE" = bypass ] && faults+=(--fault runner-bypassed)
+  trap 'interrupted=1' INT TERM
+  # ── the command: first, once, unconditionally ──
+  if [ -n "$pending" ]; then
+    exec {__ev_efd}> >(tee -i -a -- "$pending" >&2)
+    __ev_epid=$!
+    bash -c -- "$cmd" 2>&"$__ev_efd" | tee -i -a -- "$pending"
+    rc=${PIPESTATUS[0]}
+    exec {__ev_efd}>&-
+    wait "$__ev_epid" 2>/dev/null
+  else
+    bash -c -- "$cmd"
+    rc=$?
+  fi
+  exit_rc=$rc
 fi
 ts_end="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -96,13 +310,13 @@ ts_end="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 status="$(printf '%s' "$cmd" | "$PY" -I "$EVLOG" --dir "$EVDIR" ev-commit \
     --pending "$(basename -- "${pending:-none}")" --class "$cls" --team "$team" --claim "$claim" \
     --agent "$agent" --operator "${EV_OPERATOR:-${USER:-}}" --rc "$rc" \
-    --ts-start "$ts_start" --ts-end "$ts_end" --interrupted "$interrupted" "${faults[@]}" \
+    --ts-start "$ts_start" --ts-end "$ts_end" --interrupted "$interrupted" "${faults[@]}" "${runner_args[@]}" \
     2>/dev/null)"
 status="${status%%$'\n'*}"
 case "$status" in
-  OK\ *)   : ;;
+  OK\ *)   [ "$MODE" = runner ] && echo "EV-OK req_id=$rid ${status#OK }" >&2 ;;
   FAIL\ NO-RECORD\ *) _fail NO-RECORD "${status#FAIL NO-RECORD }" ;;
   FAIL\ *) set -- $status; _fail "${2:-unknown}" "${3:--}" ;;
   *)       _fail NO-RECORD "evlog-unavailable" ;;
 esac
-exit "$rc"
+exit "$exit_rc"

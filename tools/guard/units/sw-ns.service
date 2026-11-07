@@ -1,0 +1,23 @@
+# Swarnam namespaces (C3 through C9): the ONE code path that starts the exec
+# holder, the agent holder, the veths, the fail-closed rules and the split DNS
+# instances. ExecStart runs `sw-guard ns-up`, which runs `sw-ns.py up` and
+# `sw-ns.py dns-up` with the arguments `sw-guard apply` wrote to
+# /run/swarnam/ns-up.json (principal uid/gid, subordinate range, reserved
+# uids for N2, agent home, runner socket directory, and one dedicated
+# swdns-<kind> uid/gid per DNS instance). Stopping the unit runs `sw-ns.py down`, which
+# restores the prior forwarding switch. Reload re-runs ns-up
+# in the unit: holders kept, DNS instances re-read (a re-apply never stops it). Installed by install.sh with @GUARD@
+# substituted. Started and stopped by `sw-guard apply` / `teardown` only.
+[Unit]
+Description=Swarnam guard namespaces (holders, veths, fail-closed rules, split DNS)
+After=local-fs.target network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I @GUARD@/sw-guard ns-up
+ExecReload=/usr/bin/python3 -I @GUARD@/sw-guard ns-up
+ExecStop=/usr/bin/python3 -I @GUARD@/sw-ns.py down --run /run/swarnam
+OOMScoreAdjust=-900
+KillMode=control-group
+TimeoutStartSec=60

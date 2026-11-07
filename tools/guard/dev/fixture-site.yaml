@@ -1,0 +1,14 @@
+mode: L3
+internet_interface: fixinet0
+tunnel_interface: swwg0
+competition_zones:
+  - fixture.test
+competition_resolvers:
+  - 198.51.100.53
+dns_upstreams:
+  - 192.0.2.53
+necromancer_id: fixture-necro
+machine_label: fixture-laptop
+infra_endpoints:
+  - 198.51.100.200:443/tcp
+  - 192.0.2.80:31337/tcp

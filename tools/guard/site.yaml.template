@@ -1,0 +1,50 @@
+# /etc/swarnam/site.yaml: per-machine, per-event guard settings (operator-owned).
+# Edit with `sudoedit`, then `sudo sw-guard apply`. Every key is checked;
+# an unknown key is an apply FAIL (a misspelled key would drop its rule).
+# Value-free template: replace every FILL_IN before apply.
+
+# L3 (jumpbox tunnel) | DIRECT (laptop on the competition network) |
+# TCP-ONLY (designed; built in s4e3, apply FAILs until then).
+mode: FILL_IN
+
+# The ONLY interface declared. Every other interface is competition-facing.
+internet_interface: FILL_IN
+
+# L3 only: the tunnel interface name (default swwg0).
+# tunnel_interface: swwg0
+
+# Namespace links, veth names and DNS listeners are not set here: they come
+# from the namespace contract (`sw-ns.py contract`).
+
+# Optional. If absent, the competition set is the profile's target ranges,
+# off-limits and out-of-scope networks. Every declared target range must be
+# inside it.
+# competition_prefixes:
+#   - <prefix>
+
+# Optional: names under these zones resolve, for exec only, at the declared
+# competition resolvers (each must be inside the competition set).
+# competition_zones:
+#   - <zone>
+# competition_resolvers:
+#   - <address>
+
+# Required: internet DNS upstreams for both instances. Never inherited from
+# the system resolver. Each must route via internet_interface and be outside
+# the competition set.
+dns_upstreams:
+  - FILL_IN
+
+# NECROMANCER identity (letters, digits, dot, underscore, hyphen; 48 max).
+necromancer_id: FILL_IN
+machine_label: FILL_IN
+
+# Feed projection of command text: digest (default) or full.
+# feed_argv: digest
+
+# Team infrastructure the exec namespace may reach, port-exact, even when the
+# address is inside the competition set (C2 team servers). Exec only, never
+# the agent namespace. One <IPv4>:<port>/<tcp|udp> per entry. An entry in the
+# deny set (off-limits, derived floor, jumpbox) is an apply FAIL naming it.
+# infra_endpoints:
+#   - <address>:<port>/tcp

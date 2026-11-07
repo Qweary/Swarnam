@@ -1,0 +1,25 @@
+# Swarnam MCP relay (C7) in the AGENT network namespace: the address .mcp.json
+# names, a runner client like `sw` (it cannot write the sink, F15). The MCP
+# server itself runs as swexec in the exec namespace as a recorded runner
+# session, loopback only, debug never enabled (N10). Server command from
+# /run/swarnam/relay.env (written by `sw-guard apply`).
+[Unit]
+Description=Swarnam MCP relay (agent namespace)
+After=sw-runner.service
+Requires=sw-runner.service
+
+[Service]
+Type=simple
+User=swrelay
+Group=swrelay
+EnvironmentFile=/run/swarnam/relay.env
+NetworkNamespacePath=/run/swarnam/ns/agent/net
+ExecStart=/usr/bin/python3 -I @GUARD@/sw-mcp-relay.py --listen ${SW_RELAY_LISTEN} --runner-sock /run/swarnam/rn/runner.sock --server-cmd ${SW_MCP_SERVER_CMD}
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectProc=invisible
+Restart=on-failure
+RestartSec=2

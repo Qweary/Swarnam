@@ -1,0 +1,10 @@
+# Synthetic NON-principal-keyed ruleset (built from scratch, documentation
+# addresses). The T1 structure checks must reject it: the exec allow decision
+# is an anonymous inline set in an unkeyed chain, and the out-of-scope host
+# is accepted. It exists only so those checks are shown producing FAIL.
+table inet gsflat {
+  chain forward_all {
+    type filter hook forward priority 0; policy drop;
+    ip daddr { 192.0.2.0/26, 192.0.2.64/26 } accept
+  }
+}

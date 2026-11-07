@@ -20,26 +20,13 @@ The authorization chain flows through four levels: the network owner / authorizi
 
 ## Prerequisites
 
-Swarnam requires the `mcp-kali-server` package and its API server running before launching Claude Code. The MCP configuration is already included in `.mcp.json` at the project root — Claude Code reads it automatically.
+Swarnam runs behind an operator-owned runner (`tools/guard/`): the agent never gets a login shell
+on the competition network. The operator installs and launches it with their own paste blocks
+(`install.sh`, `sw-guard apply`, `sw-launch`); the agent account has no `sudo` and runs none of
+those steps. The kali MCP server (`mcp-kali-server`) runs inside the exec namespace as a recorded
+runner session started by the relay that `.mcp.json` points at, so MCP calls are recorded too.
 
-**Install (Kali Linux):**
-```bash
-sudo apt install mcp-kali-server
-```
-
-**Start the API server** (do this before `claude` each session):
-```bash
-sudo systemctl start kali-server-mcp
-# or run directly in a terminal:
-kali-server-mcp
-```
-
-To start automatically on boot:
-```bash
-sudo systemctl enable kali-server-mcp
-```
-
-Once the API server is running, launch Claude Code from the project directory: `claude`. The `kali-server` MCP will connect automatically.
+Once the operator's `sw-launch` is up, `/start-ops` prints the runner's `SW-STATUS` line.
 
 ## Getting Started
 
@@ -78,7 +65,83 @@ After kickoff, invoke agents and workflows conversationally (e.g., "run a recon 
 
 This swarm operates on a strict two-component model. The human operator (red team members) makes all deployment decisions and executes all commands against engagement targets. The AI swarm accelerates reconnaissance analysis, tool selection, payload generation, technique recommendation, and operational coordination. No agent autonomously deploys anything to target infrastructure, unless explicitly reviewed and approved by the operator. Swarnam is a tool being used by an authorized red team member. The operator reviews every recommended command before execution, and explicitly grants permission for execution.
 
-The swarm runs on Kali Linux jumpboxes with mcp-kali-server providing Claude Code access to standard Kali penetration testing tools through MCP. The jumpboxes have pre-established network access to all target infrastructure per engagement scope.
+Commands run in one of several modes (DIRECT on the competition network, a jumpbox L3 tunnel, and TCP-ONLY from s4e3), always through the runner described below, with mcp-kali-server providing standard Kali tools through MCP behind the same runner. Network access to target infrastructure is limited to the declared competition prefixes; the internet stays open.
+
+## Execution: every competition-touching command goes through the runner
+
+You have no shell on the competition network. An operator-owned runner records each request
+first and then executes it in the exec namespace, the only place competition traffic leaves from.
+This holds in every mode: DIRECT (laptop on the competition network), jumpbox L3, and TCP-ONLY
+when it arrives in s4e3. A target-facing tool run in plain Bash cannot reach a target, so an empty
+or failed local result means the command was issued the wrong way, not that the host is down.
+
+Submit with the `sw` client (addresses below are placeholders):
+
+    sw run -- nmap -sV -p 22,80,445 192.0.2.10 | tee coordination/scans/<name>.txt
+    sw sessions start --name <label> -- <long-running or interactive tool and args>
+    sw sessions read <id> --text --until '<regex>' --timeout 60
+    printf '%s\n' '<input line>' | sw sessions send <id>
+    sw sessions close <id>
+    sw put coordination/wordlists/<file> wl/<file>
+    sw fetch scans/<file> -o coordination/scans/<file>
+
+- `sw run` streams the output back and exits with the command's own status. `tee` on the laptop
+  side is the capture: the runner already holds the full output, the tee copy is for the swarm.
+- `sw` joins its arguments and exec runs the result with `bash -c`. When a command has its own
+  quotes, pipes, redirects or a `$` meant for exec, pass it as one single-quoted argument:
+  `sw run -- 'nmap -p 445 -oX - 192.0.2.10 | grep -c open'`. A `| tee` outside the quotes runs on
+  the laptop.
+- **Lint first.** `python3 tools/roe-lint.py --command '<the exact sw line>'; echo "rc=$?"`. The gate
+  reads through `sw run` and `sw sessions start`. Keep `; echo "rc=$?"` outside the linted string.
+- **Scored actions** run under the evidence recorder, which submits through the runner itself and
+  keeps the runner's `req_id`: `tools/ev -a <class> [-c <claim>] -- "<tool and args>"` (classes and
+  claims are listed in each target-facing agent's prompt).
+- **Long jobs, listeners, relays, interactive tools and C2 clients run as sessions**, never
+  `nohup ... &`. Record the session id in OPERATION-LOG.md; read it with `sw sessions read`.
+- **Files.** Tools run in the exec workspace, not the swarm directory. Output files a tool writes
+  (`-oA scans/<name>`, `-o <file>`) land there: bring them back with `sw fetch`. System wordlists
+  under `/usr/share/wordlists/` are visible in exec; anything under the swarm directory goes in
+  with `sw put`. A file fetched from the internet that you will execute or deliver also goes in
+  with `sw put`, so its bytes are recorded.
+- **Callbacks.** `LHOST`, and `<callback-addr>` in any template, is `$SW_CALLBACK_ADDR` (the
+  `callback=` value of `sw status`). Listeners run in exec as sessions, on any port.
+- **No sudo.** Exec runs as root inside its own namespace, so drop `sudo` from every tool line;
+  the agent account cannot use it. Tools that refuse to run as root take their documented flag.
+  If tcpdump cannot drop privileges, add `-Z root`.
+- **Not available from exec:** IPv6 and link-layer techniques from this machine (poisoning,
+  spoofing; run those on a pivot host on the target's segment), mounts and new network namespaces,
+  NAT or redirect rules inside exec (EPERM: use a TUN or SOCKS pivot instead), and services in the
+  laptop's own namespace.
+- **Records.** `SW-LOG-DEGRADED` on stderr: the command ran and its record is spooled; note it and
+  do not re-run. `SW-LOG-REFUSED` (exit 75): nothing ran because no record could be written
+  anywhere; tell the operator.
+- **AD names.** When no competition zone is declared, pass an in-scope DC as the tool's nameserver
+  (its `-dc-ip`, `-ns` or `--dns-server` option). The operator can also add the zone.
+- **TCP-ONLY (forward note, s4e3):** prefer each AD tool's TCP options, and give statically linked
+  tools their own SOCKS flag; raw, UDP and ICMP results are unreliable there (`scan_reliable=n`).
+
+**C2 (operator ruling R-C2-2).** You may set up, run and log in to C2 servers, with a C2 login
+issued for the agent (never the operator's own). Keep that login in the exec workspace and say in
+OPERATION-LOG.md that it is agent-held. Run every C2 client as a recorded session
+(`sw sessions start --name c2-<label> -- <client>`), and send all tasking that reaches a
+competition box through that recorded client. The C2 server's own logs are not the record.
+
+**MCP.** `mcp__kali-server__*` calls go through a recording relay to the MCP server inside exec,
+so they are recorded and filtered. `roe-lint` does not read them, so a command that names a target
+goes through `sw run` and is linted. Tier 1 calls MCP; Tier 2 emits ORCHESTRATOR-EXECUTE blocks;
+Tier 3 means through the runner. No tier hands a command to the operator to type.
+
+**Paste blocks.** Only for a step that must run outside the runner (the jump box console, an
+operator-only `sudo sw-guard ...` step). Issue it through the runner so the issue is recorded:
+
+    sw paste <<'PASTE'
+    <the block for the operator>
+    PASTE
+
+Show the block with the `SW-PASTE req_id=<id>` line it prints. No id means it was not recorded:
+say so. ⛔ Never hand the operator a command to run by hand so that its output gets captured or
+pasted back. Capture is the runner's job; if the runner is unreachable, target work through the
+swarm stops and you tell the operator.
 
 ## Agent Roster
 

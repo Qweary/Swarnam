@@ -11,7 +11,7 @@ When the operator invokes /end-ops at the end of a engagement day, execute the f
 
 ### Step 1: Verify Active Persistence
 
-PERSIST-001 reviews coordination/PERSISTENCE-MANIFEST.md and generates verification commands for every active persistence mechanism. The operator runs these commands to confirm what is still active. Update the manifest with verification results.
+PERSIST-001 reviews coordination/PERSISTENCE-MANIFEST.md and generates verification commands for every active persistence mechanism. On operator approval they run under the evidence recorder through the runner (`tools/ev -a verify -c <claim> -- "<tool and args>"`), never by hand, so each check has its own record. Update the manifest with verification results.
 
 This step is especially important between Day 1 and Day 2 — any persistence that survives overnight gives the team a head start on Day 2. Note which mechanisms survived and which were remediated during the overnight window.
 
@@ -29,7 +29,7 @@ For AI defensive teams specifically, include a detailed assessment of detection 
 
 ### Step 4: Archive State
 
-Create a timestamped archive directory (e.g., archive/day1-YYYYMMDD-HHMM/) and copy all coordination files into it. Run `tools/ev --verify` first and record its verdict line in the session-end entry. The ledger, its `out/` files and its key are engagement data and stay out of git (`archive/` is git-ignored). This preserves the state for reference and prevents confusion between sessions.
+Create a timestamped archive directory (e.g., archive/day1-YYYYMMDD-HHMM/) and copy all coordination files into it. Run `tools/ev --verify` first and record its verdict line in the session-end entry. Then print `sw status` and record its `SW-STATUS` line; `log=` there is the runner's write state, not a verdict. The after-event verdict comes from the operator's own `sudo sw-guard verify --cross-check`: issue that as a paste block through `sw paste`, show its `SW-PASTE req_id=` line, and record the `SW-VERIFY` line the operator reports. In this build `verdict=DEGRADED` with `degraded_by=tracer_absent,flowlog_absent,dnslog_absent` is expected; any other `degraded_by` or `failed_by` entry is reported as a problem. The ledger, its `out/` files and its key are engagement data and stay out of git (`archive/` is git-ignored). This preserves the state for reference and prevents confusion between sessions.
 
 If this is the --final shutdown (end of engagement), note that all persistence should be documented for cleanup — the engagement-profile.yaml will specify whether infrastructure is decommissioned or whether cleanup is required.
 

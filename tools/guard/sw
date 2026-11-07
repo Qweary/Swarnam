@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""
+sw -- the agent-side client of the s4e runner (unit C4, slice 1).
+
+Talks to the runner socket ONLY (SW_RUNNER_SOCK, default /run/swarnam/runner.sock).
+There is no other path from the agent to the exec namespace, and no login
+shell exists. Every input-bearing verb is recorded by the runner before it
+acts; this client only reports what the runner said.
+
+  sw run [opts] -- CMD...         run and stream output (stdout and stderr while it
+                                  runs); exit = command rc. One argument after `--` is
+                                  the shell string as given; several are joined with
+                                  shell quoting (shlex.join), so `sw run -- printf '[%s]' "a b"`
+                                  keeps "a b" one argument. `SW-REQ req_id=...` is printed
+                                  on stderr as soon as the runner has recorded the START.
+  sw run --session [--name N] -- CMD...   same as `sw sessions start`
+  sw sessions start [opts] -- CMD...      long job; prints the session id
+  sw sessions send ID [--data S] [--raw]  --data S sends S plus a newline (--raw: exactly S,
+                                          for control keys); no --data: this client's stdin, exact
+  sw sessions read ID [--cursor N] [--until RE] [--timeout S] [--idle MS] [--text] [--err]
+  sw sessions close ID [--signal TERM|KILL|...|NONE] [--grace S]
+  sw sessions list                        your sessions (any state) and live runs; alias: sw jobs
+  sw read ID [...]                        alias of `sw sessions read`
+  sw read --segments ID A-B [--stream out|resp] [-o FILE]
+  sw put LOCAL WSPATH [--replace] [--mode 0644]
+  sw fetch WSPATH [-o FILE]               alias: sw get
+  sw fetch --mcp REQ_ID [--which req|resp] [-o FILE]
+  sw call --channel C --tool T            request body from stdin, response to stdout
+  sw signal ID SIG
+  sw paste                                block text from stdin; prints it only once recorded
+  sw status                               one SW-STATUS line (for /start-ops)
+
+Common run options: --cwd D (relative to the workspace), --timeout S,
+--label L, --minion M (minion_claim, untrusted), --run-id, --batch-id,
+--principal P, --stdin (send this client's stdin as the command's stdin),
+--detach (print the receipt and return).
+
+Warnings: `SW-LOG-DEGRADED spool=<n> write_state=<s>` on stderr when the runner
+spooled or degraded (the command still ran: D8-A). `SW-LOG-REFUSED` and exit
+75 only when the runner could not capture the request; nothing ran. Refusals
+and errors name the reason, the limit and the next step (`why= limit= use=`).
+Exit codes: an 8-bit status cannot keep a command rc apart from the client's
+own codes (70 error, 75 refused), so the LAST stderr line of every `sw`
+invocation says which it is: `SW-EXIT source=command rc=<n>` (the command ran
+and returned n) or `SW-EXIT source=client code=<n> why=<w>` (it did not run,
+or the client failed). Key on that line, never on the status alone.
+`log=` in `sw status` is the runner's write state, never a verify verdict.
+Value-free.
+"""
+
+import argparse
+import base64
+import json
+import os
+import re
+import shlex
+import socket
+import sys
+import time
+
+FRAME_MAX = 65536
+CHUNK = 40 * 1024
+EXIT_REFUSED = 75
+EXIT_ERR = 70
+ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def b64(b):
+    return base64.b64encode(b).decode("ascii")
+
+
+def unb64(s):
+    return base64.b64decode(s, validate=True)
+
+
+class Link:
+    def __init__(self, path=None, timeout=None):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        if timeout:
+            self.s.settimeout(timeout)
+        self.s.connect(path or os.environ.get("SW_RUNNER_SOCK", "/run/swarnam/runner.sock"))
+
+    def send(self, obj):
+        data = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("ascii")
+        if len(data) > FRAME_MAX:
+            die("frame too large", EXIT_ERR)
+        self.s.send(data)
+
+    def send_body(self, data):
+        for i in range(0, len(data), CHUNK):
+            self.send({"t": "chunk/1", "b": b64(data[i:i + CHUNK])})
+
+    def recv(self):
+        raw = self.s.recv(FRAME_MAX)
+        if not raw:
+            die("runner closed the connection", EXIT_ERR)
+        return json.loads(raw.decode("ascii"))
+
+    def ask(self, obj, body=b""):
+        if body:
+            obj = dict(obj, body_len=len(body))
+        self.send(obj)
+        if body:
+            self.send_body(body)
+        return self.recv()
+
+
+def die(msg, code, why="error"):
+    sys.stderr.write("sw: %s\n" % msg)
+    exit_line("client", code, why)
+    sys.exit(code)
+
+
+EXIT_SAID = []
+
+
+def exit_line(source, n, why=None):
+    """N1: the last stderr line names who chose the exit status."""
+    if EXIT_SAID:
+        return
+    EXIT_SAID.append(1)
+    if source == "command":
+        sys.stderr.write("SW-EXIT source=command rc=%s\n" % n)
+    else:
+        sys.stderr.write("SW-EXIT source=client code=%d why=%s\n" % (n, str(why or "error").replace(" ", "_")))
+    sys.stderr.flush()
+
+
+def kv(reply, first=()):
+    """`k=v` pairs, reason first; a value with spaces is shell-quoted."""
+    keys = [k for k in first if k in reply] + sorted(k for k in reply if k not in first and k != "t")
+    return " ".join("%s=%s" % (k, shlex.quote(str(reply[k])) if " " in str(reply[k]) else reply[k])
+                    for k in keys if reply[k] is not None)
+
+
+def check(reply, verb):
+    t = reply.get("t")
+    if t == "refused/1":
+        sys.stderr.write("SW-LOG-REFUSED verb=%s %s\n" % (verb, kv(dict(reply, verb=None), ("why",))))
+        exit_line("client", EXIT_REFUSED, reply.get("why"))
+        sys.exit(EXIT_REFUSED)
+    if t == "err/1":
+        die("%s: %s" % (verb, kv(reply, ("why", "limit", "use"))), EXIT_ERR, reply.get("why"))
+    if reply.get("input_body_dropped"):
+        sys.stderr.write("SW-LOG-DEGRADED input_body_dropped=1 verb=%s req_id=%s: the input store could not keep "
+                         "this input; it ran, its digest and length are recorded, verify grades the loss DEGRADED\n"
+                         % (verb, reply.get("req_id")))
+    if reply.get("write_state") not in (None, "ok"):
+        sys.stderr.write("SW-LOG-DEGRADED spool=%s write_state=%s\n"
+                         % (reply.get("spool"), reply.get("write_state")))
+    return reply
+
+
+def run_frame(a, session):
+    argv = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
+    # F5: one argument is the shell string itself; several are quoted, so the
+    # shell sees the argument boundaries the caller gave.
+    cmd = argv[0] if len(argv) == 1 else shlex.join(argv)
+    if not cmd:
+        die("no command", 2)
+    fr = {"t": "session.start/1" if session else "run/1", "cmd": b64(os.fsencode(cmd)),
+          "cwd": b64(os.fsencode(a.cwd)), "labels": a.label or "", "principal": a.principal}
+    for k, v in (("timeout_s", a.timeout), ("minion_claim", a.minion), ("run_id", a.run_id),
+                 ("batch_id", a.batch_id)):
+        if v is not None:
+            fr[k] = v
+    if session and a.name:
+        fr["name"] = a.name
+    return fr
+
+
+def read_loop(L, rid, stream, cursor, out, until=None, timeout=None, idle=0, text=False, follow=True):
+    """Long-poll the runner. Returns (next_cursor, end or None, matched)."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    seen = b""
+    rx = re.compile(until.encode()) if until else None
+    while True:
+        wait = 5000 if deadline is None else max(0, int((deadline - time.monotonic()) * 1000))
+        r = L.ask({"t": "read/1", "req_id": rid, "stream": stream, "cursor": cursor,
+                   "wait_ms": min(wait, 5000), "idle_ms": idle})
+        check(r, "read")
+        b = unb64(r["b"])
+        if r.get("dropped"):
+            out.write(dropped_note(r))
+        if b:
+            out.write(ANSI.sub(b"", b) if text else b)
+            out.flush()
+        cursor = r["next"]
+        if rx is not None:
+            seen = (seen + b)[-65536:]
+            if rx.search(seen):
+                return cursor, r.get("end"), True
+        if r.get("ended"):
+            return cursor, r.get("end"), False
+        if not follow and not b:
+            return cursor, None, False
+        if deadline is not None and time.monotonic() >= deadline:
+            return cursor, None, False
+
+
+def dropped_note(r):
+    if r.get("why") == "stderr_window":
+        return b"\n[sw: %d stderr bytes not kept: the runner keeps the last %d; the END digest covers all]\n" % (
+            r["dropped"], r.get("limit", 0))
+    return b"\n[sw: %d bytes not stored: body quota]\n" % r["dropped"]
+
+
+def stream_run(L, rid):
+    """F4: stdout and stderr are polled alternately while the run is live,
+    so progress on stderr shows as it happens."""
+    cur, done, end = {"out": 0, "err": 0}, {"out": False, "err": False}, None
+    sinks = {"out": sys.stdout.buffer, "err": sys.stderr.buffer}
+    busy = True
+    while not (done["out"] and done["err"]):
+        idle = not busy
+        busy = False
+        for st in ("out", "err"):
+            if done[st]:
+                continue
+            # Long-poll only when the last round brought nothing on either
+            # stream; while bytes flow, both streams are read back to back.
+            if st == "out":
+                wait = 5000 if done["err"] else (200 if idle else 0)
+            else:
+                wait = 5000 if done["out"] else 0
+            r = check(L.ask({"t": "read/1", "req_id": rid, "stream": st, "cursor": cur[st],
+                             "wait_ms": wait}), "read")
+            b = unb64(r["b"])
+            if r.get("dropped"):
+                sinks[st].write(dropped_note(r))
+            if b:
+                busy = True
+                sinks[st].write(b)
+                sinks[st].flush()
+            cur[st] = r["next"]
+            if r.get("ended"):
+                done[st] = True
+                end = r.get("end") or end
+    return cur, end
+
+
+def cmd_run(a, L):
+    session = a.session
+    body = sys.stdin.buffer.read() if a.stdin else b""
+    rec = check(L.ask(run_frame(a, session), body), "run")
+    rid = rec["req_id"]
+    # F3: the id is known to the caller before anything can time it out.
+    sys.stderr.write("SW-REQ req_id=%s rseq=%s where=%s\n" % (rid, rec.get("rseq"), rec.get("where")))
+    sys.stderr.flush()
+    if session or a.detach:
+        print(rid)
+        sys.stdout.flush()
+        sys.stderr.write("SW-RUN req_id=%s rseq=%s where=%s\n" % (rid, rec.get("rseq"), rec.get("where")))
+        exit_line("client", 0, "detached")
+        return 0
+    cur, end = stream_run(L, rid)
+    rc = end.get("rc") if end else None
+    sys.stderr.write("SW-RUN req_id=%s rc=%s cause=%s stdout_bytes=%s stderr_bytes=%s detached=%s where=%s\n"
+                     % (rid, rc, end.get("cause") if end else "?", cur["out"],
+                        end.get("stderr_bytes") if end else "?",
+                        end.get("detached") if end else "?", rec.get("where")))
+    if end and end.get("signal") == "spawn-failed":
+        exit_line("client", EXIT_ERR, "spawn_failed")
+        return EXIT_ERR
+    if rc is None:
+        exit_line("client", 1, end.get("cause") if end else "no_end")
+        return 1
+    exit_line("command", rc)
+    return rc if 0 <= rc < 256 else 1
+
+
+def cmd_sessions(a, L):
+    if a.sop == "start":
+        a.session = True
+        a.detach = True
+        return cmd_run(a, L)
+    if a.sop == "send":
+        if a.data is not None:
+            data = os.fsencode(a.data) + (b"" if a.raw else b"\n")      # F6
+        else:
+            data = sys.stdin.buffer.read()
+        if not data:
+            die("nothing to send", 2)
+        r = check(L.ask({"t": "session.send/1", "req_id": a.id}, data), "send")
+        sys.stderr.write("SW-SEND req_id=%s idx=%s cursor=%s where=%s\n"
+                         % (a.id, r.get("idx"), r.get("cursor"), r.get("where")))
+        return 0
+    if a.sop == "read":
+        return cmd_read(a, L)
+    if a.sop == "close":
+        fr = {"t": "session.close/1", "req_id": a.id, "sig": a.signal}
+        if a.grace is not None:
+            fr["grace_s"] = a.grace
+        check(L.ask(fr), "close")
+        cur, end, _ = read_loop(L, a.id, "out", 10 ** 15, open(os.devnull, "wb"), timeout=a.grace + 10)
+        sys.stderr.write("SW-CLOSE req_id=%s rc=%s cause=%s\n"
+                         % (a.id, end.get("rc") if end else "?", end.get("cause") if end else "?"))
+        return 0
+    if a.sop == "list":
+        r = check(L.ask({"t": "sessions.list/1"}), "list")
+        for s in r["sessions"]:
+            print(" ".join("%s=%s" % (k, s.get(k)) for k in
+                           ("req_id", "mode", "name", "state", "out_bytes", "rc", "cause", "age_s")))
+        return 0
+    die("unknown sessions verb", 2)
+
+
+def cmd_read(a, L):
+    if getattr(a, "segments", None):
+        return cmd_segments(a, L)
+    stream = "err" if a.err else "out"
+    cur, end, matched = read_loop(L, a.id, stream, a.cursor, sys.stdout.buffer, until=a.until,
+                                  timeout=a.timeout, idle=a.idle, text=a.text, follow=a.timeout is not None)
+    sys.stderr.write("SW-READ req_id=%s cursor=%d ended=%d matched=%d rc=%s\n"
+                     % (a.id, cur, 1 if end else 0, 1 if matched else 0, end.get("rc") if end else "-"))
+    return 0
+
+
+def drain_data(L, out, verb):
+    n = 0
+    while True:
+        r = L.recv()
+        if r.get("t") == "data/1":
+            b = unb64(r["b"])
+            out.write(b)
+            n += len(b)
+        elif r.get("t") == "eof/1":
+            out.flush()
+            return r
+        else:
+            check(r, verb)
+            die("%s: unexpected reply %s" % (verb, r.get("t")), EXIT_ERR)
+
+
+def outfile(path):
+    return open(path, "wb") if path else sys.stdout.buffer
+
+
+def cmd_segments(a, L):
+    m = re.fullmatch(r"(\d+)-(\d+)", a.range or "")
+    if not m:
+        die("segments range is A-B", 2)
+    L.send({"t": "segments/1", "req_id": a.id, "stream": a.stream, "from": int(m.group(1)),
+            "to": int(m.group(2))})
+    with outfile(a.o) as out:
+        r = drain_data(L, out, "segments")
+    sys.stderr.write("SW-SEGMENTS req_id=%s bytes=%d segments=%s\n"
+                     % (a.id, r["bytes"], ",".join(str(s["idx"]) for s in r.get("segments", []))))
+    return 0
+
+
+def cmd_put(a, L):
+    with open(a.local, "rb") as f:
+        data = f.read()
+    fr = {"t": "put/1", "path": b64(os.fsencode(a.wspath)), "replace": a.replace, "mode": int(a.mode, 8)}
+    if data:
+        r = L.ask(fr, data)
+    else:
+        r = L.ask(dict(fr, body_len=0))
+    check(r, "put")
+    sys.stderr.write("SW-PUT req_id=%s bytes=%s digest=%s body_stored=%s where=%s\n"
+                     % (r["req_id"], r["bytes"], r["digest"], r.get("body_stored"), r.get("where")))
+    return 0
+
+
+def cmd_fetch(a, L):
+    if a.mcp:
+        L.send({"t": "mcp.get/1", "req_id": a.mcp, "which": a.which})
+        verb = "mcp.get"
+    else:
+        if not a.wspath:
+            die("fetch needs a workspace path", 2)
+        L.send({"t": "fetch/1", "path": b64(os.fsencode(a.wspath))})
+        verb = "fetch"
+    with outfile(a.o) as out:
+        r = drain_data(L, out, verb)
+    sys.stderr.write("SW-FETCH bytes=%s digest=%s\n" % (r.get("bytes"), r.get("digest", "-")))
+    return 0
+
+
+def cmd_call(a, L):
+    body = sys.stdin.buffer.read()
+    fr = {"t": "call/1", "channel": a.channel, "tool": a.tool}
+    rec = check(L.ask(fr, body) if body else L.ask(dict(fr, body_len=0)), "call")
+    cur, end, _ = read_loop(L, rec["req_id"], "out", 0, sys.stdout.buffer)
+    sys.stderr.write("SW-CALL req_id=%s rc=%s resp_bytes=%d where=%s\n"
+                     % (rec["req_id"], end.get("rc") if end else "?", cur, rec.get("where")))
+    return 0 if end and end.get("rc") == 0 else 1
+
+
+def cmd_signal(a, L):
+    check(L.ask({"t": "signal/1", "req_id": a.id, "sig": a.sig}), "signal")
+    return 0
+
+
+def cmd_paste(a, L):
+    text = sys.stdin.buffer.read()
+    r = check(L.ask({"t": "paste/1"}, text), "paste")
+    sys.stdout.buffer.write(text)
+    sys.stderr.write("SW-PASTE req_id=%s digest=%s where=%s\n" % (r["req_id"], r.get("digest"), r.get("where")))
+    return 0
+
+
+def cmd_status(a, L):
+    s = check(L.ask({"t": "status/1"}), "status")["status"]
+    order = ["mode", "callback", "raw", "udp", "icmp", "inbound", "scan_reliable", "log", "tracer", "mcp",
+             "internet_routable_targets", "spool", "held", "gap", "persist_failed", "sessions", "runs",
+             "ended_on_restart", "limit_hits", "limits", "limits_unapplied", "bodies_dropped",
+             "inputs_dropped", "input_inline_cap", "mcp_ambiguous", "mcp_live", "refused_unwritable",
+             "input_body_dropped", "limits_ctl", "sink_admission", "sink_suspect", "sink_timeouts", "spawn_failed", "ws",
+             "principal_clients", "schema_unbound", "remote", "feed"]
+    print("SW-STATUS " + " ".join("%s=%s" % (k, s.get(k)) for k in order))
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="sw")
+    p.add_argument("--socket", help="runner socket (default SW_RUNNER_SOCK)")
+    sub = p.add_subparsers(dest="verb", required=True)
+
+    def runopts(sp):
+        sp.add_argument("--cwd", default=".")
+        sp.add_argument("--timeout", type=int)
+        sp.add_argument("--label")
+        sp.add_argument("--minion")
+        sp.add_argument("--run-id")
+        sp.add_argument("--batch-id")
+        sp.add_argument("--principal", default="swexec")
+        sp.add_argument("--stdin", action="store_true")
+        sp.add_argument("--detach", action="store_true")
+        sp.add_argument("--name")
+        sp.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    s = sub.add_parser("run")
+    s.add_argument("--session", action="store_true")
+    runopts(s)
+
+    def readopts(sp):
+        sp.add_argument("id", nargs="?")
+        sp.add_argument("range", nargs="?")
+        sp.add_argument("--cursor", type=int, default=0)
+        sp.add_argument("--until")
+        sp.add_argument("--timeout", type=float)
+        sp.add_argument("--idle", type=int, default=0)
+        sp.add_argument("--text", action="store_true")
+        sp.add_argument("--err", action="store_true")
+        sp.add_argument("--segments", action="store_true")
+        sp.add_argument("--stream", default="out", choices=["out", "resp"])
+        sp.add_argument("-o")
+
+    s = sub.add_parser("sessions")
+    ss = s.add_subparsers(dest="sop", required=True)
+    runopts(ss.add_parser("start"))
+    x = ss.add_parser("send")
+    x.add_argument("id")
+    x.add_argument("--data")
+    x.add_argument("--raw", action="store_true", help="send --data exactly, without the newline")
+    readopts(ss.add_parser("read"))
+    x = ss.add_parser("close")
+    x.add_argument("id")
+    x.add_argument("--signal", default="TERM")
+    x.add_argument("--grace", type=float, default=3)
+    ss.add_parser("list")
+    sub.add_parser("jobs")
+    readopts(sub.add_parser("read"))
+
+    s = sub.add_parser("put")
+    s.add_argument("local")
+    s.add_argument("wspath")
+    s.add_argument("--replace", action="store_true")
+    s.add_argument("--mode", default="0644")
+    for name in ("fetch", "get"):
+        s = sub.add_parser(name)
+        s.add_argument("wspath", nargs="?")
+        s.add_argument("--mcp")
+        s.add_argument("--which", default="resp", choices=["req", "resp"])
+        s.add_argument("-o")
+    s = sub.add_parser("call")
+    s.add_argument("--channel", required=True)
+    s.add_argument("--tool", required=True)
+    s = sub.add_parser("signal")
+    s.add_argument("id")
+    s.add_argument("sig")
+    sub.add_parser("paste")
+    sub.add_parser("status")
+    a = p.parse_args()
+    try:
+        L = Link(a.socket)
+    except OSError as e:
+        die("runner unreachable (%s): nothing was sent and nothing ran, because every command "
+            "goes through the runner and is recorded there first; next: run `sw status` to "
+            "confirm, then tell the operator the runner is down" % type(e).__name__, EXIT_ERR,
+            "runner_unreachable")
+    if a.verb == "jobs":
+        a.verb, a.sop = "sessions", "list"
+    fn = {"run": cmd_run, "sessions": cmd_sessions, "read": cmd_read, "put": cmd_put,
+          "fetch": cmd_fetch, "get": cmd_fetch, "call": cmd_call, "signal": cmd_signal,
+          "paste": cmd_paste, "status": cmd_status}[a.verb]
+    if a.verb == "run" and not hasattr(a, "session"):
+        a.session = False
+    rc = fn(a, L)
+    exit_line("client", rc, "ok" if rc == 0 else "failed")
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

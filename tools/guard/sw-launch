@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""
+sw-launch -- start the agent (unit C9). Root, operator-run.
+
+    sudo sw-launch [--login] [-- CMD ...]
+      success: "SW-LAUNCH ns=agent user=swarnam session=<label> unit=<unit>"
+
+Starts Claude Code (default command `claude`) as the dedicated agent account,
+inside the agent network AND mount namespaces, with NO login shell: the
+command is executed directly by a transient systemd service, never through a
+shell, PAM session or user manager (B4). The agent's mount namespace is its
+explicit view (sw-ns agent holder): read-only system tree, its home, the
+runner socket directory, private /run, /tmp, /var/tmp and /dev, and a proc
+that hides other users' processes (S-FIB-8, F23). systemd has no property
+that joins a mount namespace, so the unit starts as root with a bounding set
+of exactly what joining and dropping need (SYS_ADMIN and SYS_CHROOT for
+setns, SETUID, SETGID, SETPCAP for the drop), `nsenter --mount` enters the
+view, and `setpriv` drops to the agent uid with no capability, an EMPTY
+bounding set and no_new_privs before the agent command is executed. The
+runner socket is the agent's only path to the exec namespace.
+
+The working directory is set LAST, by `env --chdir`, after the privilege
+drop and inside the view, and no step before it names the home (Shielding
+R4-1). Every form that sets it earlier was measured and refused: `nsenter
+--wd` opens the path in the CALLER's mount namespace and fchdirs to that
+descriptor after setns, so at the installed home mode 0700 the launch fails
+(the root stage holds no DAC_OVERRIDE) and at a root-readable home the
+agent's cwd stays in the HOST tree, where `../` climbing reaches host root
+and a host /run socket connects, voiding the agent view; `nsenter --wdns`
+resolves inside the view but still as root, so it too fails at 0700; and
+systemd's own --working-directory chdirs as root in the host tree, which is
+the same hazard, so this launch sets none and lets setns leave the cwd at the
+view root until the agent itself moves into its home.
+
+Each launch mints a launch-session label, written to /run/swarnam/launch-session
+for the sink to stamp into `minion` (addendum B3); it is never supplied by the
+agent.
+
+--login is the same launch, used once to log Claude Code in as the agent (the
+agent namespace has internet). Refusals: not root; the agent network or mount
+namespace is not pinned (run `sudo sw-guard apply`); the agent account is not
+dedicated (SF1). Warned, never refused (capability first): the agent view is
+not the explicit one, or its proc is a bind of the host proc.
+--dry-run prints the exact systemd-run argv and changes nothing.
+Value-free.
+"""
+
+import argparse
+import json
+import os
+import secrets
+import shutil
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import swhost as H  # noqa: E402
+
+AGENT = "swarnam"
+
+
+def fail(why):
+    print("SW-LAUNCH verdict=FAIL reason=%s" % why)
+    return 1
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="sw-launch")
+    p.add_argument("--login", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--prefix", default="/", help=argparse.SUPPRESS)
+    p.add_argument("--accounts", help=argparse.SUPPRESS)
+    p.add_argument("cmd", nargs=argparse.REMAINDER)
+    a = p.parse_args(argv)
+    if os.geteuid() != 0 and not a.dry_run:
+        return fail("not_root (sudo sw-launch)")
+    P = H.Paths(a.prefix)
+    pw = None
+    if a.accounts:
+        import json
+        with open(a.accounts) as f:
+            pw = [tuple(x) for x in json.load(f)]
+    try:
+        uid, gid = H.account(AGENT, pw)
+    except H.HostFail as e:
+        return fail("%s (SF1)" % e)
+    if not os.path.exists(P.agent_net) or not os.path.exists(P.agent_mnt):
+        return fail("agent_ns_absent (net and mnt pinned by sw-ns up) run sudo sw-guard apply first")
+    warns = []
+    try:
+        with open(os.path.join(P.run, "agent-holder.json")) as f:
+            ah = json.load(f)
+        if ah.get("view") != "explicit":
+            warns.append("agent_view=%s: the agent sees the host mount tree" % ah.get("view"))
+        if ah.get("proc") != "fresh":
+            warns.append("agent_proc=%s: the agent can list host processes" % ah.get("proc"))
+    except (OSError, ValueError):
+        warns.append("agent_view=unknown: agent-holder state unreadable")
+    cmd = [x for x in a.cmd if x != "--"] or ["claude"]
+    if os.path.basename(cmd[0]) in ("bash", "sh", "zsh", "dash", "fish", "login", "su", "sudo"):
+        return fail("a shell or login program is not an agent command (no login shell, Q1-A)")
+    sess = "L%s%s" % (time.strftime("%Y%m%dT%H%M%S", time.gmtime()), secrets.token_hex(4))
+    unit = "sw-launch-%s" % sess.lower()
+    home = P.agent_home
+    path = "%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % home
+    # all three live under /usr, which the agent view binds read-only, so each
+    # is present at the same path inside the view
+    nsenter = shutil.which("nsenter") or "/usr/bin/nsenter"
+    setpriv = shutil.which("setpriv") or "/usr/bin/setpriv"
+    envtool = shutil.which("env") or "/usr/bin/env"
+    argv_run = ["systemd-run", "--unit", unit,
+                "--pty", "--wait", "--collect", "--quiet",
+                "-p", "NetworkNamespacePath=%s" % P.agent_net,
+                "-p", "ProtectProc=invisible",
+                "-p", "ProcSubset=pid",
+                "-p", "NoNewPrivileges=yes",
+                "-p", "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_SETUID CAP_SETGID CAP_SETPCAP",
+                "-p", "PrivateTmp=yes",
+                "-p", "RestrictSUIDSGID=yes",
+                "-p", "KillMode=control-group",
+                "-E", "HOME=%s" % home, "-E", "USER=%s" % AGENT, "-E", "PATH=%s" % path,
+                "-E", "SW_RUNNER_SOCK=%s" % P.runner_sock, "-E", "SW_LAUNCH_SESSION=%s" % sess,
+                "-E", "TERM=%s" % os.environ.get("TERM", "xterm-256color"),
+                "--", nsenter, "--mount=%s" % P.agent_mnt, "--",
+                setpriv, "--reuid=%d" % uid, "--regid=%d" % gid, "--clear-groups",
+                "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--no-new-privs",
+                "--", envtool, "--chdir=%s" % home] + cmd
+    if a.login:
+        i = argv_run.index("--")
+        argv_run[i:i] = ["-E", "SW_LAUNCH_LOGIN=1"]
+    for w in warns:
+        print("SW-LAUNCH WARN %s" % w)
+    if a.dry_run:
+        print("DRY " + " ".join(argv_run))
+        print("SW-LAUNCH ns=agent user=%s session=%s unit=%s dry_run=1" % (AGENT, sess, unit))
+        return 0
+    H.write_atomic(P.launch_session, sess + "\n", 0o644)
+    if not os.path.exists(P.runner_sock):
+        print("SW-LAUNCH WARN runner=down: target work fails until `sudo sw-guard apply` starts it")
+    print("SW-LAUNCH ns=agent user=%s session=%s unit=%s" % (AGENT, sess, unit))
+    sys.stdout.flush()
+    exe = shutil.which("systemd-run") or "/usr/bin/systemd-run"
+    os.execv(exe, argv_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,15 @@
+mode: DIRECT
+internet_interface: wan0
+competition_prefixes:
+  - 192.0.2.0/24
+  - 198.51.100.0/24
+competition_zones:
+  - corp.example
+competition_resolvers:
+  - 192.0.2.53
+dns_upstreams:
+  - 203.0.113.1
+necromancer_id: fixture-necro
+machine_label: fixture-laptop
+infra_endpoints:
+  - 192.0.2.30:50050/tcp

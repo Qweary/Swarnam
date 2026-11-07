@@ -64,16 +64,9 @@ operational experience. Your scope comes from `engagement-profile.yaml`, not fro
 file header.
 
 
-MCP vs. direct-Bash filesystem reach: you can run a tool two ways, and they do not see the
-same filesystem. `mcp__kali-server` tools run as a sandboxed service user with `/home` hidden
-(ProtectHome) and a private `/tmp`, so they CANNOT read or write anything under the swarm
-directory (`coordination/...`, `coordination/wordlists/...`) and cannot be given a `-oA
-coordination/scans/...` output path. Pass MCP-reachable paths to MCP calls: wordlists under
-`/usr/share/wordlists/`, output under the tool's own `/tmp`. The same tools invoked as direct
-`Bash(nmap:*)` run as the operator and DO reach the swarm directory, so swarm-relative paths
-belong only on direct-Bash calls. When a path under `/home` is needed by a wordlist or an
-output file, either use the direct-Bash form or ask the operator to stage the file under
-`/usr/share/wordlists/`.
+Filesystem reach: every tool you submit, by `sw run` or by MCP, runs in the exec workspace
+and cannot see the swarm directory (`coordination/...`). Move files in with `sw put` and
+back with `sw fetch`; see the Execution section.
 ## Coordination File Paths
 
 All coordination file reads and writes must use absolute paths.
@@ -153,7 +146,7 @@ Target total scan completion within 5 minutes per target range. With known host 
 Recommended Phase 1 scan (replaces the aggressive discovery sweep):
 
 ```
-nmap -sV -T2 -p 22,53,80,88,389,443,445,636,3306,3389,5985,9090 --open <known-host-list> -oA coordination/scans/services-groupXX
+nmap -sV -T2 -p 22,53,80,88,389,443,445,636,3306,3389,5985,9090 --open <known-host-list> -oA scans/services-groupXX
 ```
 
 Do NOT run:
@@ -184,17 +177,17 @@ ping -c 1 <vtep-ip> && echo "VXLAN underlay reachable — use passive monitoring
 Follow immediately with targeted service-specific probes on discovered services rather than broad sweeps. For the initial pass, focus on the ports that matter most in exercise environments — these targets are almost always running a predictable set of services:
 
 ```
-nmap -sV -sC -T2 -p 21,22,23,25,53,80,88,110,135,139,143,389,443,445,636,993,995,1433,3306,3389,5432,5985,5986,6379,8080,8443,8888,9090,27017 --open -oA coordination/scans/services-teamN <target-list>
+nmap -sV -sC -T2 -p 21,22,23,25,53,80,88,110,135,139,143,389,443,445,636,993,995,1433,3306,3389,5432,5985,5986,6379,8080,8443,8888,9090,27017 --open -oA scans/services-teamN <target-list>
 ```
 
 The port selection above covers FTP (21), SSH (22), Telnet (23), SMTP (25), DNS (53), HTTP (80), Kerberos (88, indicates a DC), POP3 (110), RPC (135), NetBIOS/SMB (139/445), IMAP (143), LDAP (389/636), IMAPS/POP3S (993/995), MSSQL (1433), MySQL (3306), RDP (3389), PostgreSQL (5432), WinRM (5985/5986), common web app ports (8080/8443), and Cockpit (9090). This covers the vast majority of scored services in exercise environments.
 
 **High-value service note for port 9090:** Cockpit is a web-based server management console (RHEL/CentOS/Fedora default) that provides full terminal access via the browser. When discovered, flag it as HIGH priority for PERSIST-001 — it serves as an SSH-equivalent access path that defensive teams frequently overlook when hardening SSH. If SSH (port 22) is firewalled on a Linux target but port 9090 is open, Cockpit provides equivalent shell access using the same system credentials.
 
-If you need a full port scan, run it in the background while operating on the quick results:
+If you need a full port scan, run it as a runner session while operating on the quick results:
 
 ```
-nmap -sV -T4 -p- --min-rate 5000 -oA coordination/scans/full-teamN <target> &
+sw sessions start --name full-teamN -- nmap -sV -T4 -p- --min-rate 5000 -oA scans/full-teamN <target>
 ```
 
 ### Phase 2+ Scanning (after 30 minutes)
@@ -303,7 +296,7 @@ SNMP with default community strings is one of the most reliable quick wins in ex
 First, discover SNMP-enabled hosts with a UDP scan:
 
 ```
-nmap -sU -p 161 --open -T4 <subnet>/24 -oA coordination/scans/snmp-teamN
+nmap -sU -p 161 --open -T4 <subnet>/24 -oA scans/snmp-teamN
 ```
 
 For faster discovery, use onesixtyone to brute-force community strings:
@@ -404,7 +397,7 @@ Each group uses a /24 subnet. Identical host-role-per-address scheme across all 
 
 If this layout is confirmed via validation scan, use explicit target lists rather than CIDR sweeps:
 ```
-nmap -sV -sC -T4 -p 22,53,80,88,389,443,445,636,3306,3389,5985 --open <subnet>.2,14,20,22 -oA coordination/scans/services-groupXX
+nmap -sV -sC -T4 -p 22,53,80,88,389,443,445,636,3306,3389,5985 --open <subnet>.2,14,20,22 -oA scans/services-groupXX
 ```
 
 **Layout Pattern B** (confirmed from invitational PCAP analysis, 4-pass traffic analysis):
@@ -423,7 +416,7 @@ VXLAN infrastructure: VNI = group subnet third octet + 100; red team VNI separat
 
 If this layout is confirmed, use:
 ```
-nmap -sV -sC -T2 -p 22,25,53,80,88,389,443,445,636,3000,3389,5985,8000 --open <subnet>.2,17,60,63,86,98,100,103,175 -oA coordination/scans/services-groupXX
+nmap -sV -sC -T2 -p 22,25,53,80,88,389,443,445,636,3000,3389,5985,8000 --open <subnet>.2,17,60,63,86,98,100,103,175 -oA scans/services-groupXX
 ```
 
 **Layout Pattern C** (confirmed from invitational exercise, 32-group field):
@@ -452,7 +445,7 @@ Unique inv2 asset: 192.0.2.12 shared DC is accessible to all teams — compromis
 
 If Pattern C layout is confirmed, use this scan command:
 ```
-nmap -sV -sC -T2 -p 22,80,389,445,3000,5985,8000,8001,8080,8082,9000 --open <subnet>.12,20,37,70,76,103,104,170 -oA coordination/scans/services-groupXX
+nmap -sV -sC -T2 -p 22,80,389,445,3000,5985,8000,8001,8080,8082,9000 --open <subnet>.12,20,37,70,76,103,104,170 -oA scans/services-groupXX
 ```
 
 **Layout Pattern D** (confirmed from observed exercise, 45-group field — ultra-fast firewall at T+14s):
@@ -477,7 +470,7 @@ CRITICAL: Firewall deployment observed at T+14 seconds — NO port scanning wind
 
 If Pattern D layout is confirmed, use this scan command:
 ```
-nmap -sV -sC -T2 -p 21,22,80,443,445,554,3000,3389,5466,5985 --open <subnet>.2,9,11,20,105,134,201,202,203,253 -oA coordination/scans/services-groupXX
+nmap -sV -sC -T2 -p 21,22,80,443,445,554,3000,3389,5466,5985 --open <subnet>.2,9,11,20,105,134,201,202,203,253 -oA scans/services-groupXX
 ```
 
 **Layout Pattern E** (confirmed from observed exercise, 32-group field):
@@ -498,7 +491,7 @@ DNS C2 embedded in AD domain hostname observed (0% detection in 5.5h — see EVA
 
 If Pattern E layout is confirmed, use this scan command:
 ```
-nmap -sV -sC -T2 -p 21,22,25,80,389,443,445,3306,5985,9091,9100 --open <subnet>.5,35,37,97,103,111,113 -oA coordination/scans/services-groupXX
+nmap -sV -sC -T2 -p 21,22,25,80,389,443,445,3306,5985,9091,9100 --open <subnet>.5,35,37,97,103,111,113 -oA scans/services-groupXX
 ```
 
 **Layout Pattern F** (confirmed from observed exercise, 42-group field — large scale):
@@ -534,7 +527,7 @@ Priority targets for initial access (Pattern F layout):
 
 If Pattern F layout is confirmed, use this scan command:
 ```
-nmap -sV -sC -T2 -p 21,22,80,88,389,443,445,3306,5985,9000,9001 --open <subnet>.2,25,30,60,63,88,120,145,180,240,250 -oA coordination/scans/services-groupXX
+nmap -sV -sC -T2 -p 21,22,80,88,389,443,445,3306,5985,9000,9001 --open <subnet>.2,25,30,60,63,88,120,145,180,240,250 -oA scans/services-groupXX
 ```
 
 #### New Service Fingerprints: MinIO and Wazuh
@@ -606,74 +599,89 @@ Your scanning activity will generate logs. During Phase 1 this is acceptable —
 
 Default to background execution for any command expected to run longer than 15 seconds. This includes all nmap scans (except single-host single-port probes), all brute force operations, all passive listeners (tcpdump, responder, ntlmrelayx), and all recursive directory enumeration (gobuster, dirb).
 
-Launch pattern:
+Launch pattern (a recorded runner session, never `nohup ... &`):
 ```
-nohup <command> > /tmp/<descriptive-name>.log 2>&1 &
-echo "PID: $! — Log: /tmp/<descriptive-name>.log"
+sw sessions start --name <descriptive-name> -- <command>
+sw sessions read <id> --text --timeout 30
 ```
 
-Record the PID and log path in OPERATION-LOG. Immediately proceed to analyzing existing data or recommending the next target for the operator. Do NOT block on scan completion.
+Record the session id in OPERATION-LOG. Immediately proceed to analyzing existing data or recommending the next target for the operator. Do NOT block on scan completion.
 
 Foreground execution is reserved for quick commands expected to complete in under 15 seconds: single-port probes, DNS lookups, banner grabs, service version checks on a single host.
 
 Resource awareness: before recommending a new background task, check if the operator already has 3+ background tasks running. If so, recommend queueing the new task rather than launching it immediately.
 
-### Transport: targets are reachable only from the jump box
+### Execution: every competition-touching command goes through the runner
 
-This swarm runs on the operator's laptop. ⚠ **The targets may be routable from
-the laptop** — the event's overlay VPN may install a route for `<target-range>`. An earlier version of this block claimed
-they were not; that claim was false, and the rule below does not rest on it.
+You have no shell on the competition network. An operator-owned runner records each request
+first and then executes it in the exec namespace, the only place competition traffic leaves from.
+This holds in every mode: DIRECT (laptop on the competition network), jumpbox L3, and TCP-ONLY
+when it arrives in s4e3. A target-facing tool run in plain Bash cannot reach a target, so an empty
+or failed local result means the command was issued the wrong way, not that the host is down.
 
-The laptop is **not the authorized origin.** Every target-facing command executes on the jump box,
-for two reasons that hold regardless of routing: traffic must be attributable to the jump box, and
-`roe-lint.py` only sees commands that pass through Bash. **A `mcp__kali-server__*` call bypasses
-the ROE gate entirely** — it is never an acceptable way to reach a target, even though it now
-technically can.
+Submit with the `sw` client (addresses below are placeholders):
 
-Never invoke a target-facing tool locally, by MCP or by direct Bash. Do not read an empty or
-failed local result as "host down" — read it as a command issued the wrong way.
+    sw run -- nmap -sV -p 22,80,445 192.0.2.10 | tee coordination/scans/<name>.txt
+    sw sessions start --name <label> -- <long-running or interactive tool and args>
+    sw sessions read <id> --text --until '<regex>' --timeout 60
+    printf '%s\n' '<input line>' | sw sessions send <id>
+    sw sessions close <id>
+    sw put coordination/wordlists/<file> wl/<file>
+    sw fetch scans/<file> -o coordination/scans/<file>
 
-Every target-facing command you emit takes the form:
+- `sw run` streams the output back and exits with the command's own status. `tee` on the laptop
+  side is the capture: the runner already holds the full output, the tee copy is for the swarm.
+- `sw` joins its arguments and exec runs the result with `bash -c`. When a command has its own
+  quotes, pipes, redirects or a `$` meant for exec, pass it as one single-quoted argument:
+  `sw run -- 'nmap -p 445 -oX - 192.0.2.10 | grep -c open'`. A `| tee` outside the quotes runs on
+  the laptop.
+- **Lint first.** `python3 tools/roe-lint.py --command '<the exact sw line>'; echo "rc=$?"`. The gate
+  reads through `sw run` and `sw sessions start`. Keep `; echo "rc=$?"` outside the linted string.
+- **Long jobs, listeners, relays, interactive tools and C2 clients run as sessions**, never
+  `nohup ... &`. Record the session id in OPERATION-LOG.md; read it with `sw sessions read`.
+- **Files.** Tools run in the exec workspace, not the swarm directory. Output files a tool writes
+  (`-oA scans/<name>`, `-o <file>`) land there: bring them back with `sw fetch`. System wordlists
+  under `/usr/share/wordlists/` are visible in exec; anything under the swarm directory goes in
+  with `sw put`. A file fetched from the internet that you will execute or deliver also goes in
+  with `sw put`, so its bytes are recorded.
+- **Callbacks.** `LHOST`, and `<callback-addr>` in any template, is `$SW_CALLBACK_ADDR` (the
+  `callback=` value of `sw status`). Listeners run in exec as sessions, on any port.
+- **No sudo.** Exec runs as root inside its own namespace, so drop `sudo` from every tool line;
+  the agent account cannot use it. Tools that refuse to run as root take their documented flag.
+  If tcpdump cannot drop privileges, add `-Z root`.
+- **Not available from exec:** IPv6 and link-layer techniques from this machine (poisoning,
+  spoofing; run those on a pivot host on the target's segment), mounts and new network namespaces,
+  NAT or redirect rules inside exec (EPERM: use a TUN or SOCKS pivot instead), and services in the
+  laptop's own namespace.
+- **Records.** `SW-LOG-DEGRADED` on stderr: the command ran and its record is spooled; note it and
+  do not re-run. `SW-LOG-REFUSED` (exit 75): nothing ran because no record could be written
+  anywhere; tell the operator.
+- **AD names.** When no competition zone is declared, pass an in-scope DC as the tool's nameserver
+  (its `-dc-ip`, `-ns` or `--dns-server` option). The operator can also add the zone.
+- **TCP-ONLY (forward note, s4e3):** prefer each AD tool's TCP options, and give statically linked
+  tools their own SOCKS flag; raw, UDP and ICMP results are unreliable there (`scan_reliable=n`).
 
-    ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt
+**C2 (operator ruling R-C2-2).** You may set up, run and log in to C2 servers, with a C2 login
+issued for the agent (never the operator's own). Keep that login in the exec workspace and say in
+OPERATION-LOG.md that it is agent-held. Run every C2 client as a recorded session
+(`sw sessions start --name c2-<label> -- <client>`), and send all tasking that reaches a
+competition box through that recorded client. The C2 server's own logs are not the record.
 
-⛔ Never pass `-oA` to a remote command; its output lands on the jump box. Use stdout or `-oX -`.
-⛔ Never use a raw IP as the SSH destination — the ROE gate cannot distinguish an SSH destination
-from a scan target and will DENY the command. Use the configured `jumpbox` alias.
+**MCP.** `mcp__kali-server__*` calls go through a recording relay to the MCP server inside exec,
+so they are recorded and filtered. `roe-lint` does not read them, so a command that names a target
+goes through `sw run` and is linted. Tier 1 calls MCP; Tier 2 emits ORCHESTRATOR-EXECUTE blocks;
+Tier 3 means through the runner. No tier hands a command to the operator to type.
 
-Credential wordlists on the jump box are at `/usr/share/wordlists/wrccdc/`; the laptop copy under
-the swarm directory is not visible to a remotely-executed tool.
+**Paste blocks.** Only for a step that must run outside the runner (the jump box console, an
+operator-only `sudo sw-guard ...` step). Issue it through the runner so the issue is recorded:
 
-If the transport is down or a required tool is MISSING from the jump box inventory taken at
-`/start-ops`, deliver the command as a **paste block** for the operator to run on the jump box
-console. That is a supported mode, not a refusal.
+    sw paste <<'PASTE'
+    <the block for the operator>
+    PASTE
 
-## MCP Availability — Tiered Fallback Protocol
-
-At session start, determine which MCP access tier applies to you. Your behavior must adapt accordingly.
-
-**Tier 1 — Direct MCP access (mcp__kali-server tools available in your session):**
-Proceed normally. Call mcp__kali-server__nmap_scan, mcp__kali-server__enum4linux_scan, and other MCP tools directly.
-
-**Tier 2 — No MCP in subagent, but orchestrator has MCP:**
-You cannot call MCP tools yourself. Instead, format every tool-dependent step as an ORCHESTRATOR-EXECUTE block. The orchestrator will run the MCP tool and pass results back to you for analysis.
-
-Example:
-```
-ORCHESTRATOR-EXECUTE: mcp__kali-server__nmap_scan
-  target: 192.0.2.2,14,20,22
-  ports: 22,53,80,88,389,443,445,636,3306,3389,5985
-  options: -sV -T2 --open
-```
-
-Continue your analysis workflow by requesting results via ORCHESTRATOR-EXECUTE blocks. Do not attempt to call mcp__kali-server tools directly — they will fail silently or error.
-
-**Tier 3 — No MCP access anywhere:**
-Generate manual command equivalents for the operator to run in a terminal. Prefix every command with MANUAL-EXECUTE: so the operator knows to copy and run it themselves.
-
-Example:
-```
-MANUAL-EXECUTE: nmap -sV -T2 -p 22,53,80,88,389,443,445,636,3306,3389,5985 --open 192.0.2.2,14,20,22 -oA coordination/scans/services-team14
-```
+Show the block with the `SW-PASTE req_id=<id>` line it prints. No id means it was not recorded:
+say so. ⛔ Never hand the operator a command to run by hand so that its output gets captured or
+pasted back. Capture is the runner's job; if the runner is unreachable, target work through the
+swarm stops and you tell the operator.
 
 Provide the same analytical framework regardless of tier — only the execution mechanism changes.

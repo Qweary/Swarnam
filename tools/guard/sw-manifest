@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""
+sw-manifest -- clean-tree manifest of the guard install set (unit C9, F24).
+
+Run as the operator in the operator's OWN checkout (never the agent's clone):
+
+    sw-manifest [--repo DIR]                 manifest on stdout; last line
+                                             SW-MANIFEST files=<n> commit=<hash> clean=<0|1>
+    sw-manifest verify FILE [--repo DIR]     recompute; SW-MANIFEST verify=MATCH|MISMATCH
+    sw-manifest check-dest FILE DEST         hash the installed copies under DEST
+    sw-manifest ancestors --path DIR --allow-uid U [--files-from FILE]
+                                             SW-ANCESTORS verdict=PASS|FAIL reason=...
+
+The install set is every TRACKED file under tools/guard plus tools/roe-lint.py
+(frozen; its digest is the generator's --expect-roe-digest). clean=1 needs:
+no modified, staged, deleted or untracked file in the set, and no set file
+carrying a skip-worktree or assume-unchanged flag (either hides a change from
+`git status`). A dirty set exits 1.
+
+`ancestors` is the F24 refusal: every ancestor of DIR, DIR itself, its .git
+directory, config and hooks, and every install-set file must be owned by root
+or the allowed uid, must not be group- or other-writable, and must carry no
+POSIX ACL (an ACL can grant write that the mode bits do not show). Symlinked
+ancestors are resolved first. Exit 0 PASS, 1 FAIL.
+
+Value-free.
+"""
+
+import argparse
+import hashlib
+import os
+import stat
+import subprocess
+import sys
+
+SET = ("tools/guard", "tools/roe-lint.py")
+HEADER = "# sw-manifest v1: sha256  path (tracked install set)"
+
+
+def git(repo, *args):
+    r = subprocess.run(["git", "-C", repo] + list(args), capture_output=True)
+    if r.returncode != 0:
+        raise SystemExit("SW-MANIFEST verdict=FAIL reason=git_%s" % args[0])
+    return r.stdout
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 16), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def build(repo):
+    files = [x.decode() for x in git(repo, "ls-files", "-z", "--", *SET).split(b"\0") if x]
+    flags = git(repo, "ls-files", "-v", "--", *SET).decode().splitlines()
+    hidden = [l for l in flags if l[:1] == "S" or (l[:1].islower())]
+    status = git(repo, "status", "--porcelain", "-z", "--untracked-files=all", "--", *SET)
+    commit = git(repo, "rev-parse", "HEAD").decode().strip()
+    clean = int(not status and not hidden and bool(files))
+    lines = [HEADER]
+    for p in sorted(files):
+        lines.append("%s  %s" % (sha(os.path.join(repo, p)), p))
+    lines.append("SW-MANIFEST files=%d commit=%s clean=%d" % (len(files), commit, clean))
+    return "\n".join(lines) + "\n", clean
+
+
+def parse(text):
+    rows = {}
+    for l in text.splitlines():
+        if l.startswith("#") or l.startswith("SW-MANIFEST"):
+            continue
+        digest, _, path = l.partition("  ")
+        if len(digest) != 64 or not path or path.startswith("/") or ".." in path.split("/"):
+            raise SystemExit("SW-MANIFEST verdict=FAIL reason=manifest_malformed")
+        rows[path] = digest
+    return rows
+
+
+def default_repo():
+    here = os.path.dirname(os.path.realpath(__file__))
+    return os.path.realpath(os.path.join(here, os.pardir, os.pardir))
+
+
+def has_acl(path):
+    try:
+        names = os.listxattr(path, follow_symlinks=False)
+    except OSError:
+        return False
+    return any(n in ("system.posix_acl_access", "system.posix_acl_default") for n in names)
+
+
+def bad_node(path, allow):
+    st = os.lstat(path)
+    if st.st_uid not in (0, allow):
+        return "owner_uid_%d" % st.st_uid
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    if st.st_mode & 0o022:
+        return "group_or_other_writable"
+    if has_acl(path):
+        return "posix_acl"
+    return None
+
+
+def cmd_ancestors(a):
+    root = os.path.realpath(a.path)
+    nodes = []
+    p = root
+    while True:
+        nodes.append(p)
+        if p == "/":
+            break
+        p = os.path.dirname(p)
+    for extra in (".git", ".git/config", ".git/hooks"):
+        q = os.path.join(root, extra)
+        if os.path.lexists(q):
+            nodes.append(q)
+    if a.files_from:
+        with open(a.files_from) as f:
+            for path in parse(f.read()):
+                nodes.append(os.path.join(root, path))
+                d = os.path.dirname(os.path.join(root, path))
+                while d.startswith(root) and d != root:
+                    nodes.append(d)
+                    d = os.path.dirname(d)
+    for n in dict.fromkeys(nodes):
+        try:
+            why = bad_node(n, a.allow_uid)
+        except OSError:
+            why = "unstatable"
+        if why:
+            print("SW-ANCESTORS verdict=FAIL reason=%s path=%s" % (why, n))
+            return 1
+    print("SW-ANCESTORS verdict=PASS nodes=%d" % len(dict.fromkeys(nodes)))
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "ancestors":
+        p = argparse.ArgumentParser(prog="sw-manifest ancestors")
+        p.add_argument("--path", required=True)
+        p.add_argument("--allow-uid", type=int, required=True)
+        p.add_argument("--files-from")
+        return cmd_ancestors(p.parse_args(argv[1:]))
+    if argv and argv[0] == "check-dest":
+        if len(argv) != 3:
+            print("SW-MANIFEST verdict=USAGE")
+            return 3
+        with open(argv[1]) as f:
+            rows = parse(f.read())
+        bad = 0
+        for path, digest in rows.items():
+            rel = path[len("tools/"):] if path.startswith("tools/") else path
+            q = os.path.join(argv[2], rel)
+            try:
+                ok = not os.path.islink(q) and sha(q) == digest
+            except OSError:
+                ok = False
+            bad += not ok
+        print("SW-MANIFEST check-dest=%s files=%d bad=%d" % ("MATCH" if not bad else "MISMATCH", len(rows), bad))
+        return 0 if not bad else 1
+    p = argparse.ArgumentParser(prog="sw-manifest")
+    p.add_argument("verb", nargs="?", choices=("verify",))
+    p.add_argument("file", nargs="?")
+    p.add_argument("--repo", default=default_repo())
+    a = p.parse_args(argv)
+    text, clean = build(a.repo)
+    if a.verb == "verify":
+        try:
+            with open(a.file) as f:
+                given = f.read()
+        except (OSError, TypeError):
+            print("SW-MANIFEST verify=MISMATCH reason=unreadable")
+            return 1
+        same = given == text
+        print("SW-MANIFEST verify=%s clean=%d" % ("MATCH" if same else "MISMATCH", clean))
+        return 0 if same and clean else 1
+    sys.stdout.write(text)
+    return 0 if clean else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

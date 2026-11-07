@@ -28,7 +28,7 @@ This command orchestrates TRAIN-001 (PCAP Analyst) to extract operational intell
 
 Verify the provided path exists. If it's a file, confirm it has a .pcap or .pcapng extension. If it's a directory, list all .pcap and .pcapng files within it (non-recursive) and report the count to the operator.
 
-Verify tshark is available on the system. If tshark is not installed, report the installation command (`sudo apt install -y tshark`) and abort. Tshark is the primary analysis engine — tcpdump is used for supplementary checks but tshark is required.
+Verify tshark is available on the system. If tshark is not installed, tell the operator it is missing (installing it is the operator's step; the agent account has no `sudo`) and abort. Tshark is the primary analysis engine; tcpdump is used for supplementary checks but tshark is required.
 
 If a topology document path was provided, note it for cross-referencing during Pass 1. If not, inform the operator that topology cross-referencing will be skipped (the analysis still works, but host role classification will be based entirely on port profiles rather than confirmed documentation).
 

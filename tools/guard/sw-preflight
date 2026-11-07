@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""
+sw-preflight -- per-event mode check (unit C8, s4e2 slice 1). Operator
+account, READ-ONLY on the laptop and on the jumpbox.
+
+    sw-preflight --profile <profile> [--jumpbox <ssh alias>] [--site /etc/swarnam/site.yaml]
+
+Tests what the site's mode needs and writes what `sudo sw-guard apply` reads:
+  <out>/jumpbox-addrs.txt   every IPv4 address the jumpbox has, plus the
+                            address the ssh alias resolves to (F17: all go
+                            in the deny set of both namespaces)
+  <out>/preflight.json      the measured facts below, with the digests of the
+                            site file and profile they were measured against
+                            (apply refuses a preflight of another site/profile)
+
+Measured:
+  mode / detected   site mode versus what the laptop's routes show:
+                    DIRECT needs a declared target routed via a non-internet
+                    interface; L3 needs the jumpbox reachable and NO direct
+                    competition route (plugged in: use DIRECT). Mismatch FAILs.
+                    TCP-ONLY is designed and built in s4e3: it FAILs naming it.
+  l3                ok | no-tools | not-permitted  (jumpbox tools, module, sudo)
+  callbacks         any (DIRECT and L3: D1-A any inbound port)
+  jumpbox_addrs     count written to jumpbox-addrs.txt
+  internet_routable_targets  allow prefixes in globally routable space
+                    (Detection FBB-R2-6: third-party services can reach them)
+  infra_reach       infra_endpoints TCP pairs that connect, of all pairs
+                    (Pentest P4-1); UDP pairs are counted infra_unprobed
+  l3_residue        leftover jumpbox tunnel or state, or a laptop tunnel with
+                    no applied guard (Pentest N-6)
+  placement         no path the views bind (workspace, agent home, runner
+                    socket directory) sits where the contract says its view
+                    hides it: a pseudo root the view builds itself
+                    (`view_pseudo_roots`) or `view_binds_hidden_under_private`.
+                    /tmp and /run are fine (binds go on top). A contract
+                    without these rows FAILs (never guessed).
+  clock_source      `target`: in slice 1 the jumpbox is in the deny set for
+                    exec, so `ev --clock` reads target time and names it
+                    (Pentest P4-6); jb_clock_skew_s is measured here, read-only
+
+Last stdout line: `PREFLIGHT verdict=PASS|FAIL mode=<m> ...`. Exit 0 PASS,
+1 FAIL, 3 USAGE. The jumpbox is only ever reached with the operator's own
+ssh (BatchMode, no password prompt) running `jumpbox-l3.sh --check`.
+Value-free.
+"""
+
+import argparse
+import ipaddress
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import swhost as H  # noqa: E402
+
+
+class Fail(Exception):
+    pass
+
+
+def out_line(verdict, f, reason=None):
+    keys = ("mode", "detected", "placement", "l3", "callbacks", "jumpbox_addrs", "internet_routable_targets",
+            "infra_reach", "infra_unprobed", "l3_residue", "l3_state", "clock_source",
+            "jb_clock_skew_s", "out")
+    parts = ["PREFLIGHT verdict=%s" % verdict]
+    if reason:
+        parts.append("reason=%s" % reason)
+    parts += ["%s=%s" % (k, f[k]) for k in keys if k in f]
+    print(" ".join(parts))
+
+
+def default_out():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "swarnam", "preflight")
+
+
+def ssh_check(a):
+    """One read-only ssh call: jumpbox-l3.sh --check over the operator's ssh."""
+    script = os.path.join(HERE, "jumpbox-l3.sh")
+    with open(script, "rb") as f:
+        body = f.read()
+    cmd = [a.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % a.ssh_timeout,
+           a.jumpbox, "bash -s -- --check"]
+    try:
+        r = subprocess.run(cmd, input=body, capture_output=True, timeout=a.ssh_timeout + 20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail("jumpbox_unreachable:%s" % type(e).__name__)
+    text = r.stdout.decode("ascii", "replace")
+    line = next((l for l in text.splitlines() if l.startswith("SW-L3 check ")), None)
+    if r.returncode != 0 or line is None:
+        raise Fail("jumpbox_unreachable:ssh_rc_%d" % r.returncode)
+    kv = dict(t.split("=", 1) for t in line.split()[2:] if "=" in t)
+    addrs, jbtime = [], None
+    for l in text.splitlines():
+        if l.startswith("ADDR "):
+            try:
+                ip = ipaddress.ip_address(l.split()[1])
+            except ValueError:
+                continue
+            if ip.version == 4 and not ip.is_loopback:
+                addrs.append(str(ip))
+        elif l.startswith("TIME "):
+            try:
+                jbtime = int(l.split()[1])
+            except ValueError:
+                pass
+    return kv, addrs, jbtime
+
+
+def ssh_endpoint(a):
+    """Address the ssh alias resolves to (and whether a ProxyJump sits between)."""
+    if a.endpoint:
+        return a.endpoint, False
+    try:
+        r = subprocess.run([a.ssh, "-G", a.jumpbox], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, False
+    host, jump = None, False
+    for l in r.stdout.splitlines():
+        k, _, v = l.partition(" ")
+        if k == "hostname":
+            host = v.strip()
+        elif k == "proxyjump" and v.strip() not in ("", "none"):
+            jump = True
+    if not host:
+        return None, jump
+    try:
+        return str(ipaddress.IPv4Address(host)), jump
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_DGRAM)
+        return infos[0][4][0], jump
+    except (OSError, IndexError):
+        return None, jump
+
+
+def tcp_probe(addr, port, timeout):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((addr, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="sw-preflight")
+    p.add_argument("--profile", required=True, help="engagement profile (read through roe-lint)")
+    p.add_argument("--site", default="/etc/swarnam/site.yaml")
+    p.add_argument("--jumpbox", help="ssh alias of the jumpbox (L3)")
+    p.add_argument("--endpoint", help="L3: the address the laptop reaches the jumpbox at, if not the alias")
+    p.add_argument("--out", default=default_out())
+    p.add_argument("--ssh", default="ssh", help="ssh client (dev: a shim)")
+    p.add_argument("--ssh-timeout", type=int, default=8)
+    p.add_argument("--probe-timeout", type=float, default=2.0)
+    p.add_argument("--route-oracle", help="dev aid: JSON {address: interface}")
+    p.add_argument("--global-oracle", help="dev aid: JSON list of prefixes to treat as globally routable")
+    p.add_argument("--applied", default="/run/swarnam/applied.json", help="apply marker (read-only)")
+    p.add_argument("--roe-lint", default=os.path.join(HERE, os.pardir, "roe-lint.py"))
+    p.add_argument("--prefix", default="/", help=argparse.SUPPRESS)
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:
+        if e.code:
+            print("PREFLIGHT verdict=USAGE")
+            return 3
+        raise
+    f = {}
+    try:
+        return run(a, f)
+    except Fail as e:
+        out_line("FAIL", f, " ".join(str(e).split())[:200])
+        return 1
+
+
+def run(a, f):
+    gen = H.gen_module()
+    try:
+        site = gen.load_site(a.site)
+    except gen.GenFail as e:
+        raise Fail("site:%s" % e)
+    mode = site.get("mode")
+    f["mode"] = mode
+    if mode == "TCP-ONLY":
+        raise Fail("mode_TCP-ONLY_is_designed_but_built_in_%s_use_L3_or_DIRECT" % H.SLICE2)
+    if mode not in ("DIRECT", "L3"):
+        raise Fail("site_mode_unknown")
+    try:
+        bad = H.placement_refusals(H.Paths(a.prefix), H.view_layout())
+    except H.HostFail as e:
+        f["placement"] = "unknown"
+        raise Fail(str(e))
+    f["placement"] = "refused" if bad else "ok"
+    if bad:
+        raise Fail("%s;remedy:place_the_guard_tree_on_a_path_the_views_bind" % bad[0].split(" ")[0])
+    inet_if = site.get("internet_interface")
+    tun_if = site.get("tunnel_interface") or "swwg0"
+    oracle = None
+    if a.route_oracle:
+        with open(a.route_oracle) as fh:
+            oracle = json.load(fh)
+    os.makedirs(a.out, mode=0o700, exist_ok=True)
+    jb_file = os.path.join(a.out, "jumpbox-addrs.txt")
+
+    # L3: the jumpbox, read-only, over the operator's own ssh
+    jb = {"addrs": [], "endpoint": None, "proxyjump": False, "check": {}, "time": None}
+    if mode == "L3":
+        if not a.jumpbox:
+            raise Fail("L3_needs_--jumpbox_<ssh_alias>")
+        kv, addrs, jbtime = ssh_check(a)
+        ep, jump = ssh_endpoint(a)
+        jb.update(check=kv, time=jbtime, endpoint=ep, proxyjump=jump)
+        if ep:
+            addrs.append(ep.split(":")[0])
+        jb["addrs"] = sorted(set(addrs), key=lambda x: ipaddress.ip_address(x))
+        if not jb["addrs"]:
+            raise Fail("jumpbox_reported_no_addresses")
+        with open(jb_file, "w") as fh:
+            fh.write("".join(x + "\n" for x in jb["addrs"]))
+    elif os.path.exists(jb_file):
+        os.unlink(jb_file)
+    f["jumpbox_addrs"] = len(jb["addrs"])
+
+    # The competition model, through the generator (and so through roe-lint).
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+        with open("/proc/sys/net/ipv4/ip_forward") as fw:
+            json.dump({"ip_forward": int(fw.read().strip()), "version": "preflight"}, tf)
+        prior = tf.name
+    try:
+        roe = gen.import_roe_lint(os.path.abspath(a.roe_lint))
+        m = gen.build_model(H.model_args(profile=a.profile, site=a.site, prior=prior,
+                                         jumpbox_addrs=jb_file if mode == "L3" else None,
+                                         route_oracle=a.route_oracle), roe)
+    except gen.GenFail as e:
+        raise Fail("gen:%s" % e)
+    finally:
+        os.unlink(prior)
+
+    # Mode detection from the laptop's own routes.
+    via = {}
+    for net in m["allow"]:
+        host = str(net.network_address if net.num_addresses == 1 else next(net.hosts()))
+        via[str(net)] = gen.route_dev(host, oracle)
+    direct = [n for n, d in via.items() if d and d not in (inet_if, tun_if, "lo")]
+    detected = "DIRECT" if direct else ("L3" if mode == "L3" else "none")
+    f["detected"] = detected
+    if mode == "DIRECT" and not direct:
+        raise Fail("mode_mismatch_site=DIRECT_detected=none:no_declared_target_routes_via_a_competition_interface")
+    if mode == "L3" and direct:
+        raise Fail("mode_mismatch_site=L3_detected=DIRECT:a_declared_target_routes_via_%s;"
+                   "plugged_in_means_DIRECT" % via[direct[0]])
+
+    # L3 readiness
+    if mode == "L3":
+        c = jb["check"]
+        if c.get("tools") != "ok" or c.get("wg_module") != "y":
+            f["l3"] = "no-tools"
+        elif c.get("sudo") in ("root", "nopasswd", "password"):
+            f["l3"] = "ok"
+        else:
+            f["l3"] = "not-permitted"
+    else:
+        f["l3"] = "n/a"
+    f["callbacks"] = "any"
+
+    # internet_routable_targets (FBB-R2-6)
+    glob = None
+    if a.global_oracle:
+        with open(a.global_oracle) as fh:
+            glob = [ipaddress.ip_network(x) for x in json.load(fh)]
+    irt = 0
+    for net in m["allow"]:
+        if glob is not None:
+            irt += any(net.subnet_of(g) or net.overlaps(g) for g in glob)
+        else:
+            irt += bool(net.is_global)
+    f["internet_routable_targets"] = irt
+
+    # infra_reach (P4-1)
+    ok = unprobed = 0
+    for addr, proto, port in m["infra"]:
+        if proto != "tcp":
+            unprobed += 1
+            continue
+        ok += tcp_probe(str(addr), port, a.probe_timeout)
+    f["infra_reach"] = "%d/%d" % (ok, len(m["infra"]))
+    f["infra_unprobed"] = unprobed
+
+    # L3 residue (N-6)
+    applied = os.path.exists(a.applied)
+    laptop_tun = H.link_exists(tun_if)
+    residue = 0
+    if mode == "L3":
+        residue = int(jb["check"].get("residue", "0") or 0)
+    if laptop_tun and not applied:
+        residue += 1
+    if applied and laptop_tun:
+        f["l3_state"] = "up"
+        residue = 0
+    else:
+        f["l3_state"] = "residue" if residue else "none"
+    f["l3_residue"] = residue
+
+    # clock (P4-6)
+    f["clock_source"] = "target"
+    f["jb_clock_skew_s"] = (int(time.time()) - jb["time"]) if jb["time"] is not None else "n/a"
+    f["out"] = a.out
+
+    facts = {"v": 1, "ts": int(time.time()), "site_sha256": H.sha256_file(a.site),
+             "profile_sha256": H.sha256_file(a.profile), "mode": mode, "detected": detected,
+             "jumpbox_addrs": jb["addrs"], "jb_endpoint": jb["endpoint"],
+             "jb_proxyjump": jb["proxyjump"], "l3": f["l3"], "callbacks": f["callbacks"],
+             "internet_routable_targets": irt, "infra_reach": [ok, len(m["infra"]), unprobed],
+             "l3_residue": residue, "l3_state": f["l3_state"], "clock_source": "target",
+             "jb_clock_skew_s": f["jb_clock_skew_s"], "jb_sudo": jb["check"].get("sudo"),
+             "jb_python": jb["check"].get("python")}
+    with open(os.path.join(a.out, "preflight.json"), "w") as fh:
+        fh.write(H.json_dump(facts))
+    if residue:
+        print("PREFLIGHT WARN l3_residue=%d: a tunnel or state from an earlier run remains; "
+              "run the jumpbox teardown line, then preflight again" % residue)
+    if jb["proxyjump"]:
+        print("PREFLIGHT WARN jumpbox reached through ProxyJump: the WireGuard endpoint may "
+              "differ; pass --endpoint <address> if so (live check at s5)")
+    if mode == "L3" and f["l3"] != "ok":
+        out_line("FAIL", f, "l3_%s" % f["l3"])
+        return 1
+    out_line("PASS", f)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

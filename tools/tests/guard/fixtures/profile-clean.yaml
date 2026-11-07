@@ -1,0 +1,25 @@
+# Synthetic guard-suite profile. NOT an engagement profile; authorizes nothing.
+# Built from scratch for tools/tests/guard/. RFC 5737 documentation range only.
+#   192.0.2.0/26    team range A   (derived floor: .0 .1 .63)
+#   192.0.2.64/26   team range B   (derived floor: .64 .65 .127)
+#   192.0.2.70      enumerated off-limits
+#   192.0.2.80      declared out of scope
+engagement:
+  name: "guard suite fixture"
+  type: competition
+authorization:
+  authorizing_party: "synthetic test fixture"
+  authorization_method: "fixture for guard tests; authorizes nothing"
+scope:
+  target_ranges:
+    - 192.0.2.0/26
+    - 192.0.2.64/26
+  out_of_scope:
+    - "192.0.2.80 organizer scoring host"
+  roe_constraints:
+    forbid_wildcard_targets: true
+    off_limits_addresses:
+      - 192.0.2.70
+    off_limits_host_roles:
+      network_gateway: true
+      broadcast: true

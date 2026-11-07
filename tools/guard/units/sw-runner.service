@@ -1,0 +1,32 @@
+# Swarnam runner (C4). Capabilities pinned (addendum A1.5 as cured by Shielding
+# AF1): effective, permitted, ambient AND bounding set = SETUID, SETGID only;
+# the exec set is built in the grandchild by `sw-ns.py exec-join`, never here.
+# Delegate + DelegateSubgroup: the runner lives in the leaf `rn` (its exact sink
+# writer row), request cgroups are created beside it under `req`, so no request
+# can ever share the runner's leaf (S-FIB-5) and every exec process is in the
+# subtree from birth (A1.2). MemorySwapMax=0 on the unit and on `req`, so a
+# memory hog is OOM-killed and its END says oom_kill instead of swapping (P4-5).
+[Unit]
+Description=Swarnam runner
+After=sw-sinkd.service sw-ns.service
+Requires=sw-ns.service
+
+[Service]
+Type=simple
+User=swrun
+Group=swrun
+SupplementaryGroups=swlog
+Delegate=pids memory
+DelegateSubgroup=rn
+ExecStartPre=+/usr/bin/python3 -I @GUARD@/sw-guard cgroup-prep
+ExecStart=/usr/bin/python3 -I @GUARD@/sw-runner.py --config /run/swarnam/runner.json
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+AmbientCapabilities=CAP_SETUID CAP_SETGID
+NoNewPrivileges=yes
+SecureBits=noroot noroot-locked
+MemorySwapMax=0
+OOMScoreAdjust=-950
+ProtectHome=yes
+Restart=on-failure
+RestartSec=1
+KillMode=control-group

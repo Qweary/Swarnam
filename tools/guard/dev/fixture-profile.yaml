@@ -1,0 +1,23 @@
+# Synthetic test profile, built from scratch. Documentation ranges only.
+engagement:
+  type: competition
+  name: synthetic-fixture
+scope:
+  target_ranges:
+    - 198.51.100.0/24
+    - 203.0.113.0/24
+  out_of_scope:
+    - 203.0.113.60
+  roe_constraints:
+    off_limits_addresses:
+      - 203.0.113.50
+    recon_only_ranges: []
+    off_limits_host_roles:
+      network_gateway: true
+      broadcast: true
+    forbid_wildcard_targets: true
+    no_resource_consumption: true
+    no_file_deletion: true
+authorization:
+  authorizing_party: synthetic-organizer
+  authorization_method: synthetic-test

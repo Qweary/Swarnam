@@ -235,6 +235,24 @@ HEADER_GRAMMAR = {
 
 
 _HDR_END_EXACT = ev_build.HEADER_END_LINE.encode("ascii")
+_HDR_END_RUNNER = ev_build.HEADER_END_LINE_RUNNER.encode("ascii")
+
+
+def is_runner_record(rec):
+    """A record written through the runner (s4e2 C10) carries `hdr`; its `out` is
+    then stdout only. The record's class, never the file text, picks the header form."""
+    return isinstance(rec, dict) and "hdr" in rec
+
+
+def evidence_out(rec):
+    """The record's header-bearing out/ citation: `hdr` for a runner record, else
+    `out` (local mode and every older record, unchanged)."""
+    return (rec.get("hdr") if is_runner_record(rec) else rec.get("out")) or {}
+
+
+def header_end(runner):
+    """The one end-of-header line the writer emits for this record class."""
+    return _HDR_END_RUNNER if runner else _HDR_END_EXACT
 
 
 def header_value_ok(k, v):
@@ -243,7 +261,7 @@ def header_value_ok(k, v):
     return g is not None and g.fullmatch(v) is not None
 
 
-def outward_header(header):
+def outward_header(header, runner=False):
     """the ev header as it may leave the laptop, rendered line by
     line from HEADER_GRAMMAR (same line count, so attest line numbers still
     hold). The fixed first and last lines are kept; `cmd` is re-rendered
@@ -254,7 +272,7 @@ def outward_header(header):
     out = []
     seen_cmd = False
     for line in header.split(b"\n"):
-        if line == b"" or line == _HDR_FIRST or line == _HDR_END_EXACT:
+        if line == b"" or line == _HDR_FIRST or line == header_end(runner):
             out.append(line)
             continue
         if line.startswith(HEADER_END):
@@ -281,13 +299,13 @@ def outward_header(header):
     return b"\n".join(out) if seen_cmd else None
 
 
-def outward_verbatim(data):
+def outward_verbatim(data, runner=False):
     """The bundle copy of a non-secret out/ file: outward header + the raw
     output unchanged. None if the file has no well-formed header."""
     sp = split_out(data)
     if sp is None:
         return None
-    hdr = outward_header(sp[1])
+    hdr = outward_header(sp[1], runner)
     return None if hdr is None else hdr + sp[3]
 
 
@@ -303,7 +321,7 @@ def outward_command(data):
     return ev_build.render_outward(cmd) if isinstance(cmd, str) else None
 
 
-def mask_output(data):
+def mask_output(data, runner=False):
     """Deterministic masked derivative of an out/ file (pack writes it, the
     gate recomputes it). The ev header is kept in its outward form (command
     re-rendered from the allowlist); every output token not in
@@ -312,7 +330,7 @@ def mask_output(data):
     if sp is None:
         return None
     _, header, _, raw = sp
-    header = outward_header(header)
+    header = outward_header(header, runner)
     if header is None:
         return None
     out = [header, MASK_NOTE]
@@ -400,6 +418,39 @@ class Consumer(object):
             return None, "sha256 mismatch (file changed since it was recorded)"
         return data, None
 
+    def cited(self, rec):
+        """(citation, bytes, why) for the record's header-bearing out/ file, the
+        bytes only when every hash holds. Local/older record: `out` through file(),
+        unchanged. Runner record: `hdr` through file(), AND its `out` (the stdout
+        sw-verify joins to the runner's END digest) through file(), AND the hdr raw
+        section byte-identical to that stdout, AND the hdr end line exactly the
+        runner form. Any one failing: no bytes (fail closed)."""
+        if not is_runner_record(rec):
+            out = rec.get("out") or {}
+            if not out.get("path"):
+                return out, None, "no out/ file"
+            data, why = self.file(out["path"], out.get("sha256"))
+            return out, data, why
+        hdr, sout = rec.get("hdr") or {}, rec.get("out") or {}
+        if not hdr.get("path"):
+            return hdr, None, "no out/ file"
+        data, why = self.file(hdr["path"], hdr.get("sha256"))
+        if data is None:
+            return hdr, None, why
+        if not sout.get("path"):
+            return hdr, None, ("runner record cites no stdout file (stdout incomplete); to recover, re-run "
+                               "the action through ev, cite the request's stored segments with ev --cite, or "
+                               "unbind this action from the finding")
+        sdata, swhy = self.file(sout["path"], sout.get("sha256"))
+        if sdata is None:
+            return hdr, None, "stdout file: %s" % swhy
+        sp = split_out(data)
+        if sp is None or sp[3] != sdata:
+            return hdr, None, "header file output differs from the runner stdout file"
+        if sp[1].split(b"\n")[-2:-1] != [_HDR_END_RUNNER]:
+            return hdr, None, "header end line is not the runner form"
+        return hdr, data, None
+
     # -- parser re-derivation --------------------------------------
 
     def rederive(self, rec, data):
@@ -471,7 +522,7 @@ class Consumer(object):
             return "3 ref result is %r; an attest raises unknown only" % rec.get("result")
         if derived_fail:
             return "3 the ref's parser re-derives fail; an attest never overrides a parsed fail"
-        out = rec.get("out") or {}
+        out = evidence_out(rec)
         basis = a.get("basis") or {}
         if basis.get("out") != out.get("path"):
             return "4 basis.out is not the ref's out.path"
@@ -539,8 +590,7 @@ class Consumer(object):
             q["why"] = "team unresolved"
             return q
         q["team"] = team
-        out = rec.get("out") or {}
-        data, fwhy = (None, "no out/ file") if not out.get("path") else self.file(out["path"], out.get("sha256"))
+        out, data, fwhy = self.cited(rec)
         if out.get("path") and data is None:
             self.problems.append(("rehash", "%s cites %s: %s" % (eid, clean(out["path"], 80), fwhy)))
         result = rec.get("result")
@@ -918,7 +968,7 @@ class Gate(object):
             # rule 8: rendered text
             if img.get("render") is True or img.get("render_of") is not None:
                 src, _ = self.c.led.resolve(img.get("render_of")) if isinstance(img.get("render_of"), str) else (None, None)
-                if not (src and src.get("kind") == "action" and (src.get("out") or {}).get("path")):
+                if not (src and src.get("kind") == "action" and evidence_out(src).get("path")):
                     self.reject("8", "capture %s is a text render with no out/ source; upload the .txt" % eid)
                 else:
                     self.warn("capture %s is a text render; the .txt is the evidence" % eid)
@@ -1107,33 +1157,31 @@ class Gate(object):
         accept = {}     # action event_id -> digests that carry its out/ file outward
         # the masked derivative is the default for every class; a verbatim copy is
         # allowed only for an out/ file whose action record the operator flagged in the bind.
-        flagged = {(a.get("out") or {}).get("path"): a.get("event_id") for a in self.actions
-                   if a.get("event_id") in self.verbatim and (a.get("out") or {}).get("path")}
-        actions_ids = {a.get("event_id") for a in self.actions if (a.get("out") or {}).get("path")}
+        flagged = {evidence_out(a).get("path"): a.get("event_id") for a in self.actions
+                   if a.get("event_id") in self.verbatim and evidence_out(a).get("path")}
+        actions_ids = {a.get("event_id") for a in self.actions if evidence_out(a).get("path")}
         for vid in sorted(self.verbatim - actions_ids):
             self.reject("bind", "verbatim flag names %s, which is not a bound action with an out/ file"
                         % clean(vid, 40))
         for a in self.actions:
-            out = a.get("out") or {}
-            if not out.get("path"):
+            out, data, _ = self.c.cited(a)
+            if not out.get("path") or data is None:
                 continue
-            data, _ = self.c.file(out["path"], out.get("sha256"))
-            if data is None:
-                continue
+            runner = is_runner_record(a)
             sp = split_out(data)
             masked_hdr = sp is not None and sp[2].get("cmd_masked") == "true"
             if out.get("cmd_masked") is not True or not masked_hdr:
                 forbidden[_sha(data)] = "an out/ file whose header is cmd_masked:false"
                 continue
             acc = set()
-            md = mask_output(data)
+            md = mask_output(data, runner)
             if md is not None:
                 expected[_sha(md)] = ("masked out/", a)
                 acc.add(_sha(md))
             # output over the scan cap was never fully scanned; treat it as secret
             secret = (out.get("contains_secrets") is not False or out.get("truncated") is True
                       or a.get("action_class") in ev_build.FORCE_SECRETS)
-            ov = outward_verbatim(data)
+            ov = outward_verbatim(data, runner)
             if secret:
                 forbidden[_sha(data)] = "a verbatim copy of contains_secrets output (mask it)"
                 if ov is not None:

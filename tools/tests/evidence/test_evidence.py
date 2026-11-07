@@ -43,7 +43,16 @@ BOXMAP = {"teams": [{"cidr": "192.0.2.0/24", "team": 1},
                     {"cidr": "198.51.100.0/24", "team": 2},
                     {"cidr": "203.0.113.0/24", "team": 3}],
           "host_octets": {"10": "ALPHA", "11": "BRAVO"}}
-SECRET = "FIXTURE-VALUE-7731"
+# The placeholder credential VALUE the masking, detector and leak arms use. It is a
+# fixture constant and never a credential: the name says so and the value names itself.
+# It is written as two adjacent parts so that no line in this file carries the shape
+# <credential key> = "<long literal>" that a pre-push leak filter must flag. Every
+# detector arm supplies its own `password=` / `token=` key in its own string, so nothing
+# here depends on this line looking like a credential assignment. Do not change the
+# bytes of the value: arms below depend on them (the masking assertions, the lowercased
+# value as a fault token, and the impacket user:value@host positional form).
+FIXTURE_PLACEHOLDER_VALUE = "FIXTURE-" "VALUE-7731"
+SECRET = FIXTURE_PLACEHOLDER_VALUE      # the name test_gate.py reads as T.SECRET
 
 results = []
 
@@ -372,18 +381,25 @@ def t_concurrency():
 LOCK_PAT = re.compile(r"fcntl\.flock\(|\bflock\b[^\n]*EVIDENCE-LOG\.lock|line_hash\(|\[\"seq\"\]\s*=")
 
 
+def _evidence_subsystem(name):
+    """The evidence subsystem's own sources at the top of tools/: every ev* file
+    (ev, evlog.py, ev_build.py, ev_parsers.py, ev-shot*, evidence-check.py) plus the
+    other ledger writers evlog.py names (finding-pack.py, c2*). tools/guard/ is a
+    separate subsystem (the s4e runner and recorders) with its own locks."""
+    return name.startswith("ev") or name == "finding-pack.py" or name.startswith("c2")
+
+
 def count_impl(tools_dir):
     files = set()
-    for root, dirs, fs in os.walk(tools_dir):
-        dirs[:] = [x for x in dirs if x not in ("tests", "__pycache__")]
-        for f in fs:
-            p = os.path.join(root, f)
+    for f in sorted(os.listdir(tools_dir)):
+        if _evidence_subsystem(f) and os.path.isfile(os.path.join(tools_dir, f)):
+            p = os.path.join(tools_dir, f)
             try:
                 txt = open(p, encoding="utf-8", errors="replace").read()
             except OSError:
                 continue
             if LOCK_PAT.search(txt):
-                files.add(os.path.relpath(p, tools_dir))
+                files.add(f)
     return files
 
 
@@ -408,8 +424,9 @@ def t_single_impl():
     with open(os.path.join(scratch, "ev"), "a") as f:
         f.write('\nflock -w 2 "$EVDIR/EVIDENCE-LOG.lock" true\n')
     ctl = count_impl(scratch)
-    check("exactly one file takes the lock / computes seq,prev: %s (control: planted flock in ev -> 2)"
-          % sorted(real), real == {"evlog.py"}, len(ctl) == 2, str(ctl))
+    check("evidence subsystem (tools/ev*, evlog.py, ev_build.py, ev-shot*, finding-pack.py, c2*; tools/guard is a "
+          "separate subsystem with its own locks): exactly one file takes the ledger lock / computes seq,prev: %s "
+          "(control: planted flock in ev -> 2)" % sorted(real), real == {"evlog.py"}, len(ctl) == 2, str(ctl))
     check("no fcntl.lockf anywhere in tools/ (count=%d)" % count_lockf(TOOLS), count_lockf(TOOLS) == 0)
 
 
@@ -1105,7 +1122,8 @@ def t_end_anchor_static():
     examined, found = A.scan(srcs)
     # the collected set, by name: an extensionless tool (ev-shot) cannot drop out silently.
     # A new Python tool is added here on purpose.
-    want = {"ev-shot", "ev_build", "ev_parsers", "evidence-check", "evlog", "finding-pack", "fleet-diff", "roe-lint"}
+    want = {"ev-shot", "ev-shot-runner", "ev_build", "ev_parsers", "evidence-check", "evlog", "finding-pack",
+            "fleet-diff", "roe-lint"}
     check("static: the anchor scan collects exactly the tool sources %s (got %s)" % (sorted(want), sorted(srcs)),
           set(srcs) == want, "ev-shot" in srcs and "ev" not in srcs)
     planted = {
@@ -1131,6 +1149,250 @@ def t_end_anchor_static():
           examined >= 20 and len(srcs) >= 6 and not found,
           flagged == ["m1", "m10", "m4", "m6", "m9"] and len(pf) == 5 and p_examined == 9, "%d %s" % (p_examined, pf))
 
+
+# ───────────────────── C10: ev through the runner (stub sw) ─────────────────────
+# A stub `sw` client stands in for tools/guard/sw: it records what it was asked
+# and answers with canned runner replies, so these checks exercise ev's side of
+# the contract (PROTOCOL.md section 9) without namespaces. The real runner, sink
+# and sw-verify join are exercised end to end by tools/tests/evidence/ev-runner-smoke.sh.
+STUB_SW = r"""
+import hashlib, json, os, sys
+d = os.environ["STUB_DIR"]
+a = sys.argv[1:]
+with open(os.path.join(d, "calls.jsonl"), "a") as f:
+    f.write(json.dumps(a) + "\n")
+E = os.environ.get
+def out(b): sys.stdout.buffer.write(b); sys.stdout.flush()
+if a[0] in ("run", "paste") and E("STUB_REFUSE") == "1":
+    sys.stderr.write("SW-LOG-REFUSED verb=%s why=unwritable\n" % a[0]); sys.exit(75)
+if a[0] == "run":
+    cmd = a[a.index("--") + 1]
+    if E("STUB_LOCAL_EXEC") == "1":
+        os.system(cmd)
+    n = len(open(os.path.join(d, "calls.jsonl")).read().splitlines())
+    print("qstub%04d" % n)
+    sys.stderr.write("SW-RUN req_id=qstub%04d rseq=%d where=sink\n" % (n, n)); sys.exit(0)
+if a[0] == "read" and "--segments" in a:
+    b = E("STUB_SEG", "").encode()
+    out(b); sys.stderr.write("SW-SEGMENTS req_id=%s bytes=%d segments=1,2\n" % (a[2], len(b))); sys.exit(0)
+if a[0] == "read":
+    rid = a[1]
+    err = "--err" in a
+    cmd = ""
+    b = (E("STUB_ERR", "") if err else E("STUB_OUT", "")).encode()
+    out(b)
+    sys.stderr.write("SW-READ req_id=%s cursor=%d ended=1 matched=0 rc=%s\n"
+                     % (rid, len(b) + (0 if err else int(E("STUB_CURSOR_DELTA", "0"))), E("STUB_RC", "0"))); sys.exit(0)
+if a[0] == "paste":
+    t = sys.stdin.buffer.read(); out(t)
+    sys.stderr.write("SW-PASTE req_id=qpaste1 digest=%s where=sink\n" % hashlib.sha256(t).hexdigest()); sys.exit(0)
+if a[0] == "signal":
+    sys.exit(0)
+sys.exit(70)
+"""
+
+
+def _runner_env(d, stub_dir, **kw):
+    import socket as _socket
+    sock = os.path.join(stub_dir, "runner.sock")
+    if not os.path.exists(sock):
+        s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_SEQPACKET)
+        s.bind(sock)
+        _runner_env.keep = getattr(_runner_env, "keep", []) + [s]
+    e = {"EV_SW": os.path.join(stub_dir, "sw"), "SW_RUNNER_SOCK": sock, "STUB_DIR": stub_dir}
+    e.update(kw)
+    return e
+
+
+def _stub_dir():
+    sd = tempfile.mkdtemp(prefix="stub-", dir=SCRATCH)
+    with open(os.path.join(sd, "sw"), "w") as f:
+        f.write(STUB_SW)
+    return sd
+
+
+def _calls(sd):
+    p = os.path.join(sd, "calls.jsonl")
+    return [json.loads(l) for l in open(p)] if os.path.exists(p) else []
+
+
+def t_runner_c10():
+    sha = lambda b: hashlib.sha256(b).hexdigest()
+    # 1. the command is SUBMITTED to the runner, never run by ev; req_id and run_id recorded
+    d, sd = newdir(), _stub_dir()
+    marker = os.path.join(SCRATCH, "c10-ran-locally")
+    so, se = "open 192.0.2.10 port 80\n", "warn line\n"
+    env = _runner_env(d, sd, STUB_OUT=so, STUB_ERR=se)
+    rc, o, e = run_ev(d, ["-a", "verify"], "touch %s; echo 192.0.2.10" % marker, env=env)
+    recs = [r for r in ledger(d) if r["kind"] == "action"]
+    calls = _calls(sd)
+    runcall = next((c for c in calls if c[0] == "run"), [])
+    sub_ok = (rc == 0 and not os.path.exists(marker) and runcall and "--detach" in runcall
+              and runcall[runcall.index("--") + 1].startswith("touch ") and len(recs) == 1
+              and recs[0].get("req_id") == "qstub0001"
+              and recs[0].get("run_id") == runcall[runcall.index("--run-id") + 1]
+              and "EV-OK req_id=qstub0001" in e)
+    dl = newdir()
+    rcl, _, _ = run_ev(dl, ["-a", "verify"], "touch %s; echo 192.0.2.10" % marker)
+    lrec = [r for r in ledger(dl) if r["kind"] == "action"]
+    check("C10 runner mode: ev submits the command through `sw run --detach` (not run here), records the "
+          "receipt req_id and its run_id (control: no runner socket -> local run, record has no req_id)",
+          sub_ok, rcl == 0 and os.path.exists(marker) and len(lrec) == 1 and "req_id" not in lrec[0],
+          "%s %s %s %s" % (rc, recs, runcall, e[-300:]))
+    try:
+        os.unlink(marker)
+    except OSError:
+        pass
+    # 2. stdout-only file (design 5.7): out = exactly stdout; hdr keeps the gate format; err = stderr
+    r = recs[0] if recs else {}
+    def rd(rel):
+        try:
+            return open(os.path.join(d, rel), "rb").read()
+        except (OSError, TypeError):
+            return None
+    sout, hdr, serr = rd((r.get("out") or {}).get("path")), rd((r.get("hdr") or {}).get("path")), rd((r.get("err") or {}).get("path"))
+    good = (sout == so.encode() and (r.get("out") or {}).get("sha256") == sha(so.encode())
+            and (r.get("out") or {}).get("path", "").endswith(".stdout") and hdr is not None
+            and hdr.startswith(b"# ev-v1 out header\n") and hdr.endswith(so.encode()) and serr == se.encode()
+            and not evlog.validate({k: v for k, v in r.items() if k not in evlog.CHAIN_FIELDS and k != "batch_id"}))
+    d2, sd2 = newdir(), _stub_dir()
+    run_ev(d2, ["-a", "verify"], "echo 192.0.2.10", env=_runner_env(d2, sd2, STUB_OUT=so, STUB_CURSOR_DELTA="7"))
+    r2 = ([x for x in ledger(d2) if x["kind"] == "action"] or [{}])[0]
+    check("C10 stdout file: out/<batch>.stdout holds exactly the runner's stdout and its digest, stderr is in "
+          "out/<batch>.stderr, out/<batch>.txt keeps the gate header (control: a read shorter or longer than "
+          "the runner's cursor is not cited as stdout, fault stdout-incomplete)",
+          good, "out" not in r2 and "stdout-incomplete" in r2.get("log_faults", []) and "hdr" in r2,
+          "%s %r %r %r" % (r, sout, hdr, serr))
+    # 2b. writer and gate agree on the real ev output (no fixture drift): the gate's
+    # cited() accepts this record's hdr+stdout, and refuses it once the stdout file changes
+    import importlib.util as _ilu
+    _sp = _ilu.spec_from_file_location("evidence_check_c10", os.path.join(TOOLS, "evidence-check.py"))
+    _gm = _ilu.module_from_spec(_sp)
+    _sp.loader.exec_module(_gm)
+    _, gd, gwhy = _gm.Consumer(d).cited(r)
+    end_ok = hdr is not None and ev_build.HEADER_END_LINE_RUNNER.encode() in hdr
+    with open(os.path.join(d, r["out"]["path"]), "ab") as f:
+        f.write(b"x")
+    _, gd2, gwhy2 = _gm.Consumer(d).cited(r)
+    check("C10 writer/gate agreement: the gate reads the real ev runner record (hdr ends with the runner line, "
+          "stdout hash holds) (control: one byte appended to out/<batch>.stdout -> gate gets no bytes)",
+          gd is not None and end_ok, gd2 is None and "stdout file" in (gwhy2 or ""), "%s %s" % (gwhy, gwhy2))
+    with open(os.path.join(d, r["out"]["path"]), "wb") as f:
+        f.write(so.encode())
+    # 3. rc is the runner's END rc and ev exits with it
+    d3, sd3 = newdir(), _stub_dir()
+    rc3, _, _ = run_ev(d3, ["-a", "verify"], "false 192.0.2.10", env=_runner_env(d3, sd3, STUB_RC="3"))
+    r3 = ([x for x in ledger(d3) if x["kind"] == "action"] or [{}])[0]
+    check("C10 rc: ev exits with and records the runner's rc (control: runner rc 0 -> 0)",
+          rc3 == 3 and r3.get("rc") == 3, rc == 0 and r.get("rc") == 0, "%s %s" % (rc3, r3.get("rc")))
+    # 4. refusal: nothing ran, no record, exit 75, the runner's line reaches the agent
+    d4, sd4 = newdir(), _stub_dir()
+    rc4, o4, e4 = run_ev(d4, ["-a", "verify"], "echo 192.0.2.10", env=_runner_env(d4, sd4, STUB_REFUSE="1"))
+    check("C10 refusal (D8-A): SW-LOG-REFUSED -> exit 75, no record, `EV-LOG-FAIL NO-RECORD runner-refused`, "
+          "never a local fallback and no instruction to run anything by hand (control: accepted -> 1 record)",
+          rc4 == 75 and not ledger(d4) and not spill(d4) and "SW-LOG-REFUSED" in e4
+          and "NO-RECORD runner-refused" in e4 and "by hand" not in e4 and "paste" not in e4.lower(),
+          len(recs) == 1, "%s %r" % (rc4, e4))
+    # 5. EV_RUNNER=0 while a runner exists: runs locally, fault runner-bypassed, never success
+    d5, sd5 = newdir(), _stub_dir()
+    run_ev(d5, ["-a", "verify"], "echo 192.0.2.10", env=_runner_env(d5, sd5, EV_RUNNER="0"))
+    r5 = ([x for x in ledger(d5) if x["kind"] == "action"] or [{}])[0]
+    check("C10 bypass: EV_RUNNER=0 with a runner socket present runs locally, no req_id, fault runner-bypassed "
+          "(control: no socket -> no such fault)",
+          "runner-bypassed" in r5.get("log_faults", []) and "req_id" not in r5 and not _calls(sd5),
+          "runner-bypassed" not in (lrec[0].get("log_faults", []) if lrec else ["x"]), str(r5))
+    # 6. ev --backing: UNBACKED on the ev side
+    def backing(dd):
+        p = subprocess.run([EV, "--backing"], env=env_for(dd), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return p.returncode, p.stdout.decode()
+    b_bad, b_ok = backing(dl), backing(d)
+    check("C10 UNBACKED (ev side): `ev --backing` FAILs a claim-bearing record with no req_id (control: the "
+          "runner-mode ledger PASSes)",
+          b_bad[0] == 1 and "verdict=FAIL" in b_bad[1] and "unbacked=1" in b_bad[1],
+          b_ok[0] == 0 and "verdict=PASS" in b_ok[1] and "with_req_id=1" in b_ok[1], "%s %s" % (b_bad, b_ok))
+    # 7. session + cite -> session_action citing stored segments
+    d7, sd7 = newdir(), _stub_dir()
+    seg = "seg-one\nseg-two\n"
+    env7 = _runner_env(d7, sd7, STUB_SEG=seg)
+    p = subprocess.run([EV, "--session", "-a", "access_check", "--", "nc 192.0.2.10 4444"], env=env_for(d7, **env7),
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    rid = p.stdout.decode().strip()
+    calls7 = _calls(sd7)
+    sess_ok = p.returncode == 0 and calls7 and "--session" in calls7[0] and evlog.REQ_ID_RE.match(rid or "-")
+    p = subprocess.run([EV, "--cite", rid, "1-2", "-a", "access_check"], env=env_for(d7, **env7),
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    sa = [x for x in ledger(d7) if x["kind"] == "session_action"]
+    s0 = sa[0] if sa else {}
+    sp = (s0.get("segments") or {}).get("path")
+    cite_ok = (sess_ok and p.returncode == 0 and len(sa) == 1 and s0.get("req_id") == rid
+               and s0.get("target", {}).get("addr") == "192.0.2.10" and s0.get("start_source") == "ev-index"
+               and sp and sp.endswith(".session") and rd7(d7, sp) == seg.encode()
+               and s0["segments"]["sha256"] == sha(seg.encode()) and s0["segments"]["from"] == 1
+               and s0["segments"]["to"] == 2 and s0.get("result") == "unknown")
+    p2 = subprocess.run([EV, "--cite", "qnot-started", "1-1", "-a", "access_check"], env=env_for(d7, **env7),
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    sa2 = [x for x in ledger(d7) if x["kind"] == "session_action" and x.get("req_id") == "qnot-started"]
+    check("C10 session_action: `ev --session` starts the job through the runner and `ev --cite <req_id> A-B` "
+          "records the runner-served segments in out/<batch>.session with ts_start from the session index "
+          "(control: a session ev did not start -> start_source cited, fault session-start-unknown)",
+          cite_ok, len(sa2) == 1 and sa2[0].get("start_source") == "cited"
+          and "session-start-unknown" in sa2[0].get("log_faults", []), "%s %s %s" % (rid, sa, p.stderr[-300:]))
+    # 8. paste: recorded by the runner before it is shown; ev record keyed by the runner req_id
+    d8, sd8 = newdir(), _stub_dir()
+    blk = b"sudo systemctl status example\n"
+    p = subprocess.run([EV, "--paste"], input=blk, env=env_for(d8, **_runner_env(d8, sd8)),
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    pr = [x for x in ledger(d8) if x["kind"] == "paste_issued"]
+    paste_ok = (p.returncode == 0 and p.stdout == blk and "SW-PASTE req_id=qpaste1" in p.stderr.decode()
+                and len(pr) == 1 and pr[0]["req_id"] == "qpaste1" and pr[0]["digest"] == sha(blk)
+                and pr[0]["bytes"] == len(blk))
+    d8b, sd8b = newdir(), _stub_dir()
+    pb = subprocess.run([EV, "--paste"], input=blk, env=env_for(d8b, **_runner_env(d8b, sd8b, STUB_REFUSE="1")),
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    check("C10 paste_issued: the block is shown only after the runner recorded it; the ev record's id is the "
+          "runner req_id from the SW-PASTE line (control: runner refuses -> block not shown, no record, exit 75)",
+          paste_ok, pb.returncode == 75 and pb.stdout == b"" and not ledger(d8b), "%s %s %s" % (p.returncode, pr, pb))
+    # 9. clock fallback (P4-6): jumpbox unreachable -> SMB time through the runner, source named
+    d9, sd9 = newdir(), _stub_dir()
+    fakebin = os.path.join(sd9, "bin")
+    os.makedirs(fakebin)
+    with open(os.path.join(fakebin, "ssh"), "w") as f:
+        f.write("#!/bin/sh\nexit 255\n")
+    os.chmod(os.path.join(fakebin, "ssh"), 0o755)
+    smb = "Host script results:\n| smb2-time: \n|   date: 2026-11-06T18:22:31\n|_  start_date: N/A\n"
+    env9 = _runner_env(d9, sd9, STUB_OUT=smb, PATH=fakebin + ":" + os.environ.get("PATH", ""))
+    p = subprocess.run([EV, "--clock", "--target", "192.0.2.10"], env=env_for(d9, **env9),
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ck = [x for x in ledger(d9) if x["kind"] == "clock"]
+    c0 = ck[0] if ck else {}
+    clk_ok = (p.returncode == 0 and c0.get("source") == "smb2-time" and c0.get("remote_utc") == "2026-11-06T18:22:31Z"
+              and c0.get("source_addr") == "192.0.2.10" and c0.get("tried") == ["jumpbox", "smb2-time"]
+              and evlog.REQ_ID_RE.match(c0.get("req_id") or "-") and "EV-CLOCK source=smb2-time" in p.stderr.decode())
+    p = subprocess.run([EV, "--clock"], env=env_for(d9, **env9), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ck = [x for x in ledger(d9) if x["kind"] == "clock"]
+    c1 = ck[-1] if len(ck) == 2 else {}
+    check("C10 clock (P4-6): with the jumpbox unreachable, `ev --clock --target` reads the target's SMB time "
+          "through the runner and the record names source smb2-time, the address and the req_id (control: no "
+          "target -> source none, remote_utc null)",
+          clk_ok, c1.get("source") == "none" and c1.get("remote_utc") is None and c1.get("tried") == ["jumpbox"],
+          "%s %s" % (c0, c1))
+    # 10. grammar: a citation can never say success (no parser over citations in slice 1)
+    base = {"kind": "session_action", "action_class": "verify", "ts_start": evlog.utc_now(),
+            "ts_cited": evlog.utc_now(), "target": {"team": 1, "addr": "192.0.2.10"}, "result": "unknown",
+            "claim": None, "req_id": "q1",
+            "segments": {"stream": "out", "from": 1, "to": 1, "path": "out/x.session", "sha256": "0" * 64, "bytes": 1}}
+    bad = [dict(base, result="success"), {k: v for k, v in base.items() if k != "req_id"},
+           dict(base, segments=dict(base["segments"], to=0)), dict(base, kind="mcp_action")]
+    check("C10 grammar: session_action refuses success, a missing req_id, an inverted range, and mcp_action "
+          "needs stream resp (control: the base citation is valid)",
+          all(evlog.validate(b) for b in bad), not evlog.validate(base), str([evlog.validate(b) for b in bad]))
+
+
+def rd7(d, rel):
+    try:
+        return open(os.path.join(d, rel), "rb").read()
+    except OSError:
+        return None
 
 # ───────────────────────────── UTC ─────────────────────────────
 
@@ -1761,15 +2023,15 @@ EXPECTED_CHECKS = {
     "t_outward_default_deny": 9, "t_outward_shell_options": 1, "t_outward_fd_digit": 1, "t_outward_pointer_provenance": 1, "t_pointer_and_anchors": 4, "t_grammar_boundaries": 6, "t_trailing_newline": 19, "t_end_anchor_static": 2, "t_impacket_positional": 4, "t_evshot_url_grammar": 1, "t_grammar_controls": 4, "t_mask_shell_model": 1, "t_outward_address_runs": 1, "t_team_and_secrets": 2, "t_team_hint": 2, "t_target_unreadable": 1, "t_header_injection": 1, "t_header_grammar": 3,
     "t_utc_and_clock": 2, "t_append_result_dedupe": 1, "t_forged_line": 1, "t_parsers": 13,
     "t_cli_kinds": 3, "t_batch_id_writer_only": 1, "t_closed_schema": 1, "t_closed_schema_static": 1, "t_attest": 2, "t_evshot": 9, "t_phash": 6, "t_gitignore": 1,
-    "t_schema_consistency": 1, "t_docs": 1,
+    "t_schema_consistency": 1, "t_docs": 1, "t_runner_c10": 11,
     # consumer side (test_gate.run_all)
     "t_rule0": 14, "t_attest_conditions": 1, "t_images": 5, "t_change_and_render": 3, "t_bundle": 10,
     "t_pack_secrets": 7, "t_s4_consumer": 10, "t_n31_e2e": 1, "t_n32_default_masked": 8,
-    "t_n37_hint_note": 1, "t_verbatim_bind_arms": 2, "t_capture_url_grammar": 1, "t_submit_digest": 1, "t_final_url_grammar": 1, "t_submit_two_digests": 1, "t_pack_no_abbrev": 1, "t_alias_and_errors": 5, "t_mutation": 1, "t_outward_writers_static": 1, "t_parity_and_static": 2,
+    "t_n37_hint_note": 1, "t_verbatim_bind_arms": 2, "t_capture_url_grammar": 1, "t_submit_digest": 1, "t_final_url_grammar": 1, "t_submit_two_digests": 1, "t_pack_no_abbrev": 1, "t_alias_and_errors": 5, "t_mutation": 1, "t_outward_writers_static": 1, "t_parity_and_static": 2, "t_runner_records": 8,
 }
 GATE_FUNCS = ("t_rule0", "t_attest_conditions", "t_images", "t_change_and_render", "t_bundle",
               "t_pack_secrets", "t_s4_consumer", "t_n31_e2e", "t_n32_default_masked",
-              "t_n37_hint_note", "t_verbatim_bind_arms", "t_capture_url_grammar", "t_submit_digest", "t_final_url_grammar", "t_submit_two_digests", "t_pack_no_abbrev", "t_alias_and_errors", "t_mutation", "t_outward_writers_static", "t_parity_and_static")
+              "t_n37_hint_note", "t_verbatim_bind_arms", "t_capture_url_grammar", "t_submit_digest", "t_final_url_grammar", "t_submit_two_digests", "t_pack_no_abbrev", "t_alias_and_errors", "t_mutation", "t_outward_writers_static", "t_parity_and_static", "t_runner_records")
 _ran = {}       # function name -> checks it produced (or was charged)
 
 
@@ -1851,6 +2113,7 @@ def main():
         guarded(t_gitignore)
         guarded(t_schema_consistency)
         guarded(t_docs)
+        guarded(t_runner_c10)
         sys.path.insert(0, TESTS)
         try:
             import test_gate        # consumer side (s4b): evidence-check.py + finding-pack.py

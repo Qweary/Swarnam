@@ -13,7 +13,7 @@ When the operator invokes /attack-plan with a target, generate a complete attack
 
 Read coordination/RECON-FINDINGS.md for all available data on the target: open ports, service versions, OS fingerprint, identified vulnerabilities. Read coordination/TARGET-STATUS.md for current access state (is this a new target, or are we trying to regain access?). Read coordination/BURNED-TECHNIQUES.md for techniques that have already been detected on this target or similar targets.
 
-If no recon data exists for the target, recommend running /scan-range against it first, but also suggest a quick inline scan that the operator can run immediately.
+If no recon data exists for the target, recommend running /scan-range against it first, but also suggest a quick inline scan that can be submitted through the runner immediately.
 
 ### Step 2: Classify the Target
 
@@ -80,7 +80,7 @@ reconstructed from memory after a twelve-hour event, which is to say not at all.
 
 ### Step 6: Present the Plan
 
-Present the complete attack plan to the operator in a clear, actionable format. The operator should be able to work through it top to bottom, executing commands and moving to the next option when one fails.
+Present the complete attack plan to the operator in a clear, actionable format. The operator should be able to work through it top to bottom, approving commands and moving to the next option when one fails. Every command is in its runner form (`sw run -- ...`, `sw sessions start --name <label> -- ...` for long or interactive tools and C2 clients, or `tools/ev -a <class> -- "..."` for a scored action) with its `ROE-LINT:` verdict beside it. No step asks the operator to run a command by hand so that its output can be captured.
 
 Log the attack plan to coordination/DECISION-LOG.md with the rationale for the prioritization.
 

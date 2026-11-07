@@ -143,14 +143,14 @@ def stage_files(c, actions, captures, verbatim=frozenset()):
     every other out/ file gets the masked derivative."""
     files, names = [], set()
     done_paths = set()
-    flagged_paths = {(a.get("out") or {}).get("path") for a in actions if a.get("event_id") in verbatim}
+    flagged_paths = {gate.evidence_out(a).get("path") for a in actions if a.get("event_id") in verbatim}
     for a in actions:
-        out = a.get("out") or {}
+        out, data, why = c.cited(a)
         path = out.get("path")
+        runner = gate.is_runner_record(a)
         if not path or path in done_paths:
             continue
         done_paths.add(path)
-        data, why = c.file(path, out.get("sha256"))
         if data is None:
             raise Refused("%s (cited by %s): %s" % (gate.clean(path, 80), a.get("event_id"), why))
         sp = gate.split_out(data)
@@ -164,7 +164,7 @@ def stage_files(c, actions, captures, verbatim=frozenset()):
         # output over the scan cap (truncated) is treated as secret.
         secret = False
         for b in [a] + actions:
-            bo = b.get("out") or {}
+            bo = gate.evidence_out(b)
             if bo.get("path") == path and (bo.get("contains_secrets") is not False
                                            or bo.get("truncated") is True
                                            or b.get("action_class") in gate.ev_build.FORCE_SECRETS):
@@ -174,14 +174,14 @@ def stage_files(c, actions, captures, verbatim=frozenset()):
                           "truncated or a forced class); it can only be bundled masked" % gate.clean(path, 80))
         if path not in flagged_paths:
             name = base[:-4] + ".masked.txt" if base.endswith(".txt") else base + ".masked.txt"
-            md = gate.mask_output(data)
+            md = gate.mask_output(data, runner)
             if md is None:
                 raise Refused("%s: header command cannot be rendered for outward use" % gate.clean(path, 80))
             files.append((name, md, "masked derivative of %s (%s)"
                           % (path, "contains_secrets" if secret else "default; no --verbatim flag")))
         else:
             # the header command is re-rendered from the allowlist; output is verbatim
-            ov = gate.outward_verbatim(data)
+            ov = gate.outward_verbatim(data, runner)
             if ov is None:
                 raise Refused("%s: header command cannot be rendered for outward use" % gate.clean(path, 80))
             files.append((base, ov, "VERBATIM output of %s by operator --verbatim flag (header command "
@@ -237,11 +237,11 @@ def notes_text(c, F, claims, teams, actions, files):
     lines.append("Steps taken (credential arguments appear as <CRED:...> pointers, never values):")
     seen = set()
     for a in sorted(actions, key=lambda r: r.get("seq") or 0):
-        path = (a.get("out") or {}).get("path")
+        _, data, _ = c.cited(a)
+        path = gate.evidence_out(a).get("path")
         if not path or path in seen:
             continue
         seen.add(path)
-        data, _ = c.file(path, (a.get("out") or {}).get("sha256"))
         sp = gate.split_out(data)
         if sp is None:
             continue
@@ -347,7 +347,7 @@ def pack(args):
     verbatim = set()
     for ref in (_ids(args.verbatim) if args.verbatim else []):
         r, where = c.led.resolve(ref)
-        if r is None or where != "ledger" or r not in actions or not (r.get("out") or {}).get("path"):
+        if r is None or where != "ledger" or r not in actions or not gate.evidence_out(r).get("path"):
             raise Refused("--verbatim %s is not a bound action record with an out/ file" % gate.clean(ref, 40))
         verbatim.add(r["event_id"])
     files = stage_files(c, actions, captures, frozenset(verbatim))

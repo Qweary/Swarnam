@@ -1,0 +1,18 @@
+# Synthetic guard-suite profile with one descriptive out_of_scope entry that
+# holds no address, so the exclusion cannot be enforced: unenforced=1, FAIL.
+engagement:
+  name: "guard suite fixture (unenforced exclusion)"
+  type: competition
+authorization:
+  authorizing_party: "synthetic test fixture"
+  authorization_method: "fixture for guard tests; authorizes nothing"
+scope:
+  target_ranges:
+    - 192.0.2.0/26
+    - 192.0.2.64/26
+  out_of_scope:
+    - "192.0.2.80 organizer scoring host"
+    - "the organizers' badge printer"
+  roe_constraints:
+    off_limits_addresses:
+      - 192.0.2.70

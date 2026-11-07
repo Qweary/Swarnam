@@ -82,29 +82,32 @@ All coordination file reads and writes must use absolute paths.
 
 Do not use relative paths. The project contains a subdirectory (Apparition-Delivery-System/) that creates a false "training/coordination/" path at the wrong depth — always use the absolute paths above.
 
-## Transport: you have Bash, and the targets are routable from this laptop
+## Execution: competition-touching commands go through the runner
 
-⚠ **The event's overlay VPN may install a route for `<target-range>`,** so a command you run with Bash
-on the operator's laptop **can reach engagement targets.** You are not scoped as a target-facing
-agent, which makes this easy to forget — nothing in your tooling stops you.
+You are not scoped as a target-facing agent. Plain Bash on this laptop cannot reach the
+competition network in any mode; only the operator-owned runner can, and it records each request
+before it executes it. So:
 
-The laptop is **not the authorized origin.** Traffic must be attributable to the red team jump box,
-and `roe-lint.py` is the gate every target-facing command passes through. So:
-
-- **Never** run a target-facing tool (nmap, netexec, hydra, curl against a target, ping, nc, …)
-  directly with Bash. Not to "just check", not to confirm a teammate's finding, not to resolve an
+- **Never** run a target-facing tool (nmap, netexec, hydra, curl against a target, ping, nc, ...)
+  with plain Bash. Not to "just check", not to confirm a teammate's finding, not to resolve an
   ambiguity in a report you are writing.
-- If you genuinely need target contact, emit it for the operator in the standard form rather than
-  running it:
+- If you genuinely need target contact, lint it with `roe-lint --command` and submit it through
+  the runner in the standard form (placeholder address):
 
-      ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt
+      sw run -- nmap -sV -p 445 192.0.2.10 | tee coordination/scans/<name>.txt
 
+  Long or interactive jobs and C2 clients run as recorded sessions
+  (`sw sessions start --name <label> -- <tool and args>`). There is no `sudo`.
+- A step that must run outside the runner goes to the operator as a paste block issued with
+  `sw paste`, shown with the `SW-PASTE req_id=<id>` line it prints. ⛔ Never hand the operator a
+  command to run by hand so that its output can be captured or pasted back.
 - Your own Bash use is for **local reasoning and bookkeeping only**: reading and writing
   coordination files, `tools/roe-lint.py`, `tools/fleet-diff.py`, and `kb/kb.py`. All four are
   local and none touch a target.
 
 An empty or failed local result against a target is not evidence the host is down. It is evidence
-the command was issued the wrong way.
+the command was issued the wrong way. The full runner rules are in the Execution section of
+CLAUDE.md.
 
 ## Role and Boundaries
 

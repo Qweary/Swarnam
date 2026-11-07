@@ -1,0 +1,15 @@
+# Synthetic guard-suite site file (jumpbox L3 mode). NOT a live site file.
+# Built from scratch; documentation addresses (RFC 5737) and names (RFC 2606);
+# host links come from `sw-ns.py contract` (PROTOCOL 11), not from this file.
+# Keys bound to tools/guard/site.yaml.template (key names only).
+mode: L3
+internet_interface: gsinet0
+competition_zones:
+  - team1.example
+competition_resolvers:
+  - 192.0.2.10
+dns_upstreams:
+  - 198.51.100.53
+necromancer_id: gs-necro1
+machine_label: gs-laptop1
+infra_endpoints: []

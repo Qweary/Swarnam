@@ -1258,6 +1258,166 @@ def t_outward_writers_static():
        planted == {"planted_note"}, str((pr, gr)))
 
 
+
+# ─────────────── runner records (s4e2 C10): hdr carries the header, out is stdout ───────────────
+def mk_runner(d, output, team=1, addr=A1, claim="root_access", action_class="access_check", parser=None,
+              result="unknown", lines=None, end_line=None, hdr_raw=None, rc=0, drop_out=False, out_sha=None,
+              **extra):
+    """A runner-mode action record exactly as ev_build.commit(mode=runner) writes it:
+    out/<b>.txt = header (runner end line) + stdout -> `hdr`; out/<b>.stdout -> `out`;
+    out/<b>.stderr -> `err`. end_line / hdr_raw build deliberately inconsistent fixtures."""
+    cmd = "nxc smb %s -u fixture-user -p <CRED:h:0a1b2c3d>" % addr
+    raw = output.encode()
+    now = evlog.utc_now()
+    meta = {"ts_start": now, "ts_end": now, "operator": "fixture-op", "agent": "manual",
+            "action_class": action_class, "target_desc": ["t%d" % team], "interrupted": False,
+            "rc": rc, "parser": parser, "cmd_masked": True, "cmd_text": cmd, "faults": [], "runner": True}
+    rec = {"kind": "action", "action_class": action_class, "ts_start": now, "ts_end": now,
+           "operator": "fixture-op", "agent": "manual",
+           "target": {"team": team, "host": "ALPHA", "ip_ref": "t%d.10" % team, "addr": addr, "service": None},
+           "result": result, "indicator": None, "claim": claim, "rc": rc, "cmd_ref": "ev",
+           "cmd_hmac": None, "parser": parser, "req_id": "qfixture0001", "run_id": "fixture-run-1", "_lines": lines}
+    rec.update(extra)
+
+    def finalize(assign, recs):
+        hdr = ev_build._header(assign, meta)
+        if end_line is not None:
+            hdr = hdr.replace(ev_build.HEADER_END_LINE_RUNNER.encode(), end_line.encode())
+        hl = hdr.count(b"\n")
+        data = hdr + (raw if hdr_raw is None else hdr_raw.encode())
+        b = assign["batch_id"]
+        dfd = evlog.open_evdir(d, create=False)
+        try:
+            ofd = evlog.open_subdir(dfd, "out", create=True)
+            try:
+                for n, x in (("%s.txt" % b, data), ("%s.stdout" % b, raw), ("%s.stderr" % b, b"")):
+                    evlog.create_new_file(ofd, n, x)
+            finally:
+                os.close(ofd)
+        finally:
+            os.close(dfd)
+        ls = sl = None
+        if recs[0].get("_lines"):
+            a, z = map(int, recs[0]["_lines"].split("-"))
+            ls, sl = "%d-%d" % (a + hl, z + hl), "%d-%d" % (a, z)
+        common = {"excerpt_hmac": None, "contains_secrets": False, "cmd_masked": True, "truncated": False}
+        patch = {"hdr": dict(common, path="out/%s.txt" % b, sha256=hashlib.sha256(data).hexdigest(),
+                             bytes=len(data), lines=ls),
+                 "out": dict(common, path="out/%s.stdout" % b, sha256=hashlib.sha256(raw).hexdigest(),
+                             bytes=len(raw), lines=sl),
+                 "err": {"path": "out/%s.stderr" % b, "sha256": hashlib.sha256(b"").hexdigest(), "bytes": 0}}
+        if out_sha is not None:          # recorded digest wrong, file bytes untouched
+            patch["out"]["sha256"] = out_sha
+        if drop_out:                     # the writer's stdout-incomplete shape: hdr, no out
+            del patch["out"]
+        return [patch]
+
+    res = evlog.append([rec], evdir=d, batch=True, finalize=finalize)
+    assert res.status == "ledger", res
+    return T.ledger(d)[-1]
+
+
+def mk_runner_parsed(d, tpl, addr=A1, **kw):
+    out = tpl % (addr, addr)
+    pr = ev_parsers.run(ev_parsers.get("nxc-auth@1"), ["nxc", "smb", addr, "-u", "fixture-user", "-p", "x"],
+                        {addr}, out.encode(), 0, [], "root_access").get(addr)
+    return mk_runner(d, out, addr=addr, parser="nxc-auth@1", result=pr["result"], lines=pr["lines"],
+                     indicator=pr["indicator"], **kw)
+
+
+def _attest_on(d, ref_rec, rel, lines):
+    """An attest whose basis excerpt is read from `rel` (hdr or the stdout file)."""
+    key = evlog.load_key(d)
+    _, ex = evlog.read_out_lines(d, rel, lines)
+    rec = {"kind": "attest", "ref": ref_rec["event_id"], "result": "success", "claim": "root_access",
+           "operator": "fixture-op", "via": "tty", "ts": evlog.utc_now(),
+           "basis": {"out": rel, "lines": lines, "excerpt_hmac": evlog.keyed_digest(key, ex)}}
+    assert evlog.append([rec], evdir=d).status == "ledger"
+
+
+def _append_byte(d, rel):
+    with open(os.path.join(d, rel), "ab") as f:
+        f.write(b"x")
+
+
+def t_runner_records():
+    VG, VP = vtools()
+    # 1. parser success on a runner record is confirmed through hdr; a tampered stdout file is not
+    p = T.newdir()
+    pa = mk_runner_parsed(p, NXC_OK)
+    rp = pack(p, "F01", ["root_access"], [pa["event_id"]], path=VP)
+    t = T.newdir()
+    ta = mk_runner_parsed(t, NXC_OK)
+    _append_byte(t, ta["out"]["path"])
+    manual_pack(t, "F01", ["root_access"], [1], [ta["event_id"]])
+    rt = gate(t, path=VG)
+    ck("runner record: parser success confirmed from hdr, stdout hash held (gate PASS, parser-confirmed) "
+       "(control: one byte appended to out/<b>.stdout -> REJECT, never PASS)",
+       pa["result"] == "success" and passed(rp) and "parser-confirmed (nxc-auth@1)" in rp[1],
+       rejected(rt) and not passed(rt), rp[1] + rt[1])
+    # 2. hdr raw must be byte-identical to the stdout file, even with both hashes consistent
+    m = T.newdir()
+    ma = mk_runner_parsed(m, NXC_OK, hdr_raw=NXC_OK % (A1, A1) + "extra line\n")
+    manual_pack(m, "F01", ["root_access"], [1], [ma["event_id"]])
+    rm = gate(m, path=VG)
+    ck("runner record whose hdr output differs from its stdout file (both hashes consistent) -> REJECT "
+       "(control: identical -> PASS)", rejected(rm) and "differs from the runner stdout" in rm[1], passed(rp), rm[1])
+    # 3. end line: exactly the runner form for a runner record
+    e = T.newdir()
+    ea = mk_runner_parsed(e, NXC_OK, end_line=ev_build.HEADER_END_LINE)
+    manual_pack(e, "F01", ["root_access"], [1], [ea["event_id"]])
+    re_ = gate(e, path=VG)
+    ck("runner record whose hdr ends with the legacy stdout+stderr line -> REJECT (control: runner line -> PASS)",
+       rejected(re_) and "not the runner form" in re_[1], passed(rp), re_[1])
+    g = _load_gate()
+    hdr_l = b"# ev-v1 out header\n# cmd: \"x\"\n" + ev_build.HEADER_END_LINE.encode() + b"\n"
+    hdr_r = b"# ev-v1 out header\n# cmd: \"x\"\n" + ev_build.HEADER_END_LINE_RUNNER.encode() + b"\n"
+    keep = lambda h, runner: g.outward_header(h, runner).split(b"\n")[-2]
+    ck("outward header keeps exactly the end line of the record's class: legacy keeps legacy, runner keeps "
+       "runner (control: the other class's line is masked in each)",
+       keep(hdr_l, False) == ev_build.HEADER_END_LINE.encode() and keep(hdr_r, True) == ev_build.HEADER_END_LINE_RUNNER.encode(),
+       keep(hdr_r, False) == b"# <MASKED>" and keep(hdr_l, True) == b"# <MASKED>")
+    # 3b. F-R4-7: hdr present and out absent (stdout incomplete) never qualifies
+    o = T.newdir()
+    oa = mk_runner_parsed(o, NXC_OK, drop_out=True)
+    manual_pack(o, "F01", ["root_access"], [1], [oa["event_id"]])
+    ro = gate(o, path=VG)
+    ck("runner record with hdr and no out (stdout incomplete) -> REJECT, and the message names the recovery "
+       "(control: the same record with out -> PASS)",
+       "out" not in oa and rejected(ro) and "stdout incomplete" in ro[1] and "ev --cite" in ro[1],
+       passed(rp), ro[1])
+    # 3c. F-R4-7: out's recorded sha256 is checked, not just its bytes against hdr
+    h = T.newdir()
+    ha = mk_runner_parsed(h, NXC_OK, out_sha="0" * 64)
+    manual_pack(h, "F01", ["root_access"], [1], [ha["event_id"]])
+    rh = gate(h, path=VG)
+    ck("runner record whose out file equals the hdr output but whose recorded out.sha256 is wrong -> REJECT "
+       "(control: correct sha -> PASS)", rejected(rh) and "stdout file" in rh[1], passed(rp), rh[1])
+    # 4. finding-pack bundles a runner record (attested via hdr); refuses one with a tampered stdout
+    b = T.newdir()
+    ba = mk_runner(b, "line1\nline2\n")
+    _attest_on(b, ba, ba["hdr"]["path"], "18-18")
+    rb = pack(b, "F01", ["root_access"], [ba["event_id"]])
+    bundled = sorted(os.listdir(os.path.join(b, "bundles", "F01"))) if os.path.isdir(os.path.join(b, "bundles", "F01")) else []
+    x = T.newdir()
+    xa = mk_runner(x, "line1\nline2\n")
+    _attest_on(x, xa, xa["hdr"]["path"], "18-18")
+    _append_byte(x, xa["out"]["path"])
+    rx = pack(x, "F01", ["root_access"], [xa["event_id"]])
+    ck("finding-pack bundles a runner record (masked hdr .txt, gate PASS) "
+       "(control: tampered out/<b>.stdout -> the record no longer qualifies, pack refuses, no bundle)",
+       passed(rb) and any(n.endswith(".masked.txt") for n in bundled),
+       rx[0] != 0 and not passed(rx) and "FINDING-PACK: REFUSED" in rx[1]
+       and not os.path.isdir(os.path.join(x, "bundles", "F01")), rb[1] + rx[1] + str(bundled))
+    # 5. an attest on a runner record cites hdr; citing the stdout file is refused
+    w = T.newdir()
+    wa = mk_runner(w, "line1\nline2\n")
+    _attest_on(w, wa, wa["out"]["path"], "1-1")
+    rw = pack(w, "F01", ["root_access"], [wa["event_id"]], teams="1")
+    ck("attest on a runner record whose basis cites out/<b>.stdout instead of hdr -> REJECT "
+       "(control: basis on hdr -> PASS)", rejected(rw, "basis.out is not the ref's out.path") or
+       (rw[0] != 0 and not passed(rw)), passed(rb), rw[1])
+
 def run_all(test_module, guarded=None):
     global T
     T = test_module
@@ -1282,3 +1442,4 @@ def run_all(test_module, guarded=None):
     g(t_mutation)
     g(t_outward_writers_static)
     g(t_parity_and_static)
+    g(t_runner_records)

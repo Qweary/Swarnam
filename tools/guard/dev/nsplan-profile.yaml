@@ -1,0 +1,18 @@
+# Synthetic profile matching dev/ns-smoke.sh's fixture plan. Documentation ranges only.
+engagement:
+  type: competition
+  name: ns-plan-fixture
+scope:
+  target_ranges:
+    - 192.0.2.10/32
+    - 192.0.2.53/32
+  roe_constraints:
+    off_limits_addresses:
+      - 192.0.2.20
+    recon_only_ranges: []
+    forbid_wildcard_targets: true
+    no_resource_consumption: true
+    no_file_deletion: true
+authorization:
+  authorizing_party: synthetic-organizer
+  authorization_method: synthetic-test

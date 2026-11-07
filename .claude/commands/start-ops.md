@@ -9,60 +9,37 @@ description: "Initialize an engagement operations session. Verifies MCP connecti
 
 When the operator invokes /start-ops, execute the following initialization sequence.
 
-### Step 1: Verify MCP Connectivity (HARD GATE)
+### Step 1: Verify MCP Connectivity (through the relay)
 
-CRITICAL: This step is a hard gate. Do NOT proceed to any subsequent step or dispatch any agent until MCP connectivity is confirmed.
+The kali MCP server runs inside the exec namespace as a recorded runner session, and
+`.mcp.json` points at the recording relay, so every MCP call is recorded. Check it by calling
+`mcp__kali-server__server_health`.
 
-Verify that mcp-kali-server is reachable by calling `mcp__kali-server__server_health`. If the tool is available and returns a healthy status, proceed to Step 2.
+- Healthy: record Tier 1.
+  ```bash
+  echo "MCP_TIER=1" >> /tmp/session-vars.txt
+  echo "[OK] MCP available through the relay: agents may use Tier 1"
+  ```
+- Available to the orchestrator only: record Tier 2 (subagents emit ORCHESTRATOR-EXECUTE blocks).
+  ```bash
+  echo "MCP_TIER=2" >> /tmp/session-vars.txt
+  ```
+- Not answering: record Tier 3 and continue. Tier 3 means **through the runner** (`sw run`), not
+  commands for the operator to type, so no capability is lost.
+  ```bash
+  echo "MCP_TIER=3" >> /tmp/session-vars.txt
+  echo "[WARN] MCP not answering: agents use Tier 3 (sw run through the runner)"
+  ```
+  Tell the operator the relay did not answer; it is started by `sw-launch`, which is the
+  operator's step.
 
-If `mcp__kali-server__server_health` fails, is unavailable, or the mcp__kali-server tools are not present in the active toolset:
-
-1. HALT all further initialization.
-2. Display this message to the operator:
-
-```
-[HARD STOP] MCP server (kali-server-mcp) is not available.
-Agents dispatched as subagents will NOT have access to MCP tools (nmap, hydra, etc.).
-Please start the MCP server before continuing:
-  sudo systemctl enable --now kali-server-mcp
-Then confirm it answered, and re-run /start-ops:
-  curl -s -o /dev/null -w "health=%{http_code}\n" http://127.0.0.1:5000/health   # expect 200
-```
-
-3. Do NOT proceed to Step 2 or dispatch any agents. Wait for the operator to confirm MCP is running, then restart the /start-ops sequence from this step.
-
-Once MCP connectivity is confirmed, record the result for subagent awareness:
-
-```bash
-echo "MCP_TIER=1" >> /tmp/session-vars.txt
-echo "[OK] MCP available — agents will use Tier 1 (direct MCP access)"
-```
-
-If MCP verification fails but the operator chooses to proceed anyway (e.g., MCP will only be used by the orchestrator, not subagents), record the degraded state:
+Inventory the tools inside exec, where they will actually run (no target, so no lint):
 
 ```bash
-echo "MCP_TIER=2" >> /tmp/session-vars.txt
-echo "[WARN] MCP available to orchestrator only — subagents will use Tier 2 (ORCHESTRATOR-EXECUTE blocks)"
+sw run -- 'for t in nmap netexec hydra sqlmap msfconsole impacket-secretsdump evil-winrm smbclient ldapsearch snmpwalk hashcat john gobuster faketime; do command -v $t >/dev/null 2>&1 && echo "[OK] $t" || echo "[MISSING] $t"; done'; echo "rc=$?"
 ```
 
-If no MCP is available at all:
-
-```bash
-echo "MCP_TIER=3" >> /tmp/session-vars.txt
-echo "[WARN] No MCP access — all agents will use Tier 3 (MANUAL-EXECUTE blocks for operator)"
-```
-
-Inform the operator: "In Tier 2 mode, subagents will output ORCHESTRATOR-EXECUTE blocks that you or I will need to run via MCP. In Tier 3 mode, all tool commands will be prefixed with MANUAL-EXECUTE for you to run in a terminal."
-
-Also verify direct tool availability on the jumpbox by checking for critical binaries:
-
-```bash
-for tool in nmap netexec hydra sqlmap msfconsole impacket-secretsdump evil-winrm smbclient ldapsearch snmpwalk hashcat john gobuster; do
-    which $tool 2>/dev/null && echo "[OK] $tool" || echo "[MISSING] $tool"
-done
-```
-
-Report any missing tools so the operator can install them before operations begin.
+Report any MISSING tool so the operator can install it before operations begin.
 
 ### Step 1.5: Validate Engagement Profile
 
@@ -111,7 +88,7 @@ not receive is not a result.
 
 #### Step 1.5b: Arm the per-command gate for the session
 
-Record that agents must lint every target-facing command before handing it to the operator:
+Record that agents must lint every target-facing command before submitting it to the runner:
 
 ```bash
 echo "ROE_LINT=tools/roe-lint.py" >> /tmp/session-vars.txt
@@ -124,9 +101,9 @@ python3 tools/roe-lint.py --command '<the exact command>'; echo "rc=$?"
 ```
 
 and pastes the `ROE-LINT:` verdict line into the plan beside the command. `0` PASS, `1` DENY
-(scope or derived-floor violation), `2` FAIL (profile unfit, or the target cannot be verified —
-a hostname or an `-iL` file). **On anything but 0 the command does not go to the operator as
-written.**
+(scope or derived-floor violation), `2` FAIL (profile unfit, or the target cannot be verified:
+a hostname or an `-iL` file). **On anything but 0 the command is not submitted as written.** The
+gate reads through `sw run`, `sw sessions start` and `tools/ev`, so lint the exact line you submit.
 
 The deny floor is **derived from `scope.target_ranges` at run time**, not read from a list: with
 `off_limits_host_roles.network_gateway: true` it covers the `.1` of every declared prefix, plus
@@ -135,31 +112,49 @@ each prefix's network and broadcast address, plus loopback, link-local (includin
 keeps covering those when the ranges change, and without anyone naming them** — which is the
 whole point, because an enumerated list can only exclude what somebody thought to write down.
 
-### Step 1.75: Establish jump box transport
+### Step 1.75: Runner status (replaces the jump box transport check)
 
-Swarnam runs on the operator's laptop. **Engagement targets are reachable only from the red team
-jump box.** Every target-facing tool must therefore execute on the jump box, not here. Commands
-run locally — including every `mcp__kali-server__*` call — cannot see the targets at all and will
-return nothing useful.
+Every competition-touching command goes through the operator-owned runner (`sw run`,
+`sw sessions`, `sw put` / `sw fetch`), which records it and executes it in the exec namespace.
+Print the runner's status line and show it to the operator verbatim:
 
-1. Confirm the transport: `ssh -o BatchMode=yes jumpbox 'echo TRANSPORT_OK; hostname'; echo "rc=$?"`
-   The SSH **alias** `jumpbox` must be configured in `~/.ssh/config`. ⛔ Never use a raw IP as the
-   SSH destination: `roe-lint.py` cannot distinguish an SSH destination from a scan target and will
-   DENY the command.
-2. Inventory the jump box and record the result in DECISION-LOG.md:
-   `ssh jumpbox 'for t in nmap netexec hydra impacket-secretsdump evil-winrm smbclient ldapsearch gobuster sqlmap; do printf "%-24s " $t; command -v $t >/dev/null 2>&1 && echo OK || echo MISSING; done'`
-   A MISSING tool means every recommendation depending on it must be delivered as a paste block.
-3. Push the credential wordlists, which live on the laptop:
-   `scp /usr/share/wordlists/wrccdc/*.txt jumpbox:/tmp/` then move them into
-   `/usr/share/wordlists/wrccdc/` on the jump box.
-4. If the transport does not come up, **declare paste mode** in the session brief: agents emit
-   command blocks, the operator runs them on the jump box console and pastes results back. This is
-   a supported mode, not a failure — Swarnam's operating model already has the operator executing.
+```bash
+sw status; echo "rc=$?"
+```
 
-**Transport form for every target-facing command:**
-`ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`
-⛔ Never pass `-oA` to a remote command — it writes to the jump box's disk where this session
-cannot read it. Use stdout, or `-oX -` when the output will be parsed.
+It prints one line:
+`SW-STATUS mode=<m> callback=<addr|none> raw=<y|n> udp=<y|n> icmp=<y|n> inbound=<...> scan_reliable=<y|n> log=<ok|spooling|degraded> tracer=<...> mcp=<...> internet_routable_targets=<n> ...`
+
+Read it this way:
+- **Runner unreachable** (`sw` exits non-zero and prints `runner unreachable`): target work through
+  the swarm stops. Tell the operator the runner is not up (`sw-launch` is their step) and continue
+  only the local steps below.
+- **`mode=`** `DIRECT` (laptop on the competition network) or `L3` (jump box tunnel): both are
+  supported in this build; brief the operator on which one is live. `TCP-ONLY` (no jump box
+  system change) arrives in s4e3; until then tell the operator this mode is not built yet.
+- **`callback=`** is the address for every payload's `LHOST` (`$SW_CALLBACK_ADDR` inside exec).
+  `none` means no callback address is configured: tell the operator before any payload work.
+- **`scan_reliable=n`** (or `raw=n`, `udp=n`, `icmp=n`): say so in the brief; raw, UDP and ICMP
+  results are not trustworthy in that mode.
+- **`log=`** is the runner's write state, **never a verify verdict.** `ok` means records are being
+  written; it is not a PASS of anything. `spooling` or `degraded` means commands still run and
+  records are held; tell the operator. Only `sw-guard verify`, which the operator runs, gives a
+  verdict.
+- **`tracer=ABSENT` is expected in this build** (slice 1): the process recorder arrives in s4e3,
+  so the after-event verify is DEGRADED by design with
+  `degraded_by=tracer_absent,flowlog_absent,dnslog_absent`. State it once in the brief as expected.
+  Any other cause in a `degraded_by=` list is a real problem and is reported.
+- Any non-zero `spool`, `held`, `gap`, `ended_on_restart`, `limit_hits`, `bodies_dropped` or
+  `refused_unwritable`: report it to the operator.
+
+Create the exec workspace output directory once: `sw run -- mkdir -p scans; echo "rc=$?"`.
+
+**Command form for every target-facing command:**
+`sw run -- <tool and args> | tee coordination/scans/<name>.txt`, long or interactive jobs as
+`sw sessions start --name <label> -- <tool and args>`. Files a tool writes land in the exec
+workspace: `sw fetch scans/<file> -o coordination/scans/<file>`. There is no `sudo` for agents.
+A step only the operator can do is issued as a paste block through `sw paste`, shown with its
+`SW-PASTE req_id=` line; it is never a way to get output captured.
 
 ### Step 2: Create Required Directories and Infrastructure
 
@@ -234,7 +229,7 @@ schema before any target-facing action, and do not overwrite an existing ledger 
 
 ```bash
 tools/ev --init; echo "rc=$?"     # creates out/ img/ bundles/ (0700) and .hmac-key (0600) if absent
-tools/ev --clock; echo "rc=$?"    # one record of the jump box's UTC clock, so any skew is known
+tools/ev --clock; echo "rc=$?"    # one clock record through the runner; names its source (SMB target time read when the jump box is not reachable from exec)
 tools/ev --verify; echo "rc=$?"   # walks the chain; exit 1 names the first bad seq
 ```
 
@@ -246,25 +241,25 @@ action is recorded on top of a broken chain.
 
 ### Step 4: Prepare Listener Infrastructure
 
-Brief the operator on listener setup. They will need listeners ready before payloads are deployed. Recommend:
+Listeners run in exec as recorded runner sessions, on any port; the operator's own binds always
+win. Payloads call back to the `callback=` address from Step 1.75. Recommend:
 
 ```bash
-# Terminal 1: General-purpose netcat listener on a common callback port
-rlwrap nc -lvnp 4444
+# General-purpose listener on a common callback port
+sw sessions start --name lsn-4444 -- nc -lvnp 4444
 
-# Terminal 2: Metasploit multi/handler for multiple simultaneous sessions
-msfconsole -q -x "use exploit/multi/handler; set PAYLOAD windows/x64/meterpreter/reverse_tcp; set LHOST $(ip -4 addr show eth0 | grep -oP '(?<=inet\s)\d+(\.\d+){3}'); set LPORT 4445; set ExitOnSession false; exploit -j"
+# Metasploit multi/handler for multiple simultaneous sessions
+sw sessions start --name msf-handler -- 'msfconsole -q -x "use exploit/multi/handler; set PAYLOAD windows/x64/meterpreter/reverse_tcp; set LHOST $SW_CALLBACK_ADDR; set LPORT 4445; set ExitOnSession false; exploit -j"'
 
-# Terminal 3: Secondary netcat for Linux targets
-rlwrap nc -lvnp 4446
+# Secondary listener for Linux targets
+sw sessions start --name lsn-4446 -- nc -lvnp 4446
 ```
 
-Record the jumpbox IP address for use in payloads throughout the session:
+Interact with a listener through `sw sessions read <id>` and `sw sessions send <id>`. Record the
+callback address for the session:
 
 ```bash
-JUMPBOX_IP=$(ip -4 addr show eth0 | grep -oP '(?<=inet\s)\d+(\.\d+){3}')
-echo "[*] Jumpbox IP: $JUMPBOX_IP"
-echo "JUMPBOX_IP=$JUMPBOX_IP" > /tmp/session-vars.txt
+echo "CALLBACK_ADDR=<callback= value from sw status>" >> /tmp/session-vars.txt
 ```
 
 ### Step 5: Load or Initialize Target Ranges
@@ -289,7 +284,7 @@ Ask the operator for their name/initials and which target ranges they will be wo
 
 ### Step 9: Brief the Operator
 
-Produce a session startup brief that includes the current engagement phase (estimate based on time of day and any existing operational state), the jumpbox IP and listener port assignments, a summary of the current operational picture (targets owned, persistence active, techniques burned), recommended immediate priorities based on the target tier framework, a reminder of the /scan-range → /attack-plan → persistence workflow, and any issues requiring operator attention.
+Produce a session startup brief that includes the current engagement phase (estimate based on time of day and any existing operational state), the `SW-STATUS` line with the mode, the callback address and listener sessions, a summary of the current operational picture (targets owned, persistence active, techniques burned), recommended immediate priorities based on the target tier framework, a reminder of the /scan-range → /attack-plan → persistence workflow, and any issues requiring operator attention.
 
 ### Step 10: Log Session Start
 

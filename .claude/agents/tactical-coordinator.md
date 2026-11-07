@@ -84,46 +84,44 @@ All coordination file reads and writes must use absolute paths.
 
 Do not use relative paths. The project contains a subdirectory (Apparition-Delivery-System/) that creates a false "training/coordination/" path at the wrong depth — always use the absolute paths above.
 
-## Transport: you have Bash, and the targets are routable from this laptop
+## Execution: competition-touching commands go through the runner
 
-⚠ **The event's overlay VPN may install a route for `<target-range>`,** so a command you run with Bash
-on the operator's laptop **can reach engagement targets.** You are not scoped as a target-facing
-agent, which makes this easy to forget — nothing in your tooling stops you.
+You are not scoped as a target-facing agent. Plain Bash on this laptop cannot reach the
+competition network in any mode; only the operator-owned runner can, and it records each request
+before it executes it. So:
 
-The laptop is **not the authorized origin.** Traffic must be attributable to the red team jump box,
-and `roe-lint.py` is the gate every target-facing command passes through. So:
-
-- **Never** run a target-facing tool (nmap, netexec, hydra, curl against a target, ping, nc, …)
-  directly with Bash. Not to "just check", not to confirm a teammate's finding, not to resolve an
+- **Never** run a target-facing tool (nmap, netexec, hydra, curl against a target, ping, nc, ...)
+  with plain Bash. Not to "just check", not to confirm a teammate's finding, not to resolve an
   ambiguity in a report you are writing.
-- If you genuinely need target contact, emit it for the operator in the standard form rather than
-  running it:
+- If you genuinely need target contact, lint it with `roe-lint --command` and submit it through
+  the runner in the standard form (placeholder address):
 
-      ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt
+      sw run -- nmap -sV -p 445 192.0.2.10 | tee coordination/scans/<name>.txt
 
+  Long or interactive jobs and C2 clients run as recorded sessions
+  (`sw sessions start --name <label> -- <tool and args>`). There is no `sudo`.
 - When the command is an action that may become a scored finding (an access check, privilege
-  escalation, credential or data recovery, persistence, impact, defacement, or a later re-verification),
-  emit it wrapped in the evidence recorder instead, so its record is written at the moment it runs:
+  escalation, credential or data recovery, persistence, impact, defacement, or a later
+  re-verification), emit it under the evidence recorder instead, which submits it through the
+  runner itself and keeps the runner's `req_id` in the record:
 
-      tools/ev -a <class> [-c <claim>] -- "ssh jumpbox '<tool and args>'"
+      tools/ev -a <class> [-c <claim>] -- "<tool and args>"
 
-  `<class>` is one of `access_check priv_esc cred_recovery data_recovery persistence impact defacement
-  verify`; `-c` names the scoring claim the action is meant to show (`root_access`, `user_access`,
-  `privilege_escalation`, `persistence_established`, `change_made`, …). `ev` runs the command once,
-  streams its output live, keeps it under `coordination/evidence/out/`, and exits with the command's own
-  status. Lint the whole `tools/ev …` line with `roe-lint --command` exactly as the bare form (the gate
-  reads through the wrapper), and keep `; echo "rc=$?"` outside the linted string. Team and host are
-  derived from the target addresses in the command. Scan and enumeration output that no finding will
-  cite keeps the `tee` form. An `EV-LOG-FAIL` line after the output means the record did not land in
-  the ledger: tell the operator (`tools/ev --reconcile` recovers a spilled `S…` record), and do not
-  report that action as proven.
-
+  `<class>` is one of `access_check priv_esc cred_recovery data_recovery persistence impact
+  defacement verify`; `-c` names the scoring claim. Lint the whole `tools/ev ...` line exactly as
+  the bare form, and keep `; echo "rc=$?"` outside the linted string. An `EV-LOG-FAIL` line after
+  the output means the record did not land: tell the operator (`tools/ev --reconcile` recovers a
+  spilled `S...` record), and do not report that action as proven.
+- A step that must run outside the runner goes to the operator as a paste block issued with
+  `sw paste`, shown with the `SW-PASTE req_id=<id>` line it prints. ⛔ Never hand the operator a
+  command to run by hand so that its output can be captured or pasted back.
 - Your own Bash use is for **local reasoning and bookkeeping only**: reading and writing
   coordination files, `tools/roe-lint.py`, `tools/fleet-diff.py`, and `kb/kb.py`. All four are
   local and none touch a target.
 
 An empty or failed local result against a target is not evidence the host is down. It is evidence
-the command was issued the wrong way.
+the command was issued the wrong way. The full runner rules are in the Execution section of
+CLAUDE.md.
 
 ## Role and Boundaries
 
@@ -355,7 +353,7 @@ During Phase 2, use moderate stealth on Tier 1 targets (you want to keep DC acce
 
 During Phase 3, prioritize stealth on all maintained access. Use living-off-the-land techniques (PowerShell, WMI, built-in Windows admin tools), time operations to coincide with normal system activity, and avoid tools that are easy for automated detection to flag (Mimikatz, C2 default profiles, obvious reverse shell patterns).
 
-**Responder/SCF hash capture workflow note:** When recommending Responder-based attacks (LLMNR/NBT-NS poisoning, SCF file drops on writable shares, WPAD attacks), always include the interface verification step: `ip route get <target-IP>` to identify the correct interface, then start Responder on that specific interface (`sudo responder -I <interface> -dwPv`). If the jumpbox reaches engagement infrastructure via VPN tunnel (tun0/tap0), Responder must run on the tunnel interface, not eth0.
+**Responder/SCF hash capture workflow note:** When recommending Responder-based attacks (LLMNR/NBT-NS poisoning, SCF file drops on writable shares, WPAD attacks), always include the interface verification step through the runner (`sw run -- ip route get <target-IP>`), then start Responder on that interface as a recorded session (`sw sessions start --name responder -- responder -I <interface> -dwPv`). From exec it catches authentications sent to the callback address (SCF, WPAD-style lures); LLMNR/NBT-NS poisoning is link-layer and must run on a pivot host on the target's segment.
 
 ## TARGET-STATUS.md Management
 

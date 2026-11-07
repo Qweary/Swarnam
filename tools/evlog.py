@@ -79,7 +79,15 @@ DEFAULT_EVDIR = os.path.normpath(os.path.join(HERE, os.pardir, "coordination", "
 KINDS = frozenset([
     "action", "capture", "bind", "attest", "void", "clock", "observation",
     "c2_arm", "c2_intent", "c2_submit", "c2_inventory",
+    "session_action", "mcp_action", "paste_issued",
 ])
+# Kinds whose record cites a runner request and is joined to it by sw-verify
+# (tools/guard/PROTOCOL.md section 9). A claim-bearing record of these kinds
+# with no req_id, or with one the runner never recorded, is UNBACKED.
+RUNNER_CITED_KINDS = frozenset(["action", "session_action", "mcp_action"])
+# mcp_action: grammar registered (the kind is an open enum, addendum C item 5);
+# its writer is deferred to s4e3 (addendum D1 cut line), see tools/ev.
+RESERVED_WRITER_KINDS = frozenset(["mcp_action"])
 C2_KINDS = frozenset(["c2_arm", "c2_intent", "c2_submit", "c2_inventory"])
 ACTION_CLASSES = frozenset([
     "access_check", "priv_esc", "cred_recovery", "data_recovery",
@@ -119,6 +127,10 @@ PROV_ID_RE = re.compile(r"^S[0-9A-HJKMNP-TV-Z]{26}\Z")
 BATCH_ID_RE = re.compile(r"^B(\d{6,}-\d{8}T\d{6}Z|S[0-9A-HJKMNP-TV-Z]{26})\Z")
 FINDING_RE = re.compile(r"^F\d{2,3}\Z")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
+# The runner's receipt id (tools/guard/PROTOCOL.md section 3, swcommon.REQ_ID_RE).
+REQ_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+# ev's run id, carried to the runner START as run_id (design 5.7: one START per run_id).
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 LINES_RE = re.compile(r"^(\d+)-(\d+)\Z")
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -345,6 +357,9 @@ _is_team = lambda v: v is None or _is_int(v)
 _is_refs = lambda v: isinstance(v, list) and len(v) > 0 and all(is_ref_id(x) for x in v)
 _is_str_or_null = lambda v: v is None or isinstance(v, str)
 _is_hex_or_null = lambda v: v is None or (isinstance(v, str) and bool(HEX64_RE.match(v)))
+_is_hex = lambda v: isinstance(v, str) and bool(HEX64_RE.match(v))
+_is_req_id = lambda v: isinstance(v, str) and bool(REQ_ID_RE.match(v))
+_is_run_id = lambda v: isinstance(v, str) and bool(RUN_ID_RE.match(v))
 
 # Closed-schema grammars (every key of every kind has one; an undeclared key is invalid).
 LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}\Z")          # agent / operator / host / source labels
@@ -401,6 +416,27 @@ def _check_out(v):
     return isinstance(v, dict) and "path" in v and "sha256" in v and _closed(v, _OUT_KEYS)
 
 
+_OUT_PATH = lambda v: isinstance(v, str) and bool(re.match(r"^out/[^/\x00-\x1f\x7f]+\Z", v))
+# A plain byte file under out/ (runner mode: the stderr file).
+_FILE_KEYS = {"path": _OUT_PATH, "sha256": _is_hex_or_null, "bytes": _is_int}
+
+
+def _check_file(v):
+    return isinstance(v, dict) and "path" in v and "sha256" in v and _closed(v, _FILE_KEYS)
+
+
+# A citation of stored runner output segments (A6.3): segments from..to of one
+# stream of one request, fetched whole from the runner into `path`.
+_SEG_KEYS = {"stream": lambda v: v in ("out", "resp"), "from": lambda v: _is_int(v) and v >= 1,
+             "to": lambda v: _is_int(v) and v >= 1, "path": _OUT_PATH, "sha256": _is_hex,
+             "bytes": _is_int}
+
+
+def _check_segments(v):
+    return (isinstance(v, dict) and all(k in v for k in ("stream", "from", "to", "path", "sha256", "bytes"))
+            and _closed(v, _SEG_KEYS) and v["to"] >= v["from"])
+
+
 _C2_TASK_KEYS = {k: _is_text(256) for k in C2_TASK_FIELDS}
 
 
@@ -440,6 +476,9 @@ _KIND_KEYS = {
         "out": _check_out, "tags": _is_labels, "interrupted": _is_bool, "team_hint_conflict": _is_bool,
         "team_source": lambda v: v == "hint", "provenance": lambda v: v == "c2-implant-reported",
         "c2": _check_c2,
+        # runner mode (design 5.7, PROTOCOL 9): the receipt req_id, ev's run_id, the
+        # header file (gate/bundle format) and the stderr file. `out` is then stdout only.
+        "req_id": _is_req_id, "run_id": _is_run_id, "hdr": _check_out, "err": _check_file,
     },
     "capture": {"parent": lambda v: v is None or is_ref_id(v), "ts": _is_utc, "team": _is_team,
                 "host": _is_label_or_null, "img": lambda v: isinstance(v, dict) and _closed(v, _IMG_KEYS)},
@@ -454,7 +493,8 @@ _KIND_KEYS = {
     "void": {"refs": _is_refs, "reason": _is_text(200, nullable=False), "ts": _is_utc},
     "clock": {"ts": _is_utc, "remote_utc": _is_utc_or_null,
               "skew_s": lambda v: v is None or (isinstance(v, (int, float)) and not isinstance(v, bool)),
-              "source": _is_label},
+              "source": _is_label, "req_id": _is_req_id, "source_addr": _is_addr_or_net,
+              "tried": _is_tokens},
     "observation": {"ts": _is_utc},
     "c2_arm": {"operator": _is_label, "ts": _is_utc, "expires": _is_utc, "adapter": _is_label,
                "mode": lambda v: v == "task"},
@@ -471,6 +511,20 @@ _KIND_KEYS = {
                      "snapshot": lambda v: isinstance(v, dict), "counts": lambda v: isinstance(v, dict),
                      "schema_snapshot_digest": _is_text(128, False)},
 }
+_CITED_KEYS = {
+    "action_class": lambda v: v in ACTION_CLASSES, "ts_start": _is_utc, "ts_end": _is_utc_or_null,
+    "ts_cited": _is_utc, "operator": _is_label_or_null, "agent": _is_label_or_null,
+    "target": _check_target, "result": lambda v: v in RESULTS,
+    "indicator": lambda v: v is None or v in INDICATORS, "claim": _is_claim_or_null,
+    "req_id": _is_req_id, "run_id": _is_run_id, "segments": _check_segments,
+    "input_idx": lambda v: _is_int(v) and v >= 0, "cmd_ref": _is_label, "cmd_hmac": _is_hex_or_null,
+    "parser": lambda v: v is None, "tags": _is_labels, "team_hint_conflict": _is_bool,
+    "team_source": lambda v: v == "hint", "start_source": lambda v: v in ("ev-index", "cited"),
+}
+_KIND_KEYS["session_action"] = dict(_CITED_KEYS)
+_KIND_KEYS["mcp_action"] = dict(_CITED_KEYS, tool=_is_text(128), channel=_is_label)
+_KIND_KEYS["paste_issued"] = {"ts": _is_utc, "req_id": _is_req_id, "digest": _is_hex, "bytes": _is_int,
+                              "agent": _is_label_or_null}
 _CHAIN_GRAMMAR = {
     "seq": lambda v: _is_int(v) and v >= 1, "prev": _is_hex_or_null,
     "event_id": lambda v: isinstance(v, str) and bool(EVENT_ID_RE.match(v)), "unchained": lambda v: v is True,
@@ -483,7 +537,8 @@ _CHAIN_GRAMMAR = {
 def declared_keys():
     """Every record key with a grammar, top level and nested (for the static test)."""
     ks = set(CHAIN_FIELDS) | {"batch_id", "kind", "schema"} | set(_ANY_KIND_KEYS)
-    for g in list(_KIND_KEYS.values()) + [_TARGET_KEYS, _OUT_KEYS, _IMG_KEYS, _BASIS_KEYS, _C2_TASK_KEYS]:
+    for g in list(_KIND_KEYS.values()) + [_TARGET_KEYS, _OUT_KEYS, _IMG_KEYS, _BASIS_KEYS, _C2_TASK_KEYS,
+                                          _FILE_KEYS, _SEG_KEYS]:
         ks |= set(g)
     return ks
 
@@ -569,6 +624,28 @@ def validate(rec, allow_chain_fields=False):
         _opt(rec, "skew_s", lambda v: v is None or (isinstance(v, (int, float)) and not isinstance(v, bool)), "num", errs)
     elif kind == "observation":
         _req(rec, "ts", _is_utc, "utc", errs)        # reserved for the feed arc
+    elif kind in ("session_action", "mcp_action"):
+        # a citation of stored runner output: always bound to a request, never a
+        # parser verdict in slice 1 (result unknown unless attested)
+        _req(rec, "action_class", lambda v: v in ACTION_CLASSES, "enum", errs)
+        _req(rec, "ts_start", _is_utc, "utc", errs)
+        _req(rec, "ts_cited", _is_utc, "utc", errs)
+        _req(rec, "target", _check_target, "target", errs)
+        _req(rec, "result", lambda v: v in RESULTS, "enum", errs)
+        _req(rec, "claim", _is_claim_or_null, "enum-or-null", errs)
+        _req(rec, "req_id", _is_req_id, "req-id", errs)
+        _req(rec, "segments", _check_segments, "segments", errs)
+        if kind == "mcp_action" and (rec.get("segments") or {}).get("stream") != "resp":
+            errs.append("bad:segments(mcp-needs-resp)")
+        if kind == "session_action" and (rec.get("segments") or {}).get("stream") != "out":
+            errs.append("bad:segments(session-needs-out)")
+        if rec.get("result") == "success":
+            errs.append("bad:result(no-parser-for-citations)")
+    elif kind == "paste_issued":
+        _req(rec, "ts", _is_utc, "utc", errs)
+        _req(rec, "req_id", _is_req_id, "req-id", errs)
+        _req(rec, "digest", _is_hex, "hex", errs)
+        _req(rec, "bytes", _is_int, "int", errs)
     elif kind == "c2_arm":
         _req(rec, "operator", _is_str, "nonempty", errs)
         _req(rec, "ts", _is_utc, "utc", errs)
@@ -800,7 +877,7 @@ def _apply_finalize(finalize, assign, recs, res):
         res.faults.append("finalize-failed")
         for r in recs:
             r.setdefault("log_faults", []).append("finalize-failed")
-            if r.get("kind") == "action":
+            if r.get("kind") in RUNNER_CITED_KINDS:
                 r["result"] = "unknown"
 
 
@@ -1019,6 +1096,26 @@ def verify(evdir=None):
 
 # ─────────────────────────────── reconcile ────────────────────────────────
 
+def backing(evdir=None):
+    """The ev side of the cross-check (PROTOCOL section 9, first row): every
+    claim-bearing record of a runner-cited kind must carry the receipt
+    `req_id` of the runner request it describes. A record without one is
+    UNBACKED by construction, whatever verify later finds in the sink.
+    Returns (cited, with_req_id, unbacked_ids). Ledger and spill both count:
+    a spilled record is evidence the operator may reconcile."""
+    led = Ledger(evdir)
+    cited, backed, unbacked = 0, 0, []
+    for r in led.records + led.spill:
+        if r.get("kind") not in RUNNER_CITED_KINDS or not (r.get("target") or r.get("claim")):
+            continue
+        cited += 1
+        if _is_req_id(r.get("req_id")):
+            backed += 1
+        else:
+            unbacked.append(r.get("event_id") or r.get("provisional_id") or "-")
+    return cited, backed, unbacked
+
+
 def reconcile(evdir=None, timeout=LOCK_TIMEOUT_S):
     """Returns (appended, already_present, refused_invalid)."""
     evdir = evdir or os.environ.get("EV_DIR") or DEFAULT_EVDIR
@@ -1166,7 +1263,9 @@ def attest_preflight(evdir, ref, claim, lines, require_tty=True):
         raise EvLogError("attest-ref-not-unknown", "an attest raises unknown only")
     if rec.get("claim") is not None and rec.get("claim") != claim:
         raise EvLogError("attest-claim-upgrade", "attest claim must equal the ref's claim")
-    out = rec.get("out") or {}
+    # a runner record's header-bearing file is `hdr` (its `out` is stdout only); the
+    # basis cites the same file the gate reads (evidence-check evidence_out)
+    out = (rec.get("hdr") if "hdr" in rec else rec.get("out")) or {}
     if not out.get("path"):
         raise EvLogError("attest-ref-no-out")
     digest, excerpt = read_out_lines(evdir, out["path"], lines)
@@ -1238,9 +1337,13 @@ def main(argv=None):
     a.add_argument("--batch", action="store_true")
     sub.add_parser("reconcile", help="append valid spilled records to the main ledger")
     sub.add_parser("verify", help="verify the hash chain (exit 1 names the first bad seq)")
+    sub.add_parser("backing", help="count claim-bearing records with no runner req_id (UNBACKED; exit 1 if any)")
     c = sub.add_parser("clock", help="append a clock record")
     c.add_argument("--remote-utc", default=None)
     c.add_argument("--source", default="jumpbox")
+    c.add_argument("--req-id", default="")
+    c.add_argument("--source-addr", default="")
+    c.add_argument("--tried", default="")
     r = sub.add_parser("resolve", help="print the record for an id (alias-aware)")
     r.add_argument("id")
     t = sub.add_parser("attest", help="operator raise path: unknown -> success (TTY + typed nonce)")
@@ -1249,9 +1352,15 @@ def main(argv=None):
     t.add_argument("--lines", required=True)
     t.add_argument("--operator", required=True)
     e = sub.add_parser("ev-commit", help="(internal) used by tools/ev")
+    es = sub.add_parser("ev-session", help="(internal) used by tools/ev --session")
+    ec = sub.add_parser("ev-cite", help="(internal) used by tools/ev --cite")
+    ep = sub.add_parser("ev-paste", help="(internal) used by tools/ev --paste")
     try:
         import ev_build
         ev_build.add_args(e)
+        ev_build.add_session_args(es)
+        ev_build.add_cite_args(ec)
+        ev_build.add_paste_args(ep)
     except Exception:            # verify/reconcile must not depend on ev_build
         ev_build = None
     args = p.parse_args(argv)
@@ -1285,9 +1394,21 @@ def main(argv=None):
             return 2
         print("VERIFY: %s %s" % ("PASS" if ok else "FAIL first_bad_seq=%s" % bad, msg))
         return 0 if ok else 1
+    if args.cmd == "backing":
+        try:
+            cited, backed, unbacked = backing(args.dir)
+        except EvLogError as ex:
+            print("EV-BACKING verdict=FAIL reason=%s" % ex.reason)
+            return 2
+        print("EV-BACKING verdict=%s cited=%d with_req_id=%d unbacked=%d%s"
+              % ("FAIL" if unbacked else "PASS", cited, backed, len(unbacked),
+                 (" first=%s" % unbacked[0]) if unbacked else ""))
+        return 1 if unbacked else 0
     if args.cmd == "clock":
         now = utc_now()
         skew = None
+        if not args.remote_utc:
+            args.remote_utc = None       # no source answered: null, never "" (which is invalid)
         if args.remote_utc:
             if not UTC_RE.match(args.remote_utc):
                 args.remote_utc = None
@@ -1299,8 +1420,17 @@ def main(argv=None):
         if not LABEL_RE.match(args.source or ""):
             print("FAIL NO-RECORD bad-source")
             return 5
-        res = append([{"kind": "clock", "ts": now, "remote_utc": args.remote_utc,
-                       "skew_s": skew, "source": args.source}], evdir=args.dir)
+        rec = {"kind": "clock", "ts": now, "remote_utc": args.remote_utc,
+               "skew_s": skew, "source": args.source}
+        # P4-6: which source answered, the runner request that read it, what was tried
+        if args.req_id and REQ_ID_RE.match(args.req_id):
+            rec["req_id"] = args.req_id
+        if args.source_addr and _is_addr_or_net(args.source_addr):
+            rec["source_addr"] = args.source_addr
+        tried = [t for t in args.tried.split(",") if t]
+        if tried and _is_tokens(tried):
+            rec["tried"] = tried
+        res = append([rec], evdir=args.dir)
         return _print_status(res)
     if args.cmd == "resolve":
         rec, where = Ledger(args.dir).resolve(args.id)
@@ -1311,11 +1441,12 @@ def main(argv=None):
         return 0
     if args.cmd == "attest":
         return _cli_attest(args)
-    if args.cmd == "ev-commit":
+    if args.cmd in ("ev-commit", "ev-session", "ev-cite", "ev-paste"):
         if ev_build is None:
             print("FAIL NO-RECORD ev_build-unavailable")
             return 5
-        return ev_build.commit(args)
+        return {"ev-commit": ev_build.commit, "ev-session": ev_build.commit_session,
+                "ev-cite": ev_build.commit_cite, "ev-paste": ev_build.commit_paste}[args.cmd](args)
     p.print_help()
     return 3
 

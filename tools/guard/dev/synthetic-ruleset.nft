@@ -1,0 +1,92 @@
+# Synthetic ruleset for dev/ns-smoke.sh ONLY. Hand-written, value-free:
+# every address is an RFC 5737 documentation range or the sw-ns link plan.
+# The production ruleset is produced by the C1 generator (sw-guard-gen.py);
+# this file only exercises the sw-ns loader contract:
+#   - permitted packets get meta mark 0x00005357 at netdev ingress of each veth
+#     (unmarked veth traffic hits the blackhole policy rule, fail-closed);
+#   - the permit mark is saved in conntrack and restored on replies
+#     (reverse-path check of forwarded replies, see sw-ns.py net-up);
+#   - sets allow4 / deny4 exist (changed-verdict conntrack flush);
+#   - an exec-only infra set (E4-A infra_endpoints, C2 team servers) is
+#     marked and forwarded for the exec veth only, never for the agent veth.
+#
+# Fixture plan (ns-smoke.sh):
+#   internet interface wan0, internet fixture 203.0.113.1
+#   competition interface comp0, competition set 192.0.2.0/24 and 198.51.100.0/24
+#   allow 192.0.2.10 (in scope), deny 192.0.2.20 (off limits),
+#   198.51.100.10 competition but not allowed (out of scope),
+#   infra 192.0.2.30 tcp 50050 (exec only), competition resolver 192.0.2.53
+
+table netdev swarnam_ingress
+delete table netdev swarnam_ingress
+table inet swarnam
+delete table inet swarnam
+
+table netdev swarnam_ingress {
+	set comp4 { type ipv4_addr; flags interval; elements = { 192.0.2.0/24, 198.51.100.0/24 } }
+	set allow4 { type ipv4_addr; flags interval; elements = { 192.0.2.10/32, 192.0.2.53/32 } }
+	set deny4 { type ipv4_addr; flags interval; elements = { 192.0.2.20/32 } }
+	set infra_exec { type ipv4_addr . inet_proto . inet_service; elements = { 192.0.2.30 . tcp . 50050 } }
+
+	chain exec_in {
+		type filter hook ingress device "sw-ex0" priority 0; policy drop;
+		ether type arp meta mark set 0x00005357 accept
+		ether type != ip drop
+		ip saddr != 169.254.73.2 drop
+		ip daddr @deny4 drop
+		ip daddr . meta l4proto . th dport @infra_exec meta mark set 0x00005357 accept
+		ip daddr @comp4 ip daddr != @allow4 drop
+		meta mark set 0x00005357 accept
+	}
+
+	chain agent_in {
+		type filter hook ingress device "sw-ag0" priority 0; policy drop;
+		ether type arp meta mark set 0x00005357 accept
+		ether type != ip drop
+		ip saddr != 169.254.73.6 drop
+		ip daddr @comp4 drop
+		meta mark set 0x00005357 accept
+	}
+}
+
+table inet swarnam {
+	set comp4 { type ipv4_addr; flags interval; elements = { 192.0.2.0/24, 198.51.100.0/24 } }
+	set allow4 { type ipv4_addr; flags interval; elements = { 192.0.2.10/32, 192.0.2.53/32 } }
+	set infra_exec { type ipv4_addr . inet_proto . inet_service; elements = { 192.0.2.30 . tcp . 50050 } }
+
+	chain pre {
+		type filter hook prerouting priority mangle; policy accept;
+		iifname { "sw-ex0", "sw-ag0" } meta mark 0x00005357 ct mark set meta mark
+		ct mark 0x00005357 meta mark set ct mark
+	}
+
+	chain forward {
+		type filter hook forward priority 0; policy accept;
+		ct state invalid drop
+		iifname "sw-ex0" oifname "sw-ag0" drop
+		iifname "sw-ag0" oifname "sw-ex0" drop
+		iifname "sw-ag0" oifname != "wan0" drop
+		iifname "sw-ag0" ip daddr @comp4 drop
+		iifname "sw-ex0" oifname "wan0" ip daddr @comp4 drop
+		iifname "sw-ex0" oifname != "wan0" ip daddr . meta l4proto . th dport @infra_exec accept
+		iifname "sw-ex0" oifname != "wan0" ip daddr != @allow4 drop
+		iifname { "sw-ex0", "sw-ag0" } accept
+		oifname { "sw-ex0", "sw-ag0" } ct state established,related accept
+		oifname { "sw-ex0", "sw-ag0" } drop
+		# forwarding was off before install: nothing else is forwarded (F18)
+		drop
+	}
+
+	chain input {
+		type filter hook input priority 0; policy accept;
+		iifname { "sw-ex0", "sw-ag0" } ct state established,related accept
+		iifname "sw-ex0" ip daddr 169.254.73.1 meta l4proto { tcp, udp } th dport 53 accept
+		iifname "sw-ag0" ip daddr 169.254.73.5 meta l4proto { tcp, udp } th dport 53 accept
+		iifname { "sw-ex0", "sw-ag0" } drop
+	}
+
+	chain post {
+		type nat hook postrouting priority srcnat; policy accept;
+		ip saddr 169.254.73.0/29 oifname != { "sw-ex0", "sw-ag0" } masquerade
+	}
+}

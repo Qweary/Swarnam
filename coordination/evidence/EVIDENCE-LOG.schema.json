@@ -24,7 +24,10 @@
   "reconciled_ts": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"}
  },
  "x-ev-v1": {
-  "kinds": ["action", "capture", "bind", "attest", "void", "clock", "observation", "c2_arm", "c2_intent", "c2_submit", "c2_inventory"],
+  "kinds": ["action", "capture", "bind", "attest", "void", "clock", "observation", "c2_arm", "c2_intent", "c2_submit", "c2_inventory", "session_action", "mcp_action", "paste_issued"],
+  "runner_cited_kinds": ["action", "session_action", "mcp_action"],
+  "writer_deferred_kinds": ["mcp_action"],
+  "runner_mode": "tools/ev through the runner (s4e2 C10, tools/guard/PROTOCOL.md section 9): action records carry req_id (the runner receipt) and run_id; out is out/<batch>.stdout (stdout only, re-hashed against the runner END), hdr is out/<batch>.txt (header + stdout, the gate format), err is out/<batch>.stderr. A claim-bearing action, session_action or mcp_action without req_id is UNBACKED. clock may carry req_id, source_addr and tried (P4-6). Timestamps stay second-precision UTC.",
   "reserved_kinds": ["observation"],
   "adapter_kinds": ["c2_arm", "c2_intent", "c2_submit", "c2_inventory"],
   "action_classes": ["access_check", "priv_esc", "cred_recovery", "data_recovery", "persistence", "impact", "defacement", "verify", "c2_task"],
@@ -340,6 +343,9 @@
      }
     }
    }
-  }
+  },
+  {"if": {"properties": {"kind": {"const": "session_action"}}, "required": ["kind"]}, "then": {"required": ["action_class", "ts_start", "ts_cited", "target", "result", "claim", "req_id", "segments"], "properties": {"ts_start": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"}, "ts_cited": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"}, "req_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"}, "segments": {"type": "object", "required": ["stream", "from", "to", "path", "sha256", "bytes"], "properties": {"stream": {"enum": ["out", "resp"]}, "from": {"type": "integer", "minimum": 1}, "to": {"type": "integer", "minimum": 1}, "path": {"type": "string", "pattern": "^out/[^/]+$"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "bytes": {"type": "integer"}}}, "result": {"enum": ["fail", "partial", "unknown"]}, "parser": {"type": "null"}}, "$comment": "citation of stored runner session segments (stream out), fetched whole with sw read --segments into out/<batch>.session; result never success in slice 1 (no parser over citations; a claim needs an attest)"}},
+  {"if": {"properties": {"kind": {"const": "mcp_action"}}, "required": ["kind"]}, "then": {"required": ["action_class", "ts_start", "ts_cited", "target", "result", "claim", "req_id", "segments"], "properties": {"ts_start": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"}, "ts_cited": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"}, "req_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"}, "segments": {"type": "object", "required": ["stream", "from", "to", "path", "sha256", "bytes"], "properties": {"stream": {"enum": ["out", "resp"]}, "from": {"type": "integer", "minimum": 1}, "to": {"type": "integer", "minimum": 1}, "path": {"type": "string", "pattern": "^out/[^/]+$"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "bytes": {"type": "integer"}}}, "result": {"enum": ["fail", "partial", "unknown"]}, "parser": {"type": "null"}}, "$comment": "citation of a runner call response (stream resp). Grammar registered; its writer is deferred to s4e3"}},
+  {"if": {"properties": {"kind": {"const": "paste_issued"}}, "required": ["kind"]}, "then": {"required": ["ts", "req_id", "digest", "bytes"], "properties": {"ts": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"}, "req_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"}, "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "bytes": {"type": "integer"}}, "$comment": "a paste block the runner recorded (sw paste) before it was shown; req_id is the runner receipt id, the one the SW-PASTE req_id= line shows"}}
  ]
 }
