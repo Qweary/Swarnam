@@ -1,0 +1,18 @@
+# Swarnam engagement window close (s4e3 W2; design S4E-DESIGN-ENGAGEMENT-END.md
+# 3.3 tier A, FM1). Started ONLY by sw-window.timer at the declared window_end,
+# with nobody present. `window-close` takes NO FILE INPUT: it flushes the
+# already-loaded allow4 sets, confirms the already-installed blackhole ip rules,
+# writes cgroup.kill on the runner's request subtree, downs the links of
+# principals that can reach the competition set, and marks the token CLOSED.
+# It never regenerates the ruleset and never reads site.yaml, the profile or
+# /run/swarnam/gen, so it cannot fail for want of a file. Installed by
+# install.sh with @GUARD@ substituted.
+[Unit]
+Description=Swarnam engagement window close (flush allow4, blackhole, kill, links down)
+After=sw-ns.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I @GUARD@/sw-guard window-close --by timer
+OOMScoreAdjust=-950
+TimeoutStartSec=60

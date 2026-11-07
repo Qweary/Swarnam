@@ -167,8 +167,9 @@ check verify_runner_never_recorded "rc=$rc $(vt "$out" verdict runner sink recor
   "rc=1 verdict=FAIL runner=ABSENT sink=LIVE records=3 failed_by=runner_absent"
 
 # GEIGER GF-2: the record must not be writable by anyone but its writer, and
-# `log_perms` is graded from the log directory itself. Both verdicts on the
-# quiet fixture above.
+# `record_perms` (r7; formerly `log_perms`) is graded over every path verify
+# READ a writer's record from, here the log directory and its chain (PROTOCOL
+# 9a). Both verdicts on the quiet fixture above.
 chmod 0666 "$W/logq/chain.jsonl"
 out=$(python3 "$G/sw-verify.py" --log-dir "$W/logq" --state-dir "$W/stq"); rc=$?
 check verify_world_writable_chain_fails "rc=$rc $(vt "$out" verdict record_perms failed_by)" \

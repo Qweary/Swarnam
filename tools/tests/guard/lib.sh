@@ -29,6 +29,41 @@ umask 022
 : "${GS_TALLY:=${TMPDIR:-/tmp}/guard-tally-$$}"
 export GS_TALLY
 GS_GROUP=${GS_GROUP:-adhoc}
+# Where this group's arms start in the tally. Exported, so the re-exec'd
+# inner half of a group (harness_reexec) counts the arms its outer half
+# wrote too; the composite runner sets nothing here, each group takes its own.
+: "${GS_TALLY_START:=$(wc -l <"$GS_TALLY" 2>/dev/null || echo 0)}"
+export GS_TALLY_START
+GS_LIB_PID=$$
+
+# THE GROUP'S EXIT STATUS IS ITS ARMS' VERDICT, not whatever the script
+# typed. Every group ends `exit 0`, so a group run on its own used to exit 0
+# with `***PASS ARM FAILED***` lines above it: only the composite, reading the
+# tally, saw the failure. `exit` is shadowed here so the top-level process of
+# a group (never a subshell: BASHPID must be the shell that sourced this) prints
+# one GROUP line and exits non-zero on any failed arm, or on no arm at all.
+# A non-zero status the script asked for is kept; it is never turned into 0.
+_gs_finish() { # <requested rc>; sets GS_RC, prints the GROUP line
+  local rc=$1 p f s v
+  p=$(tail -n +"$((GS_TALLY_START + 1))" "$GS_TALLY" 2>/dev/null | awk -F'\t' '$1=="PASS"' | wc -l)
+  f=$(tail -n +"$((GS_TALLY_START + 1))" "$GS_TALLY" 2>/dev/null | awk -F'\t' '$1=="FAIL"' | wc -l)
+  s=$(tail -n +"$((GS_TALLY_START + 1))" "$GS_TALLY" 2>/dev/null | awk -F'\t' '$1=="SKIP"' | wc -l)
+  if [ "$f" -gt 0 ]; then v=FAIL; [ "$rc" = 0 ] && rc=1
+  elif [ "$p" -eq 0 ] && [ "$s" -eq 0 ]; then v=FAIL; [ "$rc" = 0 ] && rc=1
+  elif [ "$p" -eq 0 ]; then v=SKIP
+  else v=PASS; fi
+  [ "$rc" != 0 ] && [ "$v" = PASS ] && v=FAIL
+  echo "GROUP $(basename "$(dirname "$0")") verdict=$v pass=$p fail=$f skip=$s rc=$rc"
+  GS_RC=$rc
+}
+exit() {
+  local rc=$?
+  [ $# -gt 0 ] && rc=$1
+  if [ "${BASHPID:-$$}" = "$GS_LIB_PID" ] && [ -z "${GS_FINISHED:-}" ]; then
+    GS_FINISHED=1; _gs_finish "$rc"; rc=$GS_RC
+  fi
+  builtin exit "$rc"
+}
 
 _gs_line() { printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$GS_GROUP" "$2" "$3" "$4" >>"$GS_TALLY"; }
 

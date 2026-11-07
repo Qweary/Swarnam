@@ -1,0 +1,732 @@
+#!/usr/bin/env bash
+# window-smoke: author's rootless smoke of the s4e3 engagement window (W1, W2,
+# W3's admission and Tier B timers) and of D-HOLD-A (re-apply restarts stale
+# holders). Not a T-suite (the test author owns tools/tests/guard/).
+#
+# Runs inside a systemd user scope (a delegated cgroup subtree, so cgroup.kill
+# is REAL) and `unshare --user --map-root-user --net --mount` (so nft, ip rule
+# and veths are REAL kernel objects in a private network namespace; nothing on
+# the host is touched). Addresses: RFC 5737 documentation ranges only.
+#
+# Parts:
+#   A  swwindow: parse, the expiry algebra (each arm alone), wall_high, skew,
+#      admission (clamp / the one refusal / one-shot after close), absolute
+#      end across a re-mint, Tier B timers (fire; ECANCELED path).
+#   B  window-close against the kernel with NO site.yaml, NO profile, NO
+#      /run/swarnam/gen (FM1 test arm) and the regenerating build's failing
+#      arm; slice-wide cgroup.kill vs a request-only build (FM3); a process
+#      outside the slice survives (D-E3-A); the agent link stays up.
+#   D  D-HOLD-A: staleness by config, by code, a recycled pid never killed,
+#      a restart that could not bring holders back graded failed.
+#
+# Every control shows both verdicts. One line per arm:
+#   ARM <name> want=<v> got=<v> ok|MISMATCH
+# Last line: WINDOW-SMOKE verdict=PASS|FAIL arms=<n> pinned=<n> mismatches=<n>
+# PASS needs mismatches=0 AND arms equal to the pinned total (Geiger F1).
+# Exit = mismatches (capped at 100; 1 when only the total is off); 3 = harness
+# could not start.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+SRC=$(cd "$HERE/.." && pwd)
+if [ "${SW_WINDOW_INNER:-}" != 1 ]; then
+  wrap=()
+  if command -v systemd-run >/dev/null && systemd-run --user --scope -q true 2>/dev/null; then
+    wrap=(systemd-run --user --scope -q -p Delegate=yes --)
+  fi
+  SW_WINDOW_INNER=1 exec "${wrap[@]}" unshare --user --map-root-user --net --mount -- "$0" "$@"
+fi
+
+mount --make-rprivate /
+mount -t tmpfs swwin /mnt || { echo "WINDOW-SMOKE verdict=FAIL reason=no_tmpfs"; exit 3; }
+T=/mnt; G=$T/g; PX=$T/px
+mkdir -p "$G/units" "$PX/run/swarnam"
+for f in sw-guard sw-guard-gen.py swcommon.py swhost.py swwindow.py sw-ns.py sw-verify.py sw-sinkd.py; do
+  cp "$SRC/$f" "$G/"
+done
+[ -n "${SW_GUARD:-}" ] && cp "$SW_GUARD" "$G/sw-guard"        # a mutated copy under test
+[ -n "${SW_WINDOW:-}" ] && cp "$SW_WINDOW" "$G/swwindow.py"
+cp "$SRC/../roe-lint.py" "$T/roe-lint.py" 2>/dev/null
+ARMS=0; BAD=0
+arm() { ARMS=$((ARMS+1))
+  if [ "$2" = "$3" ]; then echo "ARM $1 want=$2 got=$3 ok"; else echo "ARM $1 want=$2 got=$3 MISMATCH"; BAD=$((BAD+1)); fi; }
+tok() { grep -o " $2=[^ ]*" <<<" $1" | tail -1 | cut -d= -f2; }
+# python arms print ARM lines; count them HERE from the captured text, never
+# from the python process's own summary. A block that dies part-way would
+# silently shrink the arm count, so its exit status is an arm of its own.
+# Geiger F5: every python block is bounded (a hung block is killed and its
+# rc, 124 or 137, is a failed block_completed arm, never a 1000 s wait).
+pyarms() { local out rc name="$1"; shift; out=$(timeout -k 5 600 python3 -I - "$@" 2>&1); rc=$?; echo "$out"
+  ARMS=$((ARMS + $(grep -c '^ARM ' <<<"$out"))); BAD=$((BAD + $(grep -c ' MISMATCH$' <<<"$out")))
+  arm "$name.block_completed" 0 "$rc"; }
+
+echo "== A swwindow"
+pyarms partA "$G" <<'PY'
+import sys, os, time, errno, tempfile, datetime
+sys.path.insert(0, sys.argv[1])
+import swwindow as W, yaml
+def arm(n, want, got):
+    print("ARM %s want=%s got=%s %s" % (n, want, got, "ok" if str(want) == str(got) else "MISMATCH"))
+def dl(x):
+    return "None" if x is None else ("inf" if x == float("inf") else str(int(round(x))))
+def refused(f):
+    try:
+        f(); return "accepted"
+    except W.WindowError:
+        return "refused"
+d = tempfile.mkdtemp(dir="/mnt")
+Y = lambda t: yaml.safe_load(t)
+def isolated(f):
+    """Run f with this process's in-process high-water saved and restored, so
+    an arm in another directory cannot leak its clock into the next arm."""
+    saved = dict(W._SEEN_HIGH)
+    try:
+        return f()
+    finally:
+        W._SEEN_HIGH.clear(); W._SEEN_HIGH.update(saved)
+# W1 parse
+arm("w1.quoted_z", 1793556000, W.parse_utc("2026-11-01T18:00:00Z"))
+arm("w1.unquoted_yaml_z", "(1793520000, 1793556000)",
+    W.declared(Y("window_start: 2026-11-01T08:00:00Z\nwindow_end: 2026-11-01T18:00:00Z\n")))
+arm("w1.naive_refused", "refused", refused(lambda: W.declared(Y("window_start: 2026-11-01 08:00:00\nwindow_end: 2026-11-01T18:00:00Z\n"))))
+arm("w1.offset_refused", "refused", refused(lambda: W.parse_utc(datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone(datetime.timedelta(hours=2))))))
+arm("w1.no_z_refused", "refused", refused(lambda: W.parse_utc("2026-11-01T18:00:00")))
+arm("w1.half_declared_refused", "refused", refused(lambda: W.declared({"window_end": "2026-11-01T18:00:00Z"})))
+arm("w1.end_before_start_refused", "refused", refused(lambda: W.declared({"window_start": "2026-11-02T00:00:00Z", "window_end": "2026-11-01T00:00:00Z"})))
+arm("w1.absent_is_none", None, W.declared({"mode": "DIRECT"}))
+now = int(time.time())
+# the expiry algebra, one clause at a time
+open_tok = W.mint(d, (now - 60, now + 3600))
+# Geiger O04: the boottime end is the ABSOLUTE end's distance at mint, not a
+# window length (a mid-window re-apply must not move it later)
+arm("mint.boot_end_tracks_wall_end", 1, int(abs((open_tok["end_boot_ns"] - open_tok["apply_boot_ns"]) / 1e9
+    - (W.parse_utc(open_tok["end_wall"]) - W.parse_utc(open_tok["apply_wall"]))) <= 2))
+arm("alg.open_not_expired", "False []", "%s %s" % (W.evaluate(open_tok, d)["expired"], W.evaluate(open_tok, d)["arms"]))
+arm("alg.missing_expired", "True missing", "%s %s" % (W.expired(None, d), ",".join(W.evaluate(None, d)["arms"])))
+p = os.path.join(d, "window.json"); open(p, "w").write("{not json")
+arm("alg.unparseable_expired", True, W.expired(W.read_token(path=p), d))
+arm("alg.closed_state_expired", "True closed", "%s %s" % (W.expired(dict(open_tok, state="CLOSED"), d), ",".join(W.evaluate(dict(open_tok, state="CLOSED"), d)["arms"])))
+past = dict(open_tok, end_wall=W.fmt_utc(now - 5))
+arm("alg.wall_arm", "True", W.evaluate(past, d)["expired"] and "wall" in W.evaluate(past, d)["arms"])
+# boottime arm ALONE: the wall end is a day away, the boottime end has passed
+# (a suspended week the realtime clock did not see): expired by boottime
+boot = dict(open_tok, end_wall=W.fmt_utc(now + 86400), end_boot_ns=W.boottime_ns() - 1)
+ev = W.evaluate(boot, d)
+arm("alg.boottime_arm_alone", "True boottime", "%s %s" % (ev["expired"], ",".join(ev["arms"])))
+arm("alg.boot_changed", "True boot_changed", "%s %s" % (W.expired(dict(open_tok, boot_id="0" * 36), d), ",".join(W.evaluate(dict(open_tok, boot_id="0" * 36), d)["arms"])))
+arm("alg.declared_absent_not_expired", False, W.expired(W.mint(d, None), d))
+# skew bounds reporting only (D-E4-A): the arms disagree by a day, the close
+# still follows the arm that says expired, even with an enormous skew_s
+arm("skew.disagree_reported", True, ev["disagree"])
+# Geiger F2: the NAMED arm sees the claim. With the DEFAULT skew the arms
+# disagree, in both directions (boottime passed with the wall end a day out;
+# a forward wall step with boottime an hour out), and the close still
+# follows the arm that says expired; skew 0 and an enormous skew alike.
+d2 = tempfile.mkdtemp(dir="/mnt")
+e_boot = isolated(lambda: W.evaluate(boot, d2, persist=False))
+fwd = dict(open_tok, end_wall=W.fmt_utc(now + 3600), end_boot_ns=W.boottime_ns() + 3600 * 10 ** 9)
+e_wall = isolated(lambda: W.evaluate(fwd, d2, now=now + 365 * 86400, persist=False))
+e_0 = isolated(lambda: W.evaluate(dict(boot, skew_s=0), d2, persist=False))
+e_big = isolated(lambda: W.evaluate(dict(boot, skew_s=10 ** 9), d2, persist=False))
+arm("skew.never_delays_close", "True True True True True True", "%s %s %s %s %s %s" % (
+    e_boot["expired"], e_boot["disagree"], e_wall["expired"], e_wall["disagree"], e_0["expired"], e_big["expired"]))
+# FM2's failing arm (design 11): a test build of the predicate with its
+# detection clause removed closes on the same forward step with nothing to
+# say why. The disagreement clause is what makes an early close diagnosable.
+import types
+src = open(os.path.join(sys.argv[1], "swwindow.py")).read()
+det = 'disagree = abs(wall_left - boot_left) > int(tok.get("skew_s", SKEW_S))'
+nodet = types.ModuleType("swwindow_nodetect")
+exec(compile(src.replace(det, "disagree = False"), "swwindow_nodetect", "exec"), nodet.__dict__)
+e_nd = isolated(lambda: nodet.evaluate(fwd, d2, now=now + 365 * 86400, persist=False))
+arm("fm2.failing_arm_without_detection_undiagnosable", "1 True False", "%d %s %s" % (src.count(det), e_nd["expired"], e_nd["disagree"]))
+# wall_high: setting the clock back cannot un-expire
+hi = W.wall_high(d, now=now + 7200)
+t2 = dict(open_tok, end_wall=W.fmt_utc(now + 3600), end_boot_ns=W.boottime_ns() + 10 ** 15)
+arm("wh.clock_back_stays_expired", True, W.evaluate(t2, d, now=now - 10000)["expired"])
+# FBA-9's guard on the re-base: a process drops its memory ONLY for a token
+# minted under the durable record's CURRENT epoch. A high-water file deleted
+# and re-created by another process (a new epoch the token does not name),
+# then the clock set back: still expired.
+d4 = tempfile.mkdtemp(dir="/mnt")
+def rewritten():
+    W._SEEN_HIGH.update(epoch=None, val=0)         # a fresh process (isolated restores ours)
+    t4 = W.mint(d4, (now - 60, now + 3600))
+    W.wall_high(d4, now=now + 7200)
+    for f in os.listdir(d4):
+        os.unlink(os.path.join(d4, f))
+    ws = W.C.WriterState(W.high_path(d4), W.HIGH_WRITER); ws.rseq_high = now; ws._persist()
+    return "%s %s %s" % (t4["state"], t4["high_epoch"] not in (None, ws.epoch),
+                         W.evaluate(t4, d4, now=now - 10000, persist=False)["expired"])
+arm("wh.rewritten_file_alone_never_drops_memory", "OPEN True True", isolated(rewritten))
+# Geiger O08: the DURABLE high-water is never lowered by a backwards
+# observation (a fresh process reads the file, not this one's memory)
+arm("wh.durable_high_never_lowered", 1, int(W.read_high(d) >= now + 7200))
+arm("wh.two_slot_writerstate_format", "2 window_high", "%d %s" % (
+    sum(1 for f in os.listdir(d) if f.startswith("window.high")),
+    __import__("json").loads(open(os.path.join(d, "window.high")).read())["writer"]))
+# absolute end: a re-mint (re-apply after a reboot) cannot move it
+# (Geiger F3: in a FRESH directory, compared with the declared end itself,
+# so a high-water pinned by an earlier arm cannot make two wrong ends agree)
+d3 = tempfile.mkdtemp(dir="/mnt")
+m1 = isolated(lambda: W.mint(d3, (now - 60, now + 3600))); time.sleep(1.1)
+m2 = isolated(lambda: W.mint(d3, (now - 60, now + 3600)))
+arm("mint.end_is_absolute", "%s %s" % (W.fmt_utc(now + 3600), W.fmt_utc(now + 3600)), "%s %s" % (m1["end_wall"], m2["end_wall"]))
+arm("mint.past_end_mints_closed", "CLOSED", W.mint(d, (now - 7200, now - 3600))["state"])
+# admission (W3)
+op = W.evaluate(dict(open_tok, end_wall=W.fmt_utc(int(W.wall_high(d)) + 100), end_boot_ns=W.boottime_ns() + 10 ** 15), d)
+a = W.admit(op, 0, True)
+arm("admit.session_clamped", "False True 100", "%s %s %s" % (a["refuse"], a["fields"]["window_clamped"], dl(a["deadline_s"])))
+a = W.admit(op, 30, False)
+arm("admit.short_run_unclamped", "False False 30", "%s %s %s" % (a["refuse"], a["fields"]["window_clamped"], dl(a["deadline_s"])))
+a = W.admit(op, 5000, False)
+arm("admit.long_run_clamped_to_min", "True 100", "%s %s" % (a["fields"]["window_clamped"], dl(a["deadline_s"])))
+# Geiger O11: a bounded one-shot longer than an OPEN window is clamped,
+# never refused (the ONE refusal is closed + recurring)
+arm("admit.long_oneshot_open_never_refused", False, W.admit(op, 5000, False)["refuse"])
+cl = W.evaluate(dict(open_tok, state="CLOSED"), d)
+arm("admit.closed_recurring_refused", True, W.admit(cl, 0, True)["refuse"])
+a = W.admit(cl, 20, False)
+arm("admit.closed_oneshot_runs_own_deadline", "False 20 False", "%s %s %s" % (a["refuse"], dl(a["deadline_s"]), a["fields"]["window_clamped"]))
+a = W.admit(W.evaluate(W.mint(d, None), d), 0, True)
+arm("admit.absent_runs_unbounded_loud", "False None True", "%s %s %s" % (a["refuse"], a["deadline_s"], a["fields"]["window_absent"]))
+a = W.admit(cl, 0, True, wired=False)
+arm("admit.unwired_reads_absent", "False True", "%s %s" % (a["refuse"], a["fields"]["window_absent"]))
+# Tier B timers: what is armed is reported, and a timer fires
+tm = W.Timers()
+fds = tm.arm(dict(open_tok, end_wall=W.fmt_utc(int(time.time()) + 2), end_boot_ns=W.boottime_ns() + 2 * 10 ** 9))
+arm("tierb.armed_two", 2, len(fds))
+print("   tier B clocks armed unprivileged: %s" % tm.label())
+arm("tierb.alarm_eperm_falls_back", "boottime+realtime", tm.label())
+import select
+r, _, _ = select.select(fds, [], [], 4)
+arm("tierb.fires", "fired", tm.ready(r[0]) if r else "none")
+# ECANCELED (TFD_TIMER_CANCEL_ON_SET after a clock step) needs a privileged
+# clock step to provoke for real; here the read is made to return it.
+real = os.read
+os.read = lambda fd, n: (_ for _ in ()).throw(OSError(errno.ECANCELED, "cancelled"))
+try:
+    got = tm.ready(fds[1])
+finally:
+    os.read = real
+arm("tierb.ecanceled_counted", "cancelled 1", "%s %d" % (got, tm.cancelled))
+PY
+
+echo "== B window-close against the kernel (FM1, FM3, D-E3-A)"
+CGP=$(sed -n 's/^0:://p' /proc/self/cgroup); CG=/sys/fs/cgroup$CGP
+mkdir -p "$CG/sup" && for p in $(cat "$CG/cgroup.procs"); do echo "$p" > "$CG/sup/cgroup.procs" 2>/dev/null; done
+mkdir -p "$CG/req/rA" "$CG/req/rB" "$CG/other" || { echo "WINDOW-SMOKE verdict=FAIL reason=no_cgroup_delegation"; exit 3; }
+# Geiger F5: the harness reaps its own children, whatever part dies: every
+# fixture request and outsider lives in req/ or other/, and cgroup.kill
+# reaches setsid grandchildren too.
+reap() { for d in "$CG/req" "$CG/other"; do [ -e "$d/cgroup.kill" ] && echo 1 > "$d/cgroup.kill" 2>/dev/null; done; }
+trap reap EXIT
+in_cg() { local c="$1"; shift; bash -c 'echo $$ > "$0/cgroup.procs" && exec "$@"' "$c" "$@"; }
+setup_net() {
+  for l in sw-ex0 sw-ag0; do ip link del $l 2>/dev/null; ip link add $l type veth peer name ${l}p; ip link set $l up; ip link set ${l}p up; done
+  ip rule del pref 2 2>/dev/null; ip rule del pref 4 2>/dev/null
+  ip rule add pref 2 iif sw-ex0 blackhole; ip rule add pref 4 iif sw-ag0 blackhole
+  nft -f - <<'NFT'
+table netdev sw_p_swexec
+delete table netdev sw_p_swexec
+table netdev sw_p_swarnam
+delete table netdev sw_p_swarnam
+table inet sw_guard
+delete table inet sw_guard
+table netdev sw_p_swexec {
+  set comp4 { type ipv4_addr; flags interval; elements = { 192.0.2.0/24, 198.51.100.0/24 } }
+  set allow4 { type ipv4_addr; flags interval; elements = { 192.0.2.10/32, 192.0.2.11/32 } }
+  set deny4 { type ipv4_addr; flags interval; elements = { 192.0.2.20/32 } }
+}
+table netdev sw_p_swarnam {
+  set allow4 { type ipv4_addr; flags interval; }
+}
+table inet sw_guard {
+  set comp4 { type ipv4_addr; flags interval; elements = { 192.0.2.0/24, 198.51.100.0/24 } }
+  set allow4 { type ipv4_addr; flags interval; elements = { 192.0.2.10/32, 192.0.2.11/32 } }
+}
+table inet someone_else {
+  set allow4 { type ipv4_addr; flags interval; elements = { 203.0.113.9/32 } }
+}
+NFT
+}
+# a request whose shell daemonizes a setsid grandchild that keeps a heartbeat
+spawn_req() { # cgroup marker
+  in_cg "$1" setsid bash -c "( setsid bash -c 'while :; do date +%s%N > $2; sleep 0.1; done' & ) ; sleep 1000" >/dev/null 2>&1 &
+}
+alive_hb() { local a b; a=$(cat "$1" 2>/dev/null); sleep 0.5; b=$(cat "$1" 2>/dev/null); [ -n "$a" ] && [ "$a" != "$b" ] && echo 1 || echo 0; }
+nelem() { nft -j list set "$1" "$2" "$3" 2>/dev/null | python3 -c 'import json,sys
+d=json.load(sys.stdin)["nftables"]; print(sum(len(x["set"].get("elem",[])) for x in d if "set" in x))'; }
+linkup() { ip -j link show dev "$1" | python3 -c 'import json,sys; print(int("UP" in json.load(sys.stdin)[0]["flags"]))'; }
+GO=(--prefix "$PX" --no-systemd --runner-cgroup "${CGP#/}/req")
+
+setup_net
+spawn_req "$CG/req/rA" "$T/hbA"; spawn_req "$CG/req/rB" "$T/hbB"; spawn_req "$CG/other" "$T/hbO"
+sleep 0.8
+arm close.fixture_grandchildren_alive "1 1 1" "$(alive_hb "$T/hbA") $(alive_hb "$T/hbB") $(alive_hb "$T/hbO")"
+# FM1: nothing the close could read is there: no site.yaml, no profile, no gen
+arm close.inputs_absent "0 0 0" "$(ls "$PX/etc/swarnam/site.yaml" 2>/dev/null | wc -l) $(ls "$PX/run/swarnam/gen" 2>/dev/null | wc -l) $(ls "$PX/run/swarnam/gen/profile.yaml" 2>/dev/null | wc -l)"
+out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer); rc=$?
+echo "  $out"
+arm close.rc_zero_without_inputs 0 "$rc"
+arm close.verdict PASS "$(tok "$out" verdict)"
+arm close.allow4_empty_in_kernel "0 0" "$(nelem netdev sw_p_swexec allow4) $(nelem inet sw_guard allow4)"
+arm close.comp4_and_deny4_kept "2 1 2" "$(nelem netdev sw_p_swexec comp4) $(nelem netdev sw_p_swexec deny4) $(nelem inet sw_guard comp4)"
+arm close.foreign_table_untouched 1 "$(nelem inet someone_else allow4)"
+arm close.blackhole_confirmed 2/2 "$(tok "$out" blackhole)"
+arm close.slice_kill_reaches_setsid_grandchildren "0 0" "$(alive_hb "$T/hbA") $(alive_hb "$T/hbB")"
+arm close.process_outside_slice_survives 1 "$(alive_hb "$T/hbO")"
+arm close.exec_link_down 0 "$(linkup sw-ex0)"
+arm close.agent_link_untouched 1 "$(linkup sw-ag0)"
+arm close.token_closed_with_rc "CLOSED 0 timer" "$(python3 -c 'import json,sys;t=json.load(open(sys.argv[1]));print(t["state"],t["close"]["rc"],t["close"]["by"])' "$PX/run/swarnam/window.json")"
+# FM1 failing arm: a test build of window-close that REGENERATES (re-reads
+# site.yaml and the profile, as "just re-run apply with an empty allow set"
+# would) instead of flushing. With the inputs gone it cannot close, and the
+# filter stays open: the inputs-free property is load-bearing.
+setup_net
+cp "$G/sw-guard" "$T/sw-guard.regen"
+python3 - "$T/sw-guard.regen" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+a = "    rc, f = 0, {}\n"
+assert s.count(a) == 1
+s = s.replace(a, "    gen = H.gen_module()\n    try:\n        gen.load_site(c.P.site)\n"
+              "        H.read_untrusted(os.path.join(c.P.gen, 'profile.yaml'), 1 << 20)\n"
+              "    except (gen.GenFail, H.HostFail, OSError) as e:\n        raise Fail('regenerate:%s' % e)\n" + a)
+open(p, "w").write(s)
+PY
+cp "$T/sw-guard.regen" "$G/sw-guard.regen"
+arm close_regen.mutation_applied 1 "$(grep -c "raise Fail('regenerate:" "$G/sw-guard.regen")"
+out=$(python3 -I "$G/sw-guard.regen" window-close "${GO[@]}" --by timer); rc=$?
+echo "  $out"
+arm close_regen.close_rc_nonzero 1 "$([ $rc -ne 0 ] && echo 1 || echo 0)"
+arm close_regen.filter_left_open 2 "$(nelem netdev sw_p_swexec allow4)"
+# an upgrade caught half-way: the generator module does not even import. The
+# close still runs (on teardown's naming) and says discovery=fallback.
+setup_net
+cp "$G/sw-guard-gen.py" "$T/gen.keep"; echo 'this is not python (' > "$G/sw-guard-gen.py"
+out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer); rc=$?
+cp "$T/gen.keep" "$G/sw-guard-gen.py"
+arm close_brokengen.still_closes "0 fallback 0 1" "$rc $(tok "$out" discovery) $(nelem netdev sw_p_swexec allow4) $(nelem inet someone_else allow4)"
+# Geiger O01: the fallback still downs exec's link, and keeps the agent's
+arm close_brokengen.exec_link_down_agent_up "0 1" "$(linkup sw-ex0) $(linkup sw-ag0)"
+# Geiger O26, FM1's PRESENCE direction: a file that names fewer tables
+# cannot narrow the close (it reads no file; it flushes every allow4
+# Swarnam could own: the generator's tables united with the sw_ family)
+setup_net
+echo '{"ruleset_tables": ["netdev sw_p_swarnam"]}' > "$PX/run/swarnam/state.json"
+python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer >/dev/null
+arm close_statefile.allow4_all_flushed "0 0" "$(nelem netdev sw_p_swexec allow4) $(nelem inet sw_guard allow4)"
+rm -f "$PX/run/swarnam/state.json"
+# O26, the leftover check: a test build whose FLUSH skips one table must
+# still SEE what it left (allow4_left re-reads the kernel over every allow4
+# Swarnam could own, never the set that was flushed): rc bit 1, FAIL
+setup_net
+python3 - "$G/sw-guard" "$G/sw-guard.narrow" <<'PY2'
+import sys
+s = open(sys.argv[1]).read()
+a = "    sets = allow4_sets(ours)\n    flushed = 0\n"
+assert s.count(a) == 1
+open(sys.argv[2], "w").write(s.replace(a, "    sets = [x for x in allow4_sets(ours) if x[1] == 'sw_guard']\n    flushed = 0\n"))
+PY2
+arm close_narrow.mutation_applied 1 "$(grep -c "if x\[1\] == 'sw_guard'\]" "$G/sw-guard.narrow")"
+out=$(python3 -I "$G/sw-guard.narrow" window-close "${GO[@]}" --by timer); rc=$?
+echo "  $out"
+arm close_narrow.leftover_seen "1 FAIL 2 1" "$rc $(tok "$out" verdict) $(tok "$out" allow4_left) $(( $(tok "$out" rc) & 1 ))"
+# FM3 failing arm: a build that kills only ONE request's cgroup, not the slice
+setup_net
+spawn_req "$CG/req/rA" "$T/hbA"; spawn_req "$CG/req/rB" "$T/hbB"; sleep 0.8
+sed 's#req = os.path.join("/sys/fs/cgroup", c.a.runner_cgroup.lstrip("/"))#req = os.path.join("/sys/fs/cgroup", c.a.runner_cgroup.lstrip("/"), "rA")#' "$G/sw-guard" > "$G/sw-guard.onereq"
+arm close_onereq.mutation_applied 1 "$(grep -c '"rA")$' "$G/sw-guard.onereq")"
+python3 -I "$G/sw-guard.onereq" window-close "${GO[@]}" --by timer >/dev/null
+arm close_onereq.other_request_outlives 1 "$(alive_hb "$T/hbB")"
+python3 -I "$G/sw-guard" window-close "${GO[@]}" --by operator >/dev/null
+arm close.real_build_then_kills_it 0 "$(alive_hb "$T/hbB")"
+for p in $(cat "$CG/other/cgroup.procs"); do kill -9 "$p" 2>/dev/null; done
+
+echo "== C apply's window line, window-extend, the watchdog belt, status (module level, dev)"
+setup_net
+pyarms partC "$G" "$PX" "${CGP#/}/req" <<'PY'
+import sys, os, json, time, types, subprocess, hashlib, threading, io, contextlib, importlib.machinery, importlib.util
+G, PX, RCG = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, G)
+ld = importlib.machinery.SourceFileLoader("swguard", os.path.join(G, "sw-guard"))
+spec = importlib.util.spec_from_loader("swguard", ld); M = importlib.util.module_from_spec(spec); ld.exec_module(M)
+W = M.W
+def arm(n, want, got):
+    print("ARM %s want=%s got=%s %s" % (n, want, got, "ok" if str(want) == str(got) else "MISMATCH"))
+def tok(line, k):
+    for t in line.split():
+        if t.startswith(k + "="):
+            return t.split("=", 1)[1]
+    return "none"
+a = types.SimpleNamespace(prefix=PX, no_systemd=True, test_build=[], runner_cgroup=RCG, runner_pid=None,
+                          accounts=None, subuid=None, by="operator", until=None)
+c = M.Ctx(a)
+os.makedirs(c.P.run, exist_ok=True); os.makedirs(c.P.etc, exist_ok=True); os.makedirs(c.P.gen, exist_ok=True)
+for f in os.listdir(c.P.run):
+    if f.startswith("window"):
+        os.unlink(os.path.join(c.P.run, f))
+now = int(W.wall_high(c.P.run))
+# apply's window line, three ways
+line, st = M.window_apply(c, (now - 60, now + 3 * 3600 + 120))
+print("   " + line)
+arm("apply.open_line", "OPEN 3h02m skipped", "%s %s %s" % (tok(line, "window"), tok(line, "remaining"), tok(line, "timer")))
+arm("apply.open_line_absolute_end", W.fmt_utc(now + 3 * 3600 + 120), tok(line, "window_end"))
+arm("apply.token_minted_0644", "OPEN 0o644", "%s %s" % (W.read_token(c.P.run)["state"], oct(os.stat(c.P.window_token).st_mode & 0o777)))
+# Shielding FBA-4: a PID 1 timer that would not arm is never PASS: the window
+# line says WARN and so does apply's verdict (everything else still applied)
+real_timer = M.arm_window_timer
+M.arm_window_timer = lambda c_, t_: "FAILED"
+line, st = M.window_apply(c, (now - 60, now + 3 * 3600 + 120))
+M.arm_window_timer = real_timer
+arm("apply.timer_failed_warns", "FAILED timer_failed WARN", "%s %s %s" % (tok(line, "timer"), tok(line, "warn"), M.apply_verdict(line)))
+arm("apply.timer_armed_passes", "PASS", M.apply_verdict(M.window_apply(c, (now - 60, now + 3 * 3600 + 120))[0]))
+line, st = M.window_apply(c, None)
+print("   " + line)
+arm("apply.absent_line_loud", "ABSENT n/a", "%s %s" % (tok(line, "window"), tok(line, "remaining")))
+arm("apply.absent_token_state", "ABSENT", W.read_token(c.P.run)["state"])
+line, st = M.window_apply(c, (now - 7200, now - 60))
+print("   " + line)
+arm("apply.past_end_closes_now", "CLOSED EXPIRED 0", "%s %s %s" % (tok(line, "window"), tok(line, "remaining"), tok(line, "close_rc")))
+arm("apply.past_end_close_by", "restart_expired", W.read_token(c.P.run)["close"]["by"])
+# Shielding FBA-5: after a close, a re-apply that REMOVES the window gives
+# exec its link back (the close downed it; nothing else would raise it)
+arm("apply.absent_after_close_exec_link_back", "0 ABSENT 1", "%d %s %d" % (
+    int(M.link_up("sw-ex0")), M.window_apply(c, None)[1], int(M.link_up("sw-ex0"))))
+# window-extend: one source of truth (site.yaml), operator-typed confirmation
+site = os.path.join(c.P.etc, "site.yaml")
+def write_site(end):
+    open(site, "w").write("mode: DIRECT\nwindow_start: %s\nwindow_end: %s\n" % (W.fmt_utc(now - 7200), end))
+# FBA-1 fixtures. A ruleset here is a REAL nft transaction; the stand-in for
+# `sw-ns.py load` (exercised for real by apply in c8-l3-smoke) runs exactly
+# the file handed to it against the kernel and hashes it, so an arm sees
+# WHICH ruleset was loaded, not merely that one was.
+RS_A = "flush set netdev sw_p_swexec allow4\nadd element netdev sw_p_swexec allow4 { 192.0.2.10/32 }\n"
+RS_B = "flush set netdev sw_p_swexec allow4\nadd element netdev sw_p_swexec allow4 { 192.0.2.10/32, 192.0.2.99/32 }\n"
+sha = lambda t: hashlib.sha256(t.encode()).hexdigest()
+rs = os.path.join(c.P.gen, "ruleset.nft")
+open(rs, "w").write(RS_A)
+prof = os.path.join(PX, "operator-profile.yaml")
+open(prof, "w").write("fixture: profile\n")
+open(os.path.join(c.P.gen, "profile.yaml"), "w").write("fixture: profile\n")    # apply's root copy
+loads = []
+def fake_ns(*args):
+    if args and args[0] == "load":
+        pth = args[list(args).index("--ruleset") + 1]
+        loads.append(hashlib.sha256(open(pth, "rb").read()).hexdigest())
+        subprocess.run(["nft", "-f", pth], check=True)
+    return types.SimpleNamespace(stdout="SW-NS load verdict=PASS tables=3\n", returncode=0)
+M.Ctx.ns = lambda self, *args: fake_ns(*args)     # cmd_window_extend builds its own Ctx
+def record_apply(end):
+    """What a SUCCESSFUL apply leaves for extend, by apply's own producer."""
+    write_site(end)
+    rec = M.applied_extend_record(c, M.H.gen_module().load_site(site), rs, M.H.sha256_file(rs), prof)
+    M.H.write_atomic(c.P.applied, json.dumps(dict({"window": "OPEN"}, **rec)), 0o644)
+def ext(until, rc=False):
+    a.until = until
+    try:
+        r = M.cmd_window_extend(a)
+        return ("PASS", r) if rc else "PASS"
+    except M.Fail as e:
+        return "FAIL:" + str(e).split()[0]
+def exec_allow4():
+    return sum(n for _f, t_, n in M.allow4_sets() if t_ == "sw_p_swexec")
+new_end = W.fmt_utc(now + 7200)
+record_apply(W.fmt_utc(now - 60))
+write_site(W.fmt_utc(now - 60))
+arm("extend.until_must_match_site", "FAIL:site.yaml", ext(new_end))
+write_site(W.fmt_utc(now - 30))
+arm("extend.past_until_refused", "FAIL:--until", ext(W.fmt_utc(now - 30)))
+write_site(new_end)
+arm("extend.match_passes", "PASS", ext(new_end))
+t = W.read_token(c.P.run)
+arm("extend.token_reopened", "OPEN %s" % new_end, "%s %s" % (t["state"], t["end_wall"]))
+arm("extend.extend_block_for_runner", "operator %s" % new_end, "%s %s" % (t["extend"]["by"], t["extend"]["new_end"]))
+arm("extend.allow4_refilled_links_up", "1 1", "%d %d" % (sum(n for _f, _t, n in M.allow4_sets()), int(M.link_up("sw-ex0"))))
+# Shielding FBA-1, arm A: a REFUSED apply re-ran the generator and left a
+# WIDER ruleset.nft; extend loads only the copy the last SUCCESSFUL apply
+# recorded, so the kernel holds the applied scope
+open(rs, "w").write(RS_B)
+arm("fba1.refused_apply_ruleset_never_loaded", "PASS 1 %s" % sha(RS_A)[:16], "%s %d %s" % (ext(new_end), exec_allow4(), loads[-1][:16]))
+# arm B: scope drift outside the window keys (ROE narrowed alongside the end)
+open(site, "a").write('competition_prefixes: ["198.51.100.0/24"]\n')
+arm("fba1.site_drift_refused", "FAIL:inputs_changed_since_apply:site", ext(new_end))
+write_site(new_end)
+open(prof, "a").write("changed: 1\n")
+arm("fba1.profile_drift_refused", "FAIL:inputs_changed_since_apply:profile", ext(new_end))
+open(prof, "w").write("fixture: profile\n")
+ars = os.path.join(c.P.gen, "applied-ruleset.nft")
+keep = open(ars).read(); open(ars, "w").write(RS_B)
+arm("fba1.applied_copy_changed_refused", "FAIL:no", ext(new_end))
+open(ars, "w").write(keep)
+arm("fba1.window_keys_only_change_passes", "PASS 1", "%s %d" % (ext(new_end), exec_allow4()))
+# FBA-4: extend with a timer PID 1 would not arm says WARN (rc 2), never PASS
+M.arm_window_timer = lambda c_, t_: "FAILED"
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    r = ext(new_end, rc=True)
+M.arm_window_timer = real_timer
+arm("extend.timer_failed_not_pass", "2 WARN timer_failed", "%s %s %s" % (
+    r[1] if isinstance(r, tuple) else r, tok(buf.getvalue().strip().splitlines()[-1], "verdict"),
+    tok(buf.getvalue().strip().splitlines()[-1], "warn")))
+open(site, "w").write("mode: DIRECT\n")
+arm("extend.no_window_declared_refused", "FAIL:no", ext(new_end))
+# the watchdog belt: a minted window whose end passed with the token still
+# OPEN (the timer was masked or missed) is closed by the watchdog tick; one
+# still inside its end is never touched (the other direction first)
+M.H.write_atomic(c.P.applied, json.dumps({"window": "OPEN"}), 0o644)
+st0 = M.watchdog_tick(c, {"swexec": (2000, 2000)}, {})
+arm("watchdog.leaves_open_window_alone", "None OPEN 1", "%s %s %d" % (
+    st0.get("window_close_rc"), W.read_token(c.P.run)["state"], int(M.link_up("sw-ex0"))))
+t = W.read_token(c.P.run); t.update(end_wall=W.fmt_utc(now - 5), state="OPEN"); t.pop("extend", None)
+M._write_token(c.P, t)
+st = M.watchdog_tick(c, {"swexec": (2000, 2000), "swarnam": (2100, 2100), "swrelay": (2200, 2200)}, {})
+t = W.read_token(c.P.run)
+arm("watchdog.closes_expired_open_window", "CLOSED watchdog 0 CLOSED", "%s %s %s %s" % (
+    t["state"], t["close"]["by"], st.get("window_close_rc"), st.get("window_state")))
+st2 = M.watchdog_tick(c, {"swexec": (2000, 2000)}, {})
+arm("watchdog.closes_once", "None", str(st2.get("window_close_rc")))
+# Geiger O14: verify's facts count the KERNEL, not the close record's claim
+subprocess.run(["nft", "add", "element", "netdev", "sw_p_swexec", "allow4", "{ 192.0.2.10/32 }"], check=True)
+wfx = M.window_facts(c)
+arm("facts.count_kernel_not_record", "1 0", "%d %s" % (wfx["allow4_elements"], W.read_token(c.P.run)["close"]["rc"]))
+subprocess.run(["nft", "flush", "set", "netdev", "sw_p_swexec", "allow4"], check=True)
+# FBA-3: the leash set is what the predicate OPENED (token, both high-water
+# slots) and their directory; FBA-4: the timer fact is always reported
+arm("facts.perm_derived_from_reads", "['window.high', 'window.high.alt', 'window.json'] 1",
+    "%s %d" % (sorted(os.path.basename(x) for x in wfx["perm"]["files"]), int(wfx["perm"]["dirs"] == [c.P.run])))
+arm("facts.timer_fact_reported", "skipped", wfx["timer"]["source"])
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    M.cmd_status(a)
+l = buf.getvalue().strip().splitlines()[-1]
+arm("status.window_tokens", "CLOSED 0 EXPIRED", "%s %s %s" % (tok(l, "window_state"), tok(l, "window_closed_rc"), tok(l, "window_remaining")))
+
+# Shielding FBA-2: links resolved through the generator's own contract path,
+# default inverted. Modules are pinned for these arms (swhost reloads them
+# from disk on every call), then put back.
+gen0, ns0 = M.H.gen_module(), M.H.ns_module()
+real_g, real_n = M.H.gen_module, M.H.ns_module
+M.H.gen_module, M.H.ns_module = (lambda: gen0), (lambda: ns0)
+base_ls = M.window_link_sets()
+arm("links.today_exec_down_agent_kept", "['sw-ex0'] ['sw-ag0', 'sw-ex0'] []", "%s %s %s" % (
+    base_ls["competition"], base_ls["all"], base_ls["unmapped"]))
+P0, R0 = list(gen0.PRINCIPALS), dict(ns0.PRINCIPALS)
+# a `competition: none` principal WITH infra reach (a future TCP-ONLY front)
+gen0.PRINCIPALS = P0 + [{"name": "swfront", "ns": "exec", "contract": ("principals", "swfront"),
+                         "competition": "none", "infra": True, "dnat_target": False}]
+ns0.PRINCIPALS = dict(R0, swfront={"kind": "exec", "host_if": "sw-fr0", "peer_if": "sw-fr0p"})
+arm("links.none_with_infra_is_downed", "['sw-ex0', 'sw-fr0'] []", "%s %s" % (
+    M.window_link_sets()["competition"], M.window_link_sets()["unmapped"]))
+# a principal whose contract row does not resolve, and a contract link no
+# principal maps: both unmapped; the link is downed; the close FAILs (bit 32)
+gen0.PRINCIPALS = P0 + [{"name": "swghost", "ns": "exec", "contract": ("principals", "swnosuch"),
+                         "competition": "allow", "infra": False, "dnat_target": False}]
+ns0.PRINCIPALS = dict(R0, swlone={"kind": "exec", "host_if": "sw-lo0", "peer_if": "sw-lo0p"})
+ls = M.window_link_sets()
+crc, cf = M.window_close_actions(c)
+arm("links.unmapped_is_downed_and_fails_close", "['sw-ex0', 'sw-lo0'] ['swghost', 'link:sw-lo0'] 32 2",
+    "%s %s %d %d" % (ls["competition"], ls["unmapped"], crc & 32, cf["links_unmapped"]))
+gen0.PRINCIPALS, ns0.PRINCIPALS = P0, R0
+M.H.gen_module, M.H.ns_module = real_g, real_n
+
+# Shielding FBA-9, FM2's designed test arm: a forward clock step closes the
+# window early (detected), and the operator's window-extend restores it
+record_apply(W.fmt_utc(now + 3 * 3600))
+arm("fm2.window_open_before_step", "PASS OPEN", "%s %s" % (ext(W.fmt_utc(now + 3 * 3600)), W.read_token(c.P.run)["state"]))
+step = int(time.time()) + 10 * 365 * 86400
+W.wall_high(c.P.run, now=step)              # a persisting process saw the stepped clock
+ev = W.evaluate(W.read_token(c.P.run), c.P.run)
+arm("fm2.forward_step_closes_detected", "True True True", "%s %s %s" % (ev["expired"], "wall" in ev["arms"], ev["disagree"]))
+M.H.write_atomic(c.P.applied, json.dumps(dict(json.load(open(c.P.applied)), window="OPEN")), 0o644)
+M.watchdog_tick(c, {"swexec": (2000, 2000)}, {})       # the belt closes it, as the timer would
+arm("fm2.closed_allow4_empty", "CLOSED 0", "%s %d" % (W.read_token(c.P.run)["state"], M.allow4_left()))
+def status_tok(k):
+    b = io.StringIO()
+    with contextlib.redirect_stdout(b):
+        M.cmd_status(a)
+    return tok(b.getvalue().strip().splitlines()[-1], k)
+arm("fm2.status_shows_high_ahead", 1, int(int(status_tok("wall_high_ahead_s")) > W.SKEW_S))
+runner_mem = dict(W._SEEN_HIGH)             # what a long-lived runner still remembers
+# the failing arm first: a test build of window-extend WITHOUT the re-base
+src = open(os.path.join(G, "sw-guard")).read()
+rb = "            W.rebase_high(P.run, rt)"
+open(os.path.join(G, "sw-guard.norebase"), "w").write(src.replace(rb, "            pass"))
+ld2 = importlib.machinery.SourceFileLoader("swguard_norebase", os.path.join(G, "sw-guard.norebase"))
+M2 = importlib.util.module_from_spec(importlib.util.spec_from_loader("swguard_norebase", ld2)); ld2.exec_module(M2)
+M2.Ctx.ns = lambda self, *args: fake_ns(*args)
+until2 = W.fmt_utc(int(time.time()) + 3600)
+write_site(until2)
+a.until = until2
+with contextlib.redirect_stdout(io.StringIO()):
+    try:
+        M2.cmd_window_extend(a)
+    except M2.Fail:
+        pass
+t = W.read_token(c.P.run)
+arm("fm2.failing_arm_without_rebase_stays_closed", "1 CLOSED True", "%d %s %s" % (
+    src.count(rb), t["state"], W.evaluate(t, c.P.run, persist=False)["expired"]))
+# the real build: one operator command, the window is OPEN again and refilled
+r = ext(until2)
+t = W.read_token(c.P.run)
+fresh = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import swwindow as W; "
+                        "print(W.evaluate(W.read_token(sys.argv[2]), sys.argv[2], persist=False)['expired'])", G, c.P.run],
+                       capture_output=True, text=True).stdout.strip()
+arm("fm2.extend_recovers", "PASS OPEN 1 False False", "%s %s %d %s %s" % (
+    r, t["state"], int(M.allow4_left() > 0), W.evaluate(t, c.P.run, persist=False)["expired"], fresh))
+W._SEEN_HIGH.clear(); W._SEEN_HIGH.update(runner_mem)
+arm("fm2.long_lived_process_honours_rebase", False, W.evaluate(t, c.P.run, persist=False)["expired"])
+arm("fm2.extend_records_old_high_and_clears_lead", "%s 0" % W.fmt_utc(step), "%s %s" % (
+    t["extend"].get("high_rebased_from"), status_tok("wall_high_ahead_s")))
+
+# Shielding FBA-6: a re-apply after the end never lets the kernel hold a
+# filled allow4. A poller reads the active ruleset generation (what packets
+# see) throughout; the load's own transaction flushes what it declares.
+RS_FULL = ("table netdev sw_p_swexec\ndelete table netdev sw_p_swexec\ntable inet sw_guard\ndelete table inet sw_guard\n"
+           "table netdev sw_p_swexec {\n    set comp4 {\n        type ipv4_addr\n        flags interval\n"
+           "        elements = { 192.0.2.0/24 }\n    }\n    set allow4 {\n        type ipv4_addr\n        flags interval\n"
+           "        elements = { 192.0.2.10/32, 192.0.2.11/32 }\n    }\n}\n"
+           "table inet sw_guard {\n    set allow4 {\n        type ipv4_addr\n        flags interval\n"
+           "        elements = { 192.0.2.10/32 }\n    }\n}\n")
+rsf = os.path.join(c.P.gen, "ruleset-full.nft")
+open(rsf, "w").write(RS_FULL)
+arm("fba6.flush_set_derived_from_transaction", "[('netdev', 'sw_p_swexec'), ('inet', 'sw_guard')]", M.allow4_tables_in(RS_FULL))
+def watched(fn):
+    stop, seen = threading.Event(), []
+    def poll():
+        while not stop.is_set():
+            r = subprocess.run(["nft", "-j", "list", "ruleset"], capture_output=True, text=True)
+            try:
+                seen.append(sum(len(x["set"].get("elem", []) or []) for x in json.loads(r.stdout)["nftables"]
+                                if "set" in x and x["set"]["name"] == "allow4" and x["set"]["table"].startswith("sw_")))
+            except (ValueError, KeyError):
+                pass
+    th = threading.Thread(target=poll); th.start(); time.sleep(0.3)
+    try:
+        fn()
+    finally:
+        time.sleep(0.3); stop.set(); th.join()
+    return max(seen or [-1]), len(seen)
+past = (now - 7200, now - 60)
+M.window_close(c, "operator")               # the window has ended: allow4 empty, exec down
+arm("fba6.precondition_closed_empty", "CLOSED 0", "%s %d" % (W.read_token(c.P.run)["state"], M.allow4_left()))
+subprocess.run(["ip", "link", "set", "sw-ex0", "up"], check=True)      # as a holder restart leaves it
+mx, n = watched(lambda: M.load_and_window(c, past, rsf))
+arm("fba6.expired_apply_never_fills_allow4", "0 0 CLOSED 1", "%d %d %s %d" % (
+    mx, int(M.link_up("sw-ex0")), W.read_token(c.P.run)["state"], int(n >= 10)))
+# the instrument is not blind: the old order (load full, then close) is seen
+subprocess.run(["ip", "link", "set", "sw-ex0", "up"], check=True)
+mx2, n2 = watched(lambda: (fake_ns("load", "--ruleset", rsf), M.window_apply(c, past)))
+arm("fba6.instrument_sees_load_then_close", "1 0", "%d %d" % (int(mx2 > 0), M.allow4_left()))
+PY
+
+echo "== E the sink's Tier B view of the window (stamped, never stops recording)"
+sinkrun() { # token-state -> last sink_heartbeat window fields
+  rm -rf "$T/sk"; mkdir -p "$T/sk/log"
+  python3 -I - "$G" "$T/sk/window.json" "$1" <<'PY'
+import sys, json, time; sys.path.insert(0, sys.argv[1]); import swwindow as W
+now = int(time.time()); t = W.mint("/mnt/sk", (now - 60, now + 3600))
+if sys.argv[3] == "CLOSED":
+    t["state"] = "CLOSED"
+json.dump(t, open(sys.argv[2], "w"))
+PY
+  printf '{"necromancer_id":"fx","machine_label":"fx","swarm":"swarnam","hb_s":1,"window_token":"%s","writers":[{"name":"runner","uid":4242,"cgroup":"/none"}]}' "$T/sk/window.json" > "$T/sk/cfg.json"
+  python3 -I "$G/sw-sinkd.py" --config "$T/sk/cfg.json" --log-dir "$T/sk/log" --socket "$T/sk/s.sock" --max-seconds 2.5 >/dev/null 2>&1
+  python3 -c 'import json,sys
+r=[json.loads(l)["proj"] for l in open(sys.argv[1]) if l.strip()]
+h=[x["f"] for x in r if x["kind"]=="sink_heartbeat"]
+print(h[-1].get("window_state"), h[-1].get("window_clock_disagree"), sum(1 for x in r if x["kind"]=="sink_stop")) if h else print("none")' "$T/sk/log/chain.jsonl"
+}
+arm sink.stamps_open "OPEN 0 1" "$(sinkrun OPEN)"
+arm sink.stamps_closed_and_keeps_recording "CLOSED 0 1" "$(sinkrun CLOSED)"
+
+echo "== D D-HOLD-A: re-apply detects stale holders and restarts them"
+pyarms partD "$G" "$PX" <<'PY'
+import sys, os, json, subprocess, time, importlib.machinery, importlib.util, types
+G, PX = sys.argv[1], sys.argv[2]
+sys.path.insert(0, G)
+ld = importlib.machinery.SourceFileLoader("swguard", os.path.join(G, "sw-guard"))
+spec = importlib.util.spec_from_loader("swguard", ld); M = importlib.util.module_from_spec(spec); ld.exec_module(M)
+def arm(n, want, got):
+    print("ARM %s want=%s got=%s %s" % (n, want, got, "ok" if str(want) == str(got) else "MISMATCH"))
+a = types.SimpleNamespace(prefix=PX, no_systemd=True, test_build=[], runner_cgroup="x", runner_pid=None,
+                          accounts=None, subuid=None)
+c = M.Ctx(a)
+ns = M.H.ns_module()
+os.makedirs(c.P.run, exist_ok=True)
+cfg = {"uid": 2000, "gid": 2000, "workspace": "/w", "subuid": "3000:60000", "reserved_uids": [2100],
+       "agent_home": "/h", "agent_rw": [], "runner_dir": "/r", "dns_args": [], "run": c.P.run}
+procs = []
+def holder():
+    # Geiger F5: never on the harness's capture pipe, and always reaped (finally, below)
+    p = subprocess.Popen(["sleep", "1000"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL); procs.append(p); return p.pid
+def fake_up(c_, cf):        # stands in for `sw-ns.py up` (needs the full stack)
+    st = ns.load_state(c_.P.run); st["pids"] = {"swexec": holder(), "agent": holder()}
+    ns.save_state(c_.P.run, st); M.record_holder_ident(c_, cf)
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        with open("/proc/%d/stat" % pid) as f:
+            return int(f.read().split(") ", 1)[1].split()[0] != "Z")
+    except OSError:
+        return 0
+try:
+  fake_up(c, cfg)
+  arm("hold.fresh_not_stale", "True []", "%s %s" % M.holder_staleness(c, cfg))
+  cfg2 = dict(cfg, reserved_uids=[2100, 2200])
+  alive_, why = M.holder_staleness(c, cfg2)
+  arm("hold.config_change_is_stale", "config", ",".join(why))
+  old = dict(ns.load_state(c.P.run)["pids"])
+  M.ns_up = lambda c_: fake_up(c_, cfg2)          # the new apply's config
+  r, f, o, n = M.restart_holders(c, cfg2)
+  arm("hold.restarted_graded", "2 0", "%d %d" % (r, f))
+  arm("hold.old_holders_gone", "0 0", "%d %d" % (alive(old["swexec"]), alive(old["agent"])))
+  arm("hold.new_holders_alive", "1 1", "%d %d" % (alive(n["swexec"]), alive(n["agent"])))
+  arm("hold.not_stale_after_restart", "[]", str(M.holder_staleness(c, cfg2)[1]))
+  # Geiger O16 / F4: pid REUSE, the SAME pid with a start time other than the
+  # recorded one, is never ours; and a restart under that record never
+  # signals it (the start-time limb is what stops it)
+  rec_ = M.read_holder_ident(c.P); pid_ = rec_["pids"]["swexec"]
+  forged = dict(rec_, starts=dict(rec_["starts"], swexec="1"))
+  arm("hold.same_pid_other_start_not_ours", "True False", "%s %s" % (
+      M.holder_ours(pid_, "swexec", rec_), M.holder_ours(pid_, "swexec", forged)))
+  M.H.write_atomic(c.P.holder_ident, json.dumps(forged), 0o644)
+  r, f, o, n = M.restart_holders(c, cfg2)
+  arm("hold.same_pid_other_start_survives_restart", "1 1", "%d %d" % (alive(pid_), int(n["swexec"] != pid_)))
+  M.record_holder_ident(c, cfg2)
+  # code change: a different sw-ns.py than the holders were started from
+  rec = M.read_holder_ident(c.P); rec["code_sha256"] = "0" * 64
+  M.H.write_atomic(c.P.holder_ident, json.dumps(rec), 0o644)
+  arm("hold.code_change_is_stale", "code", ",".join(M.holder_staleness(c, cfg2)[1]))
+  M.record_holder_ident(c, cfg2)
+  # a recycled pid: the state names a process this tool did NOT start (its
+  # start time differs from the one recorded). Never killed by the restart.
+  foreign = subprocess.Popen(["sleep", "1000"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL); procs.append(foreign)
+  st = ns.load_state(c.P.run); st["pids"]["agent"] = foreign.pid; ns.save_state(c.P.run, st)
+  arm("hold.substituted_pid_is_stale", "not_ours:agent", ",".join(M.holder_staleness(c, cfg2)[1]))
+  r, f, o, n = M.restart_holders(c, cfg2)
+  arm("hold.foreign_process_never_killed", 1, alive(foreign.pid))
+  arm("hold.restart_after_recycle_graded", "0", str(f))
+  # failing arm of the grading: a restart that cannot bring holders back is
+  # failed>0 (apply then exits non-zero naming it)
+  M.ns_up = lambda c_: None
+  M.record_holder_ident(c, cfg2)
+  r, f, o, n = M.restart_holders(c, dict(cfg2, reserved_uids=[1]))
+  arm("hold.failed_restart_graded", "0 1", "%d %d" % (r, min(f, 1)))
+finally:
+  for p in procs:
+      p.kill()
+      p.wait()
+PY
+
+# Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
+# arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
+# arm added without raising the pin is a FAIL too (the pin is a decision).
+PINNED_ARMS=125
+V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
+echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
+[ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1
+[ $BAD -gt 100 ] && BAD=100
+exit $BAD

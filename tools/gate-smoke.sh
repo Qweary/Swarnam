@@ -39,7 +39,7 @@ r=$?; [ "$r" = 0 ] && echo "rc=0  PASS" || { echo "rc=$r ***MISMATCH, want 0***"
 
 echo; echo "## core address rules"
 L "nmap -sV 192.0.2.20" 0;  L "nmap -sV 198.51.100.20" 0; L "nmap -sV 203.0.113.20" 0
-L "nmap -sV 192.0.2.1"  1;  L "nmap -sV 198.18.0.20" 1; L "nmap -sV 8.8.8.8"       1
+L "nmap -sV 192.0.2.1"  1;  L "nmap -sV 198.18.0.20" 1; L "nmap -sV 198.19.0.0/16" 1
 L "nmap -sV dc01.team1.local" 2
 L "ssh jumpbox 'nmap -sV -T2 -p 22,445 192.0.2.20'" 0
 L "ssh jumpbox 'nmap -sV 192.0.2.1'"                1

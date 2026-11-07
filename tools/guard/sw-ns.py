@@ -179,6 +179,7 @@ CLONE_NEWPID = 0x20000000
 CLONE_NEWNET = 0x40000000
 CLONE_PIDFD = 0x00001000
 CLONE_INTO_CGROUP = 0x200000000
+CLONE_PARENT = 0x00008000
 
 MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC = 1, 2, 4, 8
 MS_REMOUNT, MS_BIND, MS_REC = 32, 4096, 16384
@@ -296,7 +297,15 @@ def build_seccomp_program():
     prog.append(("RET", RET_ALLOW))
     prog.append(("LABEL", "deny"))
     prog.append(("RET", RET_EPERM))
-    # resolve labels
+    return assemble(prog)
+
+
+def assemble(prog):
+    """Resolve a label program (LD k / JEQ k, true, false / RET k / LABEL
+    name; "next" falls through) into classic-BPF (code, jt, jf, k). Shared by
+    D13-A above and the runner's setuid fence (sw-runner-fence.py), so there
+    is one assembler; D13-A's bytes are unchanged by the split."""
+    LD, JEQ, RET = 0x20, 0x15, 0x06
     labels, idx = {}, 0
     for ins in prog:
         if ins[0] == "LABEL":
@@ -323,7 +332,12 @@ def build_seccomp_program():
 
 
 def install_seccomp():
-    prog = build_seccomp_program()
+    load_filter(build_seccomp_program())
+
+
+def load_filter(prog):
+    """Install an assembled filter on the calling thread (no_new_privs, or
+    CAP_SYS_ADMIN, must already hold)."""
     buf = b"".join(struct.pack("=HBBI", c, jt, jf, k) for c, jt, jf, k in prog)
     filt = ctypes.create_string_buffer(buf, len(buf))
 
@@ -897,7 +911,7 @@ class CloneArgs(ctypes.Structure):
                                                "stack", "stack_size", "tls", "set_tid", "set_tid_size", "cgroup")]
 
 
-def spawn_into_cgroup(argv, cgroup_dir, env=None, stdio=(0, 1, 2)):
+def spawn_into_cgroup(argv, cgroup_dir, env=None, stdio=(0, 1, 2), parent=False):
     """Create a child directly in `cgroup_dir` and exec argv there.
 
     Returns (pid, pidfd, into_cgroup) where into_cgroup is "clone3" (the child
@@ -922,9 +936,12 @@ def spawn_into_cgroup(argv, cgroup_dir, env=None, stdio=(0, 1, 2)):
     c_env = (ctypes.c_char_p * (len(envl) + 1))(*envl, None)
     pidfd = ctypes.c_int(-1)
     ca = CloneArgs()
-    ca.flags = CLONE_INTO_CGROUP | CLONE_PIDFD
+    # parent=True (the runner's spawner, sw-runner-fence.py): CLONE_PARENT, so
+    # the child is the RUNNER's child (it waits on it as before) while it
+    # inherits the spawner's credentials and seccomp state, never the runner's.
+    ca.flags = CLONE_INTO_CGROUP | CLONE_PIDFD | (CLONE_PARENT if parent else 0)
     ca.pidfd = ctypes.addressof(pidfd)
-    ca.exit_signal = signal.SIGCHLD
+    ca.exit_signal = 0 if parent else signal.SIGCHLD   # clone3 refuses one with CLONE_PARENT: the child takes the caller's (SIGCHLD)
     ca.cgroup = cgfd
     try:
         pid = libc.syscall(sysnr("clone3"), ctypes.byref(ca), ctypes.sizeof(ca))
@@ -933,9 +950,9 @@ def spawn_into_cgroup(argv, cgroup_dir, env=None, stdio=(0, 1, 2)):
     how = "clone3"
     if pid == -1:
         e = ctypes.get_errno()
-        if e not in (errno.ENOSYS, errno.E2BIG, errno.EINVAL, errno.EOPNOTSUPP, 0):
-            os.close(cgfd)
-            raise SpawnError(e, f"clone3 into cgroup: {os.strerror(e)}")
+        if parent or e not in (errno.ENOSYS, errno.E2BIG, errno.EINVAL, errno.EOPNOTSUPP, 0):
+            os.close(cgfd)                 # parent mode has no fork fallback: a forked
+            raise SpawnError(e, f"clone3 into cgroup: {os.strerror(e)}")   # child is not the runner's
         how = "fallback"
         try:
             pid = os.fork()

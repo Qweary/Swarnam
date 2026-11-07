@@ -145,6 +145,267 @@ def unb64(s):
     return base64.b64decode(s, validate=True)
 
 
+def argv_area(argv):
+    """The argument area execve builds from `argv` (str or bytes items): each
+    argument followed by one NUL. This is exactly what the kernel puts
+    between mm->arg_start and mm->arg_end, so the runner's `spawn_digest`
+    and the tracer's `argv` are the same bytes (PROTOCOL 4b)."""
+    return b"".join((a if isinstance(a, bytes) else os.fsencode(a)) + b"\0" for a in argv)
+
+
+def argv_area_digest(argv):
+    return sha256_hex(argv_area(argv))
+
+
+def argv_split(area):
+    """Arguments of an argument area (inverse of argv_area). A truncated area
+    has no final NUL: its last item is the partial argument."""
+    parts = area.split(b"\0")
+    if parts and parts[-1] == b"":
+        parts.pop()
+    return parts
+
+
+# ───────────── placement constructors (PROTOCOL 4b, review F1, F4, F8) ─────────────
+# ONE definition of every argument area and environment a runner placement is
+# exec'd with, built from an opening record's OWN fields plus the root-written
+# runner config, and of the runner unit's start chain, built from the shipped
+# unit's ExecStart. The runner spawns and records through these, the fence's
+# spawner builds the join prefix and the environment through them, the fence
+# computes its exec of the runner through `fence_runner_argv`, and verify
+# REBUILDS each expected area from the record (or the unit) and requires byte
+# equality with what the kernel read. spawn_digest is a redundant witness only.
+# Workspace operations, run by a DROPPED child inside the exec view (K5).
+# Every path is resolved from the workspace directory fd with openat2
+# RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV.
+WSOP = r'''
+import ctypes, hashlib, json, os, socket, stat, sys
+libc = ctypes.CDLL(None, use_errno=True)
+class How(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
+RES = 0x01 | 0x02 | 0x04 | 0x08
+O_PATH = getattr(os, "O_PATH", 0o10000000)
+def oat2(dfd, path, flags, mode=0):
+    h = How(flags | os.O_CLOEXEC, mode, RES)
+    fd = libc.syscall(437, dfd, os.fsencode(path), ctypes.byref(h), ctypes.sizeof(h))
+    if fd < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+    return fd
+def say(**k):
+    os.write(2, b"SWOP " + json.dumps(k, sort_keys=True).encode() + b"\n")
+def wall(fd, b):
+    mv = memoryview(b)
+    while mv:
+        mv = mv[os.write(fd, mv):]
+op, ws = sys.argv[1], sys.argv[2]
+try:
+    if op == "tcp":
+        s = socket.create_connection((ws, int(sys.argv[3])), timeout=float(sys.argv[4]))
+        s.settimeout(None)
+        while True:
+            b = os.read(0, 65536)
+            if not b:
+                break
+            s.sendall(b)
+        s.shutdown(socket.SHUT_WR)
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            wall(1, b)
+        s.close()
+        os.write(2, b"SWOP-EOF\n")      # the response is complete: the call window closes (N-R3-1)
+        sys.exit(0)
+    wfd = os.open(ws, O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    if op == "cd":
+        d = oat2(wfd, sys.argv[3], O_PATH | os.O_DIRECTORY)
+        os.fchdir(d)
+        argv = sys.argv[5:]
+        os.execvp(argv[0], argv)
+    elif op == "put":
+        rel, mode, replace = sys.argv[3], int(sys.argv[4], 8), sys.argv[5] == "1"
+        parent, name = os.path.split(rel)
+        if name in ("", ".", ".."):
+            raise OSError(22, "bad file name")
+        pfd = oat2(wfd, parent or ".", O_PATH | os.O_DIRECTORY)
+        tmp = (".sw-put-%d" % os.getpid()) if replace else name
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=pfd)
+        h, n = hashlib.sha256(), 0
+        while True:
+            b = os.read(0, 1 << 20)
+            if not b:
+                break
+            h.update(b); n += len(b); wall(fd, b)
+        os.fchmod(fd, mode); os.fsync(fd); os.close(fd)
+        if replace:
+            os.rename(tmp, name, src_dir_fd=pfd, dst_dir_fd=pfd)
+        say(ok=True, digest=h.hexdigest(), bytes=n)
+    elif op == "get":
+        rel, cap = sys.argv[3], int(sys.argv[4])
+        fd = oat2(wfd, rel, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(21, "not a regular file")
+        if st.st_size > cap:
+            raise OSError(27, "file larger than the fetch cap")
+        os.set_blocking(fd, True)
+        h, n = hashlib.sha256(), 0
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            n += len(b)
+            if n > cap:
+                raise OSError(27, "file grew past the fetch cap")
+            h.update(b); wall(1, b)
+        say(ok=True, digest=h.hexdigest(), bytes=n)
+    else:
+        raise OSError(22, "unknown op")
+except OSError as e:
+    say(ok=False, errno=e.errno or 0, why=(e.strerror or str(e))[:60])
+    sys.exit(3)
+'''
+SPAWN_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+WS_PRINCIPAL = "swexec"          # workspace reads and writes run as the exec principal (K5)
+
+
+class PlacementUnderivable(ValueError):
+    """The expected area cannot be built. `side` says whose input is missing:
+    "record" (a runner-written field absent or not in the config: the runner
+    chose it, so verify grades it FAIL) or "config" (the root-written config
+    lacks a key the constructor needs: verify grades it unmeasured)."""
+
+    def __init__(self, side, why):
+        ValueError.__init__(self, "%s:%s" % (side, why))
+        self.side = side
+
+
+def _cfg(cfg, k):
+    if not isinstance(cfg, dict) or cfg.get(k) in (None, ""):
+        raise PlacementUnderivable("config", k)
+    return cfg[k]
+
+
+def join_argv(cfg, principal, tail):
+    """`sw-ns.py exec-join` for `principal`, then the tail. The interpreter is
+    the config's `python` (apply writes it; the runner defaults it to its own
+    interpreter), never a process-local value, so verify rebuilds it."""
+    pr = _cfg(cfg, "principals")
+    row = pr.get(principal) if isinstance(pr, dict) and isinstance(principal, str) else None
+    if not isinstance(row, dict):
+        raise PlacementUnderivable("record", "principal")
+    return [_cfg(cfg, "python"), "-I", _cfg(cfg, "ns_tool"), "exec-join", "--run", _cfg(cfg, "ns_run"),
+            "--principal", principal, "--uid", str(row["uid"]), "--gid", str(row["gid"]),
+            "--cwd", _cfg(cfg, "workspace"), "--"] + list(tail)
+
+
+def shell_argv(cfg, cmd, cwd):
+    """START's tail: bash over the command, from a workspace subdirectory when
+    cwd is not the workspace itself. cmd and cwd are the record's bytes."""
+    sh = ["bash", "--norc", "--noprofile", "-c", os.fsdecode(cmd)]
+    if cwd in (b".", b""):
+        return sh
+    return ["python3", "-I", "-c", WSOP, "cd", _cfg(cfg, "workspace"), os.fsdecode(cwd), "--"] + sh
+
+
+def ws_argv(cfg, op, *args):
+    return ["python3", "-I", "-c", WSOP, op] + list(args)
+
+
+def spawn_env(cfg, principal):
+    """The environment every placement is exec'd with, in a fixed order (the
+    environment area is these strings in this order)."""
+    env = {"PATH": SPAWN_PATH, "HOME": _cfg(cfg, "workspace"), "LANG": "C.UTF-8",
+           "TERM": "dumb", "NMAP_PRIVILEGED": "1", "SW_PRINCIPAL": principal,
+           "PYTHONUNBUFFERED": "1"}            # F7: interpreter prompts are not block-buffered
+    if cfg.get("callback_addr"):
+        env["SW_CALLBACK_ADDR"] = cfg["callback_addr"]
+    return env
+
+
+def env_area(env):
+    """The environment area execve builds from `env` (a dict, in order)."""
+    return b"".join(os.fsencode(k) + b"=" + os.fsencode(v) + b"\0" for k, v in env.items())
+
+
+def _rec(f, k, typ):
+    v = (f or {}).get(k)
+    if not isinstance(v, typ) or (typ is int and isinstance(v, bool)):
+        raise PlacementUnderivable("record", k)
+    return v
+
+
+def _rec_bytes(f, k):
+    try:
+        return unb64(_rec(f, k, str))
+    except (ValueError, binascii.Error):
+        raise PlacementUnderivable("record", k)
+
+
+def placement(cfg, kind, f):
+    """(principal, tail) of the child an opening record spawns, from the
+    record's own fields and the config. kind: start, fetch, call, or input
+    (src put). Raises PlacementUnderivable."""
+    if kind == "start":
+        return _rec(f, "principal", str), shell_argv(cfg, _rec_bytes(f, "cmd"), _rec_bytes(f, "cwd"))
+    if kind == "fetch":
+        return WS_PRINCIPAL, ws_argv(cfg, "get", _cfg(cfg, "workspace"), os.fsdecode(_rec_bytes(f, "path")),
+                                     str(_rec(f, "max", int)))
+    if kind == "input" and (f or {}).get("src") == "put":
+        mode, replace = _rec(f, "mode", int), _rec(f, "replace", bool)
+        return WS_PRINCIPAL, ws_argv(cfg, "put", _cfg(cfg, "workspace"), os.fsdecode(_rec_bytes(f, "path")),
+                                     "%o" % mode, "1" if replace else "0")
+    if kind == "call":
+        chs = _cfg(cfg, "channels")
+        row = chs.get(_rec(f, "channel", str)) if isinstance(chs, dict) else None
+        if not isinstance(row, dict):
+            raise PlacementUnderivable("record", "channel")
+        return row["principal"], ws_argv(cfg, "tcp", row["host"], str(row["port"]),
+                                         str(min(row["timeout_s"] or 30, 30)))
+    raise PlacementUnderivable("record", "kind")
+
+
+def placement_argv(cfg, kind, f):
+    p, tail = placement(cfg, kind, f)
+    return join_argv(cfg, p, tail)
+
+
+def fence_runner_argv(start):
+    """The runner exec the credential fence makes, from the argv it was
+    started with (the unit's ExecStart): the same interpreter invocation
+    (everything before the fence script) over the tail after `--config CFG
+    --`. None when `start` is not a fence invocation (an unfenced unit)."""
+    start = list(start or [])
+    for i in range(1, len(start) - 2):
+        if start[i] == "--config" and start[i + 2] == "--" and i + 3 < len(start):
+            return start[:i - 1] + start[i + 3:]
+    return None
+
+
+def runner_start_chain(start):
+    """The runner unit's start chain, in order: the ExecStart exec, then (for a
+    fence invocation) the fence's exec of the runner by the same process."""
+    nxt = fence_runner_argv(start)
+    return [list(start)] + ([nxt] if nxt else [])
+
+
+_UNIT_UNSAFE = re.compile(r'["\'\\%$;\t]')
+
+
+def execstart_argv(unit_text):
+    """argv of the one `ExecStart=` line of a unit file, or None when it cannot
+    be read without systemd's own parser (no line or several, a prefix
+    character, quoting, escapes, specifiers, variables, several commands).
+    Inside that domain systemd splits on whitespace exactly as this does."""
+    lines = [l.strip()[len("ExecStart="):] for l in unit_text.splitlines()
+             if l.strip().startswith("ExecStart=")]
+    if len(lines) != 1 or not lines[0] or lines[0][0] in "@-:+!|" or _UNIT_UNSAFE.search(lines[0]):
+        return None
+    argv = lines[0].split()
+    return argv if argv and argv[0].startswith("/") else None
+
+
 # ───────────────────────────── schema registry ─────────────────────────────
 # Default-deny: a writer may send only the kinds listed for it, each kind only
 # the fields listed for it. Unknown kind, unknown field, wrong type: refused.
@@ -178,6 +439,21 @@ _HEARTBEAT = {"rseq_high": _I, "write_state": _e("ok", "spooling", "degraded"),
 # start. Verify grades any of them > 0 DEGRADED (runner_write_state).
 _RUNNER_HB = dict(_HEARTBEAT, held=_I, persist_failed=_I, refused_unwritable=_I)
 _RUNNER_HB_OPT = {"held", "persist_failed", "refused_unwritable"}
+# Engagement window (s4e3 W3/W6, design 3.5; PROTOCOL section 3a). Added
+# inside v=1, all optional. `bound`: recurring or persistent requests alive now
+# that carry a window deadline. `window_clock_disagree`: clock-step events
+# (TFD_TIMER_CANCEL_ON_SET) plus arm disagreements beyond skew_s, since start.
+# `window_timer`: which Tier B clocks are armed (`<boot>+<wall>`).
+# `foreign_recurring` (D-E2-B) is RESERVED: one bare count, written only by
+# sw-end (not built); nothing in s4e3 writes it, so it is absent, never 0.
+_WINDOW_STATE = _e("OPEN", "CLOSING", "CLOSED", "ABSENT")
+_WINDOW_HB = {"window_state": _WINDOW_STATE, "window_end": ("strn", 32),
+              "window_remaining_s": ("sint", None), "bound": _I,
+              "window_clock_disagree": _I, "window_timer": ("str", 64),
+              "foreign_recurring": _I}
+_RUNNER_HB.update(_WINDOW_HB)
+_RUNNER_HB_OPT = _RUNNER_HB_OPT | set(_WINDOW_HB)
+_WINDOW_START = {"window_end": ("strn", 32), "window_clamped": _B, "window_absent": _B}
 # Agent-supplied input carried IN the record up to the inline cap (Pentest B1,
 # Shielding F2, Detection FIX-6a). input_inline is null above the cap;
 # input_body_dropped=1 means an over-cap body the input store could not keep.
@@ -197,9 +473,10 @@ RUNNER_KINDS = {
                     "cwd": ("bytes", 4096), "labels": ("str", 512),
                     "minion_claim": ("strn", 64), "principal": ("str", 32),
                     "timeout_s": _I, "run_id": ("strn", 128), "batch_id": ("strn", 128),
-                    "session": ("strn", 64), **_CLIENT},
-              "feed": {"mode", "principal", "minion_claim", "session", "run_id", "client"},
-              "argv": {"cmd"}, "opt": {"client"}, "reserve": True},
+                    "session": ("strn", 64), **_CLIENT, **_WINDOW_START},
+              "feed": {"mode", "principal", "minion_claim", "session", "run_id", "client",
+                       "window_end", "window_clamped", "window_absent"},
+              "argv": {"cmd"}, "opt": {"client"} | set(_WINDOW_START), "reserve": True},
     "input": {"req": True,
               "f": {"idx": _I, "src": _e("stdin", "send", "put"), "digest": _H,
                     "bytes": _I, "body_stored": _B, "path": ("bytesn", 4096),
@@ -213,7 +490,7 @@ RUNNER_KINDS = {
     "end": {"req": True,
             "f": {"rc": ("sint", None), "signal": ("strn", 32),
                   "cause": _e("exit", "signal", "timeout", "oom_kill", "tasks_max",
-                              "runner-restart", "client-signal"),
+                              "runner-restart", "client-signal", "window-close"),
                   "stdout_digest": _H, "stdout_bytes": _I, "stderr_digest": _H,
                   "stderr_bytes": _I, "stdin_digest": _H, "stdin_bytes": _I,
                   "dur_ms": _I, "detached": _I,
@@ -231,6 +508,22 @@ RUNNER_KINDS = {
                 "feed": "*", "opt": {"client"}, "reserve": True},
     "heartbeat": {"req": False, "f": _RUNNER_HB, "feed": "*", "opt": _RUNNER_HB_OPT,
                   "reserve": True},
+    # Engagement window (s4e3 W2, design 3.5). Written by the runner from the
+    # close/extend block that `sw-guard window-close` / `window-extend` (root)
+    # put in the token, so there is one writer of the runner epoch and no
+    # second process ever bumps the runner's anchor. `rc` is the close's own
+    # exit status (FM1: verify reads it from here, never re-derives it).
+    "window_close": {"req": False,
+                     "f": {"closed_by": _e("timer", "operator", "watchdog", "restart_expired"),
+                           "end_wall": ("strn", 32), "killed": _I, "allow4_flushed": _I,
+                           "veths_down": _I, "rc": _I, "foreign_recurring": _I},
+                     "feed": "*", "opt": {"foreign_recurring"}, "reserve": True},
+    "window_extend": {"req": False,
+                      "f": {"old_end": ("strn", 32), "new_end": ("str", 32),
+                            "by": _e("operator"),
+                            # FM2 recovery (FBA-9): the high-water the extend re-based from
+                            "high_rebased_from": ("strn", 32)},
+                      "feed": "*", "opt": {"high_rebased_from"}, "reserve": True},
 }
 
 TRACER_KINDS = {
@@ -253,6 +546,70 @@ TRACER_KINDS = {
                       "feed": "*", "reserve": True},
     "heartbeat": {"req": False, "f": _HEARTBEAT, "feed": "*", "reserve": True},
 }
+
+# s4e3 tracer join (PROTOCOL 4b). Fields ADDED inside v=1, every one `opt`,
+# applied here rather than inside the literals above so the window lane's
+# edits to the same kinds and this block never touch one line.
+#   exec: where the kernel saw it (cg_rel relative to the runner unit, level),
+#     the placement it descends from (place_pid + place_ns = that process's
+#     start time), whether this process IS the placed one (entry), where the
+#     placement came from (origin), and whether the placed process had forked
+#     before this exec (forked).
+#   tracer_counts: emitted (kernel-side per-CPU numbering, summed) and
+#     through_ts (every matching exec before it is in the chain or counted in
+#     events_dropped).
+#   start / call / input(put) / fetch: spawn_digest, sha256 of the argument
+#     area the runner hands to execve (argv_area_digest).
+_TRACER_EXEC_ADD = {"cg_rel": ("str", 255), "cg_level": _I, "place_pid": _I, "place_ns": _I,
+                    "origin": _e("inside", "outside", "unknown"), "entry": _B, "forked": _B}
+TRACER_KINDS["exec"]["f"].update(_TRACER_EXEC_ADD)
+TRACER_KINDS["exec"]["opt"] = set(TRACER_KINDS["exec"].get("opt", ())) | set(_TRACER_EXEC_ADD)
+_TRACER_COUNTS_ADD = {"emitted": _I, "through_ts": ("strn", 40)}
+TRACER_KINDS["tracer_counts"]["f"].update(_TRACER_COUNTS_ADD)
+TRACER_KINDS["tracer_counts"]["opt"] = (set(TRACER_KINDS["tracer_counts"].get("opt", ()))
+                                        | set(_TRACER_COUNTS_ADD))
+# s4e3 detection-review cures (S4E3-REVIEW-DETECTION-TRACER F5, F6, F7), opt:
+#   exec.argv capacity EXEC_ARGV_CAP: the record's cap, at or above the
+#     tracer's read cap (sw-tracer.py ARGV_MAX). The read cap is at least the
+#     largest placement area an honest runner can build inside this schema's
+#     own caps (START cmd 16384, cwd 4096, plus the root-written prefix), so an
+#     honest placement is never truncated (dev/tracer-smoke.sh measures it).
+#   exec.argv_len: the full argument-area length the kernel saw (arg_end -
+#     arg_start), so truncation is a fact verify recomputes, not only a flag.
+#   tracer_counts.received: exec events the wrapper received (verify checks
+#     the chain's exec count against it); exec_lost: exec events whose record
+#     landed nowhere; bpf_errors: helper/runtime errors the kernel side
+#     reported (a lineage-map update that failed among them).
+EXEC_ARGV_CAP = 32768
+TRACER_KINDS["exec"]["f"]["argv"] = ("bytes", EXEC_ARGV_CAP)
+TRACER_KINDS["exec"]["f"]["argv_len"] = _I
+TRACER_KINDS["exec"]["opt"] = TRACER_KINDS["exec"]["opt"] | {"argv_len"}
+_TRACER_COUNTS_ADD2 = {"received": _I, "exec_lost": _I, "bpf_errors": _I}
+TRACER_KINDS["tracer_counts"]["f"].update(_TRACER_COUNTS_ADD2)
+TRACER_KINDS["tracer_counts"]["opt"] = TRACER_KINDS["tracer_counts"]["opt"] | set(_TRACER_COUNTS_ADD2)
+_SPAWN_ADD = {"spawn_digest": _Hn}
+for _k in ("start", "call", "input"):
+    RUNNER_KINDS[_k]["f"].update(_SPAWN_ADD)
+    RUNNER_KINDS[_k]["opt"] = set(RUNNER_KINDS[_k].get("opt", ())) | set(_SPAWN_ADD)
+# PROTOCOL 4b review F1: a put's mode and replace flag, so verify rebuilds its
+# argument area from the record alone (plus the root-written config). opt:
+# present on every put a current runner writes; absent on stdin/send inputs.
+_PUT_ADD = {"mode": ("int", 0o777), "replace": _B}
+RUNNER_KINDS["input"]["f"].update(_PUT_ADD)
+RUNNER_KINDS["input"]["opt"] = set(RUNNER_KINDS["input"].get("opt", ())) | set(_PUT_ADD)
+# PROTOCOL 4b review F8, opt: what the exec'ing task held at the exec (kernel
+# ids from its cred, the effective capability mask, the user-namespace level
+# of its cred) and, for a placed process's own exec, its environment area as
+# the kernel read it (its full length and the sha256 of the bytes read).
+_TRACER_CRED_ADD = {"uid": _I, "euid": _I, "gid": _I, "egid": _I, "cap_eff": _I,
+                    "userns_level": _I, "env_len": _I, "env_digest": _Hn}
+TRACER_KINDS["exec"]["f"].update(_TRACER_CRED_ADD)
+TRACER_KINDS["exec"]["opt"] = TRACER_KINDS["exec"]["opt"] | set(_TRACER_CRED_ADD)
+# A workspace read: the one runner spawn that had no record (PROTOCOL 4b).
+RUNNER_KINDS["fetch"] = {"req": True,
+                         "f": {"path": ("bytes", 4096), "max": _I, **_SPAWN_ADD, **_CLIENT},
+                         "feed": {"client"}, "opt": {"client"} | set(_SPAWN_ADD),
+                         "reserve": True}
 
 FLOWLOG_KINDS = {
     "flowlog_start": {"req": False, "f": {"hb_s": _I, "version": ("str", 32)},
@@ -290,8 +647,12 @@ SINK_KINDS = {
     "sink_heartbeat": {"req": False,
                        "f": {"dup_suppressed": _I, "altered_dup": _I, "refused_peers": _I,
                              "refused_frames": _I, "reserve_refused": _I, "hb_s": _I,
-                             "io_errors": _I},
-                       "feed": "*", "opt": {"io_errors"}, "reserve": True},
+                             "io_errors": _I,
+                             # s4e3 W3: the sink's own Tier B view of the window
+                             "window_state": _WINDOW_STATE, "window_clock_disagree": _I,
+                             "window_timer": ("str", 64)},
+                       "feed": "*", "opt": {"io_errors", "window_state", "window_clock_disagree",
+                                           "window_timer"}, "reserve": True},
     # Detection FIX-5: a short write (ENOSPC partway through a line) left an
     # unterminated fragment. The sink terminates it and writes this record
     # directly behind it; verify grades the pair `incomplete` (DEGRADED).

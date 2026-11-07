@@ -174,17 +174,29 @@ echo "== GEIGER G16/G17: the installed record directory and file"
 # under mktemp, so the real log directory is never loosened even briefly.
 arm log.installed_dir_is_sink_owned_no_group_other "700 swsink" "$(stat -c '%a %U' /var/log/swarnam)"
 arm log.installed_chain_is_sink_owned_group_read "640 swsink" "$(stat -c '%a %U' /var/log/swarnam/chain.jsonl)"
+# r7 replaced check_log_perms(dir, uids) with check_record_perms(reads, uids):
+# the graded set is every path a reader READ a writer's record from (PROTOCOL
+# 9a), so each directory is first READ by the shipped read_chain into a
+# swcommon.Reads and only that derived set is graded. Any exception prints
+# lperm=EXC and no tokens, so every arm below reads empty and goes MISMATCH.
 LPERM='import importlib.machinery, os, sys
-m = importlib.machinery.SourceFileLoader("swv", "/opt/swarnam/guard/sw-verify.py").load_module()
-au = int(sys.argv[2])
-print("real=%s" % m.check_log_perms(sys.argv[1], [(au, au)]))
-d = sys.argv[3]
-open(os.path.join(d, "chain.jsonl"), "a").close()
-os.chmod(os.path.join(d, "chain.jsonl"), 0o666); os.chmod(d, 0o700)
-print("loosened_copy=%s" % m.check_log_perms(d, [(au, au)]))
-os.chmod(os.path.join(d, "chain.jsonl"), 0o640)
-print("restored_copy=%s" % m.check_log_perms(d, [(au, au)]))
-print("agent_owned_if_agent_owned=%s" % m.check_log_perms(sys.argv[1], [(os.stat(sys.argv[1]).st_uid,) * 2]))'
+try:
+    m = importlib.machinery.SourceFileLoader("swv", "/opt/swarnam/guard/sw-verify.py").load_module()
+    def grade(d, uids):
+        reads = m.C.Reads()
+        m.read_chain(d, reads)
+        return m.check_record_perms(reads, uids)
+    au = int(sys.argv[2])
+    print("real=%s" % grade(sys.argv[1], [(au, au)]))
+    d = sys.argv[3]
+    open(os.path.join(d, "chain.jsonl"), "a").close()
+    os.chmod(os.path.join(d, "chain.jsonl"), 0o666); os.chmod(d, 0o700)
+    print("loosened_copy=%s" % grade(d, [(au, au)]))
+    os.chmod(os.path.join(d, "chain.jsonl"), 0o640)
+    print("restored_copy=%s" % grade(d, [(au, au)]))
+    print("agent_owned_if_agent_owned=%s" % grade(sys.argv[1], [(os.stat(sys.argv[1]).st_uid,) * 2]))
+except BaseException as e:
+    print("lperm=EXC:%s" % type(e).__name__)'
 TD=$(mktemp -d); LP=$(python3 -I -B -c "$LPERM" /var/log/swarnam "$AU" "$TD" 2>&1); rm -rf "$TD"
 echo "  predicate: $(tr '\n' ' ' <<<"$LP")"
 arm log.installed_predicate_ok ok "$(grep -o 'real=[a-z_]*' <<<"$LP" | cut -d= -f2)"

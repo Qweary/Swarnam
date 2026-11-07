@@ -35,8 +35,9 @@
 # subordinate range for swexec (AF2); directories; the log directory with an
 # append-only chain (chattr +a where the filesystem supports it); systemd units
 # (one code path: holders and DNS through `sw-ns.py up` inside sw-ns.service);
-# command wrappers; user@ masked and linger off for the agent uids (B4); polkit
-# deny for the agent uids (B6); site.yaml from the template if absent.
+# command wrappers; user@ masked, linger off, cron.deny and at.deny for every
+# guard account (B4, PROTOCOL 4b R-TR-2); polkit deny for every guard account
+# (B6, FBA-8); site.yaml from the template if absent.
 #
 # The append-only step is verified, not assumed, and its outcome is recorded in
 # /etc/swarnam/install.json as append_only=enabled|off|unsupported. Anything but
@@ -208,7 +209,14 @@ step
 # systemd units: one code path (sw-ns.service runs `sw-guard ns-up`, which runs
 # `sw-ns.py up` and `dns-up`); the sw-ns-holder@/sw-ns-agent/sw-dns@ templates
 # are NOT installed, so there is never a second way to start a holder.
-for u in sw-ns.service sw-sinkd.service sw-runner.service sw-relay.service sw-watchdog.service; do
+# sw-window.service/.timer (s4e3 W2): the engagement window dead-man; never
+# enabled, armed by apply with a runtime drop-in carrying the absolute end.
+# sw-tracer.service (s4e3, PROTOCOL 4b): the exec witness, root, its own leaf.
+# It needs bpftrace; without it the unit fails, the operator is not blocked,
+# and verify grades tracer=ABSENT (DEGRADED), which is the honest outcome.
+command -v bpftrace >/dev/null 2>&1 || echo "SW-INSTALL WARN bpftrace not found: sw-tracer will not start; verify grades tracer_absent"
+for u in sw-ns.service sw-sinkd.service sw-runner.service sw-relay.service sw-watchdog.service \
+         sw-window.service sw-window.timer sw-tracer.service; do
   sed "s#@GUARD@#$G#g" "$G/units/$u" > "/etc/systemd/system/$u" || die "unit_$u"
   chmod 644 "/etc/systemd/system/$u"
 done
@@ -220,17 +228,44 @@ wrap() { printf '#!/bin/sh\nexec /usr/bin/python3 -I %s "$@"\n' "$G/$2" > "$1/$2
 wrap /usr/local/sbin sw-guard; wrap /usr/local/sbin sw-launch; wrap /usr/local/bin sw-preflight
 step
 
-# B4: no user manager, no linger for the agent uids; B6: polkit says no
-for a in swarnam swexec swrelay; do
+# B4: no user manager, no linger; B6: polkit says no. PROTOCOL 4b R-TR-2:
+# no execution service outside the runner's cgroup subtree may run commands
+# for a guard account (the tracer would not see them), so EVERY account the
+# registry derives ($ACCOUNTS, from swhost.account_names: the five plus the
+# per-instance DNS accounts) gets: user manager masked, linger off, and an
+# entry in cron.deny and at.deny. None of them is a login account and none
+# has a legitimate crontab or at job. The deny files are written even where
+# cron or at is not installed, so a later install of either starts closed.
+# Where /etc/cron.allow or /etc/at.allow exists it overrides the deny file:
+# an account listed there is reported, never silently left open (the
+# operator's allow file is not edited).
+deny_exec() {  # deny_exec SERVICE: append each account to /etc/SERVICE.deny once
+  f=/etc/$1.deny; allow=/etc/$1.allow
+  [ -e "$f" ] || { install -m 640 -o root -g root /dev/null "$f" || die "${1}_deny_create"; }
+  for a in $ACCOUNTS; do
+    grep -qx -- "$a" "$f" || printf '%s\n' "$a" >> "$f" || die "${1}_deny_$a"
+    if [ -e "$allow" ] && grep -qx -- "$a" "$allow"; then
+      echo "SW-INSTALL WARN $a is listed in $allow, which overrides $f: remove it there (R-TR-2)"
+    fi
+  done
+}
+for a in $ACCOUNTS; do
   uid=$(id -u "$a")
   systemctl mask "user@$uid.service" >/dev/null 2>&1 || die "mask_user_$a"
   loginctl disable-linger "$a" >/dev/null 2>&1 || true
 done
+deny_exec cron
+deny_exec at
 if [ -d /etc/polkit-1/rules.d ]; then
-  cat > /etc/polkit-1/rules.d/50-swarnam-deny.rules <<'EOF'
-// Swarnam guard (B6): the agent, exec and relay accounts are refused every polkit action.
+  # B6, widened by PROTOCOL 4b FBA-8: EVERY guard account the registry derives
+  # ($ACCOUNTS) is refused every polkit action, the runner's swrun included,
+  # so the system bus cannot stop or start a unit for any of them. The list is
+  # rendered from $ACCOUNTS, never typed here.
+  plist=$(printf '"%s", ' $ACCOUNTS); plist=${plist%, }
+  cat > /etc/polkit-1/rules.d/50-swarnam-deny.rules <<EOF
+// Swarnam guard (B6, FBA-8): every guard account is refused every polkit action.
 polkit.addRule(function(action, subject) {
-    if (["swarnam", "swexec", "swrelay"].indexOf(subject.user) >= 0) { return polkit.Result.NO; }
+    if ([$plist].indexOf(subject.user) >= 0) { return polkit.Result.NO; }
 });
 EOF
   chmod 644 /etc/polkit-1/rules.d/50-swarnam-deny.rules

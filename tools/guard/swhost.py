@@ -89,6 +89,18 @@ class Paths:
         self.sink_cfg = j("run", "swarnam", "sink.json")
         self.runner_cfg = j("run", "swarnam", "runner.json")
         self.relay_env = j("run", "swarnam", "relay.env")
+        # engagement window (s4e3 W2): token and its wall-clock high-water.
+        # Root-owned 0644, bound into NO view (FM5).
+        self.window_token = j("run", "swarnam", "window.json")
+        self.window_high = j("run", "swarnam", "window.high")
+        # holder identity recorded at `up` (D-HOLD-A: re-apply restarts stale holders)
+        self.holder_ident = j("run", "swarnam", "holder-identity.json")
+        # sw-window.timer drop-in apply writes (runtime, gone at reboot by design)
+        self.window_dropin = j("run", "systemd", "system", "sw-window.timer.d", "50-window.conf")
+        # PROTOCOL 4b: the runner's filesystem fence (runtime drop-in apply writes
+        # from these Paths) and the tracer's own root store
+        self.runner_dropin = j("run", "systemd", "system", "sw-runner.service.d", "50-fs.conf")
+        self.tracer_store = j("var", "lib", "swarnam", "tracer")
         self.lib = j("var", "lib", "swarnam")
         self.store = j("var", "lib", "swarnam", "runner")
         self.ws_parent = j("var", "lib", "swarnam", "swexec")

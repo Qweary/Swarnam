@@ -39,6 +39,20 @@ dns_upstreams:
 necromancer_id: FILL_IN
 machine_label: FILL_IN
 
+# Engagement window, UTC, Z suffix only, second precision, e.g.
+# 2026-11-01T18:00:00Z. Absolute, never a duration: a re-apply after a reboot
+# cannot move it. Everything Swarnam launches is bound to window_end; at
+# window_end PID 1 runs `sw-guard window-close` with nobody present.
+# Optional, but LOUD when absent: apply prints window=ABSENT and verify can
+# never grade PASS (token=ABSENT). Delete both lines to run without a window.
+# To extend: edit window_end here, then `sudo sw-guard window-extend --until <t>`.
+window_start: FILL_IN
+window_end: FILL_IN
+
+# Reserved for sw-end (s4e4): hosts Swarnam ran on. Read by nothing yet.
+# engagement_hosts:
+#   - <label>
+
 # Feed projection of command text: digest (default) or full.
 # feed_argv: digest
 

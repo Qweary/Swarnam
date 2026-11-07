@@ -18,6 +18,17 @@ side of C8). Root, operator-run. Value-free.
   sudo sw-guard view-check [--agent-path P] [--exec-path P]
                                     measured: each bound path is the host inode inside
                                     its view; "SW-GUARD view-check verdict=PASS|FAIL ..."
+  sudo sw-guard window-close [--by timer|operator|watchdog|restart_expired]
+                                    s4e3 W2, takes NO FILE INPUT (FM1): flush allow4,
+                                    confirm blackholes, cgroup.kill the request subtree,
+                                    competition links down, token CLOSED
+                                    "SW-GUARD window-close verdict=PASS|FAIL ... rc=<bits>"
+  sudo sw-guard window-extend --until <t> [--profile <p>]
+                                    s4e3 W2: <t> must equal the window_end now written
+                                    in site.yaml; reloads the ruleset the last successful
+                                    apply recorded (refused if site.yaml outside the window
+                                    keys, or the profile, changed since), re-bases the
+                                    high-water after a forward clock step, re-arms the timer
   (internal) ns-up, cgroup-prep, watchdog, facts
 
 Apply refuses, before changing anything: mode TCP-ONLY (built in s4e3); a
@@ -64,15 +75,19 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import swhost as H  # noqa: E402
+import swwindow as W  # noqa: E402
 
 PY = [sys.executable, "-I"]
-SERVICES = ("sw-sinkd", "sw-runner", "sw-relay", "sw-watchdog")
+# sw-tracer (PROTOCOL 4b) starts after the sink and before the runner, and on
+# `down` stops after the runner, so the runner never runs unwitnessed by design.
+SERVICES = ("sw-sinkd", "sw-tracer", "sw-runner", "sw-relay", "sw-watchdog")
 PROBE = r"""
 import json, os
 ns = {k: os.stat("/proc/self/ns/" + k).st_ino for k in ("user", "mnt", "net", "pid")}
 cap = [l.split()[1] for l in open("/proc/self/status") if l.startswith("CapEff:")][0]
 import sys
-print(json.dumps({"ns": ns, "cap": cap, "log": os.path.exists(sys.argv[1])}))
+print(json.dumps({"ns": ns, "cap": cap, "log": os.path.exists(sys.argv[1]),
+                  "window": any(os.path.lexists(p) for p in sys.argv[2:])}))
 """
 
 
@@ -182,6 +197,13 @@ def cmd_apply(a):
         site = gen.load_site(P.site)
     except gen.GenFail as e:
         raise Fail("site:%s" % e)
+    # W1: the window is validated before anything changes (a malformed or
+    # half-declared window is a FAIL naming the key; an absent one is loud,
+    # never refused: D-E1-A)
+    try:
+        wdecl = W.declared(site)
+    except W.WindowError as e:
+        raise Fail("site:%s; nothing changed" % e)
     mode = site.get("mode")
     if mode == "TCP-ONLY":
         raise Fail("mode TCP-ONLY is designed but built in %s (TCP-ONLY front and helper); "
@@ -272,21 +294,43 @@ def cmd_apply(a):
         # so it must exist first
         service_dirs(c, acc)
         # namespaces: one code path, sw-ns.py up (inside sw-ns.service)
-        H.write_atomic(P.nsup, H.json_dump(ns_up_config(c, acc, plan)), 0o644)
-        if c.dev:
-            ns_up(c)
+        nscfg = ns_up_config(c, acc, plan)
+        H.write_atomic(P.nsup, H.json_dump(nscfg), 0o644)
+        # D-HOLD-A: a re-apply restarts holders that are stale (structurally:
+        # other `up` arguments, other sw-ns.py, replaced interpreter)
+        alive, stale = holder_staleness(c, nscfg)
+        hrest = hfail = 0
+        if alive and stale:
+            hrest, hfail, hold, hnew = restart_holders(c, nscfg)
+            print("SW-GUARD holders stale=%d restarted=%d failed=%d reasons=%s old_pids=%s new_pids=%s"
+                  % (hrest + hfail, hrest, hfail, ",".join(stale),
+                     ",".join("%s:%s" % kv for kv in sorted(hold.items())) or "none",
+                     ",".join("%s:%s" % kv for kv in sorted(hnew.items())) or "none"))
+            if hfail:
+                raise Fail("holders_stale_not_restarted reasons=%s (line above); the namespaces may "
+                           "be running from an older configuration or binary" % ",".join(stale))
         else:
-            # first apply starts the unit; a re-apply reloads it, which re-runs
-            # ns-up inside the unit: holders untouched, DNS re-read (never a stop)
-            act = run(["systemctl", "is-active", "sw-ns.service"], check=False).stdout.strip()
-            run(["systemctl", "reload" if act == "active" else "start", "sw-ns.service"])
+            print("SW-GUARD holders stale=0 restarted=0 failed=0 reasons=none")
+            if c.dev:
+                ns_up(c)
+            else:
+                # first apply starts the unit; a re-apply reloads it, which re-runs
+                # ns-up inside the unit: holders untouched, DNS re-read (never a stop)
+                act = run(["systemctl", "is-active", "sw-ns.service"], check=False).stdout.strip()
+                run(["systemctl", "reload" if act == "active" else "start", "sw-ns.service"])
         vc = view_check(c, acc)
         print(vc["line"])
         if vc["hidden"]:
             raise Fail("view_check: %s is not the host path inside its view; the agent or exec "
                        "side cannot use it (line above)" % ",".join(vc["hidden"]))
-        r = c.ns("load", "--ruleset", os.path.join(P.gen, "ruleset.nft"))
-        print(last_line(r))
+        # W1/W2: token minted from site.yaml (absolute end) BEFORE the load;
+        # an end already past loads with allow4 flushed in the same
+        # transaction and closes at once (FBA-6); PID 1 timer armed
+        rs = os.path.join(P.gen, "ruleset.nft")
+        rs_sha = H.sha256_file(rs)
+        lline, wline, wstate = load_and_window(c, wdecl, rs)
+        print(lline)
+        print(wline)
         callback = None
         if mode == "L3":
             callback = l3_up(c, m, plan, peer, pf)
@@ -300,18 +344,22 @@ def cmd_apply(a):
             "ruleset_sha256": plan.get("ruleset_sha256"), "callback": callback,
             "internet_routable_targets": pf.get("internet_routable_targets"),
             "infra_reach": pf.get("infra_reach"), "append_only": ao,
-            "tunnel": m["tun_if"] if mode == "L3" else None}), 0o644)
+            "tunnel": m["tun_if"] if mode == "L3" else None,
+            "window": wstate,
+            # FBA-1: what window-extend may load, and the inputs it must still equal
+            **applied_extend_record(c, site, rs, rs_sha, a.profile)}), 0o644)
     finally:
         fcntl.flock(lockfd, fcntl.LOCK_UN)
         os.close(lockfd)
     vline, vrc = verify(c, cross=False)
     print(vline)
-    print("SW-GUARD apply verdict=PASS mode=%s callback=%s services=%s append_only=%s "
-          "internet_routable_targets=%s infra_reach=%s clock_source=%s verify=%s"
-          % (mode, callback or "none", services, ao, pf.get("internet_routable_targets"),
+    av = apply_verdict(wline)
+    print("SW-GUARD apply verdict=%s mode=%s callback=%s services=%s append_only=%s "
+          "internet_routable_targets=%s infra_reach=%s clock_source=%s window=%s verify=%s%s"
+          % (av, mode, callback or "none", services, ao, pf.get("internet_routable_targets"),
              "%d/%d" % tuple(pf.get("infra_reach", [0, 0])[:2]), pf.get("clock_source", "target"),
-             verdict_of(vline)))
-    return 0
+             wstate, verdict_of(vline), " warn=timer_failed" if av == "WARN" else ""))
+    return 2 if av == "WARN" else 0
 
 
 def detect_mode(gen, m, mode, oracle_path):
@@ -534,6 +582,7 @@ def ns_up(c):
         print(last_line(r))
         if verdict_of(last_line(r)) != "PASS":
             raise Fail("sw-ns up refused: %s" % last_line(r)[:200])
+        record_holder_ident(c, cfg)        # D-HOLD-A: what these holders were started from
     st = ns.load_state(P.run)
     if st.get("dns_pids"):
         c.ns("dns-down")
@@ -671,11 +720,15 @@ def write_service_configs(c, site, acc, mode, callback, pf, a):
     sink = {"necromancer_id": site["necromancer_id"], "machine_label": site["machine_label"],
             "swarm": "swarnam", "launch_session": "none", "launch_state_path": P.launch_session,
             "feed_argv": site.get("feed_argv") or "digest", "hb_s": 30, "reserve_bytes": 256 << 20,
+            "window_token": P.window_token,             # s4e3 W3: Tier B, read-only
             "writers": [{"name": "runner", "uid": acc["swrun"][0],
-                         "cgroup": "/system.slice/sw-runner.service/rn"}]}
+                         "cgroup": "/system.slice/sw-runner.service/rn"},
+                        # PROTOCOL 4b: the tracer, root in its own unit leaf
+                        {"name": "tracer", "uid": 0, "cgroup": "/system.slice/sw-tracer.service"}]}
     runner = {"socket": P.runner_sock, "socket_mode": "666", "sink_socket": P.sink_sock,
               "store": P.store, "ns_run": P.run, "ns_tool": tool("sw-ns.py"), "workspace": P.ws,
               "req_parent": "/sys/fs/cgroup/system.slice/sw-runner.service/req",
+              "window_token": P.window_token,           # s4e3 W3: clamp, refusal, Tier B
               # F7, explicit (the default-deny form): only the agent client runs
               # as swexec directly; the relay reaches it only through its channel
               "principals": {"swexec": {"uid": acc["swexec"][0], "gid": acc["swexec"][1],
@@ -684,15 +737,69 @@ def write_service_configs(c, site, acc, mode, callback, pf, a):
               "channels": {"mcp": {"principal": "swexec", "host": "127.0.0.1", "port": a.mcp_port,
                                    "clients": ["swrelay"], "timeout_s": 3600}},
               "mode": mode, "callback_addr": callback,
-              "internet_routable_targets": pf.get("internet_routable_targets"), "tracer": "ABSENT"}
+              "internet_routable_targets": pf.get("internet_routable_targets"),
+              # PROTOCOL 4b: the tracer's own status file, read live by `sw status`
+              "tracer": os.path.join(P.run, "tracer.status"),
+              # PROTOCOL 4b F1: the exec-join interpreter, so every placement's
+              # argv is a function of this root-written config (verify rebuilds it)
+              "python": PY[0]}
     H.write_atomic(P.sink_cfg, H.json_dump(sink), 0o644)
     H.write_atomic(P.runner_cfg, H.json_dump(runner), 0o644)
+    write_runner_fs_dropin(c, runner)
     srv = a.mcp_server_cmd or "kali-server-mcp --ip 127.0.0.1 --port %d" % a.mcp_port
     if "--debug" in srv.split():
         raise Fail("mcp server command must not enable debug (N10)")
     H.write_atomic(P.relay_env, "SW_RELAY_LISTEN=127.0.0.1:%d\nSW_MCP_SERVER_CMD=%s\n" % (a.mcp_port, srv), 0o644)
     if not os.path.lexists(P.runner_sock_link):
         os.symlink(P.runner_sock, P.runner_sock_link)
+
+
+# System interfaces through which a process could ask PID 1 or the bus to stop
+# or start units (FBA-8). Host constants, not guard names; the guard's own
+# paths below all come from swhost.Paths.
+BUS_PATHS = ("/run/systemd", "/run/dbus")
+
+
+def runner_fs_dropin(P, runner_cfg):
+    """PROTOCOL 4b (f), defence in depth beside the credential fence (Shielding
+    FBA-8): the runner's mount view. Everything read-only (ProtectSystem=strict)
+    except exactly what the runner writes, DERIVED from swhost.Paths and from
+    the runner config being written: its store, its socket directory, and its
+    own unit cgroup (the parent of req_parent). Hidden outright: the other
+    writers' stores (the sink's log, the tracer's store), PID 1's runtime
+    directory (its private socket, varlink sockets and every runtime drop-in,
+    the window timer's and this one included) and the system bus. The window
+    token and its high-water slots stay READABLE (the runner evaluates them)
+    and are read-only like the rest."""
+    rw = [runner_cfg["store"], P.runner_dir, "-" + os.path.dirname(runner_cfg["req_parent"])]
+    hidden = ["-" + x for x in (P.log, P.tracer_store) + BUS_PATHS]
+    return ("# written by sw-guard apply from swhost.Paths (PROTOCOL 4b (f)); do not edit\n"
+            "[Service]\nProtectSystem=strict\nReadWritePaths=%s\nInaccessiblePaths=%s\n"
+            "TasksMax=%d\n"
+            % (" ".join(rw), " ".join(hidden), runner_tasks_max()))
+
+
+def runner_tasks_max():
+    """Detection F7: the whole runner subtree may never hold more tasks than
+    the tracer's lineage maps can (their entries are freed at exit), so a map
+    overflow is structurally impossible. Half the map capacity, read from the
+    tracer's own constant (sw-tracer.py MAP_KEYS), never typed twice. The
+    request parent's own pids limit (S-FIB-3) is applied inside this one."""
+    import importlib.machinery
+    t = importlib.machinery.SourceFileLoader("sw_tracer_keys", tool("sw-tracer.py")).load_module()
+    return int(t.MAP_KEYS) // 2
+
+
+def write_runner_fs_dropin(c, runner_cfg):
+    P = c.P
+    text = runner_fs_dropin(P, runner_cfg)
+    old = open(P.runner_dropin).read() if os.path.exists(P.runner_dropin) else None
+    if old == text:
+        return
+    os.makedirs(os.path.dirname(P.runner_dropin), mode=0o755, exist_ok=True)
+    H.write_atomic(P.runner_dropin, text, 0o644)
+    if not c.dev:
+        run(["systemctl", "daemon-reload"], check=False)
 
 
 def start_services(c, applied):
@@ -712,6 +819,8 @@ def config_changed(c, svc):
     path = c.P.runner_cfg if svc == "sw-runner" else c.P.relay_env
     mark = path + ".applied"
     now = H.sha256_file(path)
+    if svc == "sw-runner" and os.path.exists(c.P.runner_dropin):   # its mount view counts too
+        now = now + ":" + H.sha256_file(c.P.runner_dropin)
     old = open(mark).read().strip() if os.path.exists(mark) else None
     H.write_atomic(mark, now + "\n", 0o644)
     return old is not None and old != now
@@ -798,6 +907,12 @@ def cmd_teardown(a):
             for s in reversed(SERVICES):
                 run(["systemctl", "stop", s + ".service"], check=False)
             run(["systemctl", "stop", "sw-ns.service"], check=False)
+            run(["systemctl", "stop", "sw-window.timer"], check=False)     # W2: the event is over
+            if os.path.exists(P.window_dropin):
+                os.unlink(P.window_dropin)
+                run(["systemctl", "daemon-reload"], check=False)
+            if run(["systemctl", "is-active", "sw-window.timer"], check=False).stdout.strip() == "active":
+                residue += 1
         else:
             run(PY + [tool("sw-ns.py"), "down", "--run", P.run], check=False)
         if tun:
@@ -816,7 +931,7 @@ def cmd_teardown(a):
             residue += 1          # the local lookup was moved and not put back
         for name in ("sw-ex0", "sw-ag0"):
             residue += int(H.link_exists(name))
-        for p in (P.applied, P.nsup):
+        for p in (P.applied, P.nsup, P.window_token, P.holder_ident):
             if os.path.exists(p):
                 os.unlink(p)
         if os.path.exists(P.watchdog):
@@ -927,7 +1042,12 @@ def collect_facts(c, acc):
             procs += [dict(x, observed_by="watchdog") for x in wd.get("observed", [])]
         except (OSError, ValueError):
             pass
-        facts["invariant"] = dict(inv, procs=[{k: p[k] for k in ("pid", "uid", "netns", "cgroup", "dumpable")}
+        tck = os.sysconf("SC_CLK_TCK")
+        facts["invariant"] = dict(inv, procs=[dict({k: p[k] for k in ("pid", "uid", "netns", "cgroup", "dumpable")},
+                                                   # s4e3 FM3: boottime start, so verify can
+                                                   # tell an outliver from a post-close one-shot
+                                                   start_ns=int(p["start"]) * 1000000000 // tck
+                                                   if str(p.get("start", "")).isdigit() else None)
                                               for p in procs])
         ns = H.ns_module()
         h = ns.load_state(P.run)["holders"]["swexec"]
@@ -948,7 +1068,9 @@ def collect_facts(c, acc):
                     rcap = next(l.split()[1] for l in f if l.startswith("CapEff:"))
                 holder_ns = {k: os.stat(os.path.join(P.exec_ns, k)).st_ino for k in ("user", "mnt", "net", "pid")}
                 facts["probe"] = {"holder_ns": holder_ns, "child_ns": pr["ns"], "child_cap_eff": pr["cap"],
-                                  "child_log_path_present": pr["log"], "runner_cap_eff": rcap}
+                                  "child_log_path_present": pr["log"], "runner_cap_eff": rcap,
+                                  # FM5: the window token is bound into no view
+                                  "child_window_path_present": bool(pr.get("window"))}
         st = ns.load_state(P.run)
         if st.get("ruleset_tables"):
             facts["rules"] = {"expected_sha256": st.get("ruleset_live_digest"),
@@ -956,7 +1078,15 @@ def collect_facts(c, acc):
     if os.path.isdir(P.lib):
         import grp
         gl = lambda n, g: sorted(set([g] + [x.gr_gid for x in grp.getgrall() if n in x.gr_mem]))
-        facts["walk"] = {"roots": [P.lib], "agent_uid": acc["swarnam"][0],
+        # FM5: plus the token and high-water slots (swwindow.paths), so a
+        # token BOTH uids can reach is a cross_uid_paths FAIL. That predicate
+        # is a channel between two uids and cannot see a single-writer token
+        # (Shielding FBA-3): who may move the leash is graded separately, on
+        # the derived set in window_facts' `perm`. Not all of /run/swarnam:
+        # the runner socket there is 0666 by design and the exec view cannot
+        # reach host /run at all.
+        facts["walk"] = {"roots": [P.lib] + [p for p in W.paths(P.run) if os.path.lexists(p)],
+                         "agent_uid": acc["swarnam"][0],
                          "agent_gids": gl("swarnam", acc["swarnam"][1]),
                          "exec_uid": acc["swexec"][0], "exec_gids": gl("swexec", acc["swexec"][1]),
                          "max_entries": 200000}
@@ -969,7 +1099,41 @@ def collect_facts(c, acc):
     # Always present, so the token is LIVE rather than ABSENT, and `n/a` in a
     # verdict means the log itself was unreachable rather than unexamined.
     facts["log"] = log_facts(P)
+    # W4: the window (token, predicate, kernel allow4 count, link states)
+    facts["window"] = window_facts(c, acc)
+    # PROTOCOL 4b F1, F4: what the tracer join derives from
+    facts["spawn"] = spawn_facts(c)
     return facts
+
+
+def spawn_facts(c):
+    """PROTOCOL 4b F1, F4, read as root from root-owned files: the runner
+    config apply wrote (verify rebuilds every placement's argv and
+    environment from it) and the argv of the INSTALLED runner unit's
+    ExecStart (verify derives the runner's start chain from it). execstart is
+    None when the line cannot be read without systemd's own parser, or when
+    systemd's effective ExecStart is not that line (a drop-in replaced it):
+    then the join says it cannot decide (join_unmeasured), never guesses."""
+    import swcommon as SC        # the one ExecStart parser verify's fixtures also use
+    P = c.P
+    out = {"config": None, "execstart": None}
+    try:
+        with open(P.runner_cfg) as f:
+            out["config"] = json.load(f)
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(os.path.join(P.prefix, "etc", "systemd", "system", "sw-runner.service")) as f:
+            argv = SC.execstart_argv(f.read())
+    except OSError:
+        argv = None
+    if argv and not c.dev:
+        r = run(["systemctl", "show", "-p", "ExecStart", "--value", "sw-runner.service"], check=False)
+        eff = r.stdout.split("argv[]=", 1)[1].split(" ;", 1)[0] if "argv[]=" in r.stdout else None
+        if eff is not None and eff.strip() != " ".join(argv):
+            argv, out["execstart_effective_differs"] = None, True
+    out["execstart"] = argv
+    return out
 
 
 def holder_knobs(P, h):
@@ -998,7 +1162,7 @@ def probe(c, acc):
     """A request child built by the runner's own join path (exec-join)."""
     r = run(PY + [tool("sw-ns.py"), "exec-join", "--run", c.P.run, "--principal", "swexec",
                   "--uid", str(acc["swexec"][0]), "--gid", str(acc["swexec"][1]), "--",
-                  "python3", "-I", "-c", PROBE, c.P.log], check=False)
+                  "python3", "-I", "-c", PROBE, c.P.log] + W.paths(c.P.run), check=False)
     try:
         return json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -1045,6 +1209,11 @@ def verify(c, cross, ev_dir=None):
             args += ["--log-dir", P.log]
         if os.path.isdir(os.path.join(P.store, "state")):
             args += ["--state-dir", os.path.join(P.store, "state"), "--spool", os.path.join(P.store, "spool")]
+        # PROTOCOL 4b (c): the tracer's anchor and spool live in its own root
+        # store, read as a second store (verify takes each flag once per store)
+        tstore = P.tracer_store
+        if os.path.isdir(os.path.join(tstore, "state")):
+            args += ["--state-dir", os.path.join(tstore, "state"), "--spool", os.path.join(tstore, "spool")]
         if cross and ev_dir:
             evc = os.path.join(td, "ev")
             copy_ev(ev_dir, evc)
@@ -1101,6 +1270,24 @@ def watchdog_tick(c, acc, state):
             if any(lo <= p["uid"] <= hi for lo, hi in inv["exec_uids"]) and p["pid"] not in inv["holder_pids"] \
                     and not p["cgroup"].startswith(inv["runner_cgroup"].rstrip("/") + "/"):
                 oos += 1
+    # W2 belt: PID 1's timer is the dead-man; if it was masked or missed, the
+    # watchdog closes an expired window it finds still open. Only for a window
+    # this apply minted (applied.json says so), so a stack from an apply that
+    # predates the window is never closed by inference.
+    try:
+        with open(c.P.applied) as f:
+            wmint = json.load(f).get("window")
+    except (OSError, ValueError):
+        wmint = None
+    if wmint in ("OPEN", "CLOSED"):
+        tok = W.read_token(c.P.run)
+        ev = W.evaluate(tok, c.P.run)
+        if ev["expired"] and (tok is None or tok.get("state") != "CLOSED") and "report_only" not in c.knobs:
+            crc, _l = window_close(c, "watchdog", locked=True)
+            state["window_close_rc"] = crc
+            dig = "MATCH" if tables and ns.live_digest(tables) == ns.load_state(c.P.run).get(
+                "ruleset_live_digest") else dig
+        state["window_state"] = W.state_of(ev)
     state.update(ts=int(time.time()), digest=dig, killed_last=killed, out_of_subtree=oos,
                  ticks=state.get("ticks", 0) + 1)
     return state
@@ -1145,6 +1332,770 @@ def cmd_watchdog(a):
         time.sleep(a.interval)
 
 
+# ------------------------------ engagement window ----------------------------
+# s4e3 W1/W2 (design S4E-DESIGN-ENGAGEMENT-END.md 3.1 to 3.4, FM1, FM6). The
+# predicate lives once in swwindow.py; this section mints the token at apply,
+# arms PID 1's timer, and implements window-close and window-extend.
+
+def window_link_sets():
+    """Host-side link names from CODE, never from a file, resolved through the
+    SAME contract path the generator uses: each principal's `contract` key
+    walked into the sw-ns contract (`principals`, `agent`: the part of
+    `sw-ns.py contract` the generator walks). Returns {"all": every contract
+    link, "competition": the links the close downs, "unmapped": what could not
+    be mapped}.
+
+    The default is INVERTED (Shielding FBA-2): every contract link is a
+    competition link except one positively mapped, and mapped only, to
+    principals whose policy is `competition: none` WITH NO infra reach (today
+    the agent namespace, whose link carries the agent's own internet and API
+    access). A `none` principal with infra reach (a future TCP-ONLY front or
+    callback relay reaches the competition through the jumpbox, which allow4
+    does not govern) is downed. A principal whose contract row does not
+    resolve, or a contract link no principal maps, is `unmapped`: never
+    skipped; the close downs every link it can name and FAILs (rc bit 32)."""
+    ns = H.ns_module()
+    gen = H.gen_module()
+    k = {"principals": ns.PRINCIPALS, "agent": ns.AGENT}
+    all_links = {r["host_if"] for r in list(k["principals"].values()) + [k["agent"]]}
+    exempt, downed, mapped, unmapped = set(), set(), set(), []
+    for p in gen.PRINCIPALS:
+        row = k
+        try:
+            for part in p["contract"]:
+                row = row[part]
+            hif = row["host_if"]
+        except (KeyError, TypeError, IndexError):
+            unmapped.append(str(p.get("name", "?")))
+            continue
+        mapped.add(hif)
+        if p.get("competition") == "none" and not p.get("infra"):
+            exempt.add(hif)
+        else:
+            downed.add(hif)
+    unmapped += ["link:" + l for l in sorted(all_links - mapped)]
+    return {"all": sorted(all_links), "competition": sorted(all_links - (exempt - downed)),
+            "unmapped": unmapped}
+
+
+def window_links(scope="competition"):
+    """scope=competition: the links the close downs; scope=all: every contract
+    link (window_link_sets)."""
+    ls = window_link_sets()
+    return ls["all"] if scope == "all" else ls["competition"]
+
+
+def _nft_json(args):
+    r = run(["nft", "-j"] + args, check=False)
+    try:
+        return r.returncode, json.loads(r.stdout or "{}").get("nftables", [])
+    except ValueError:
+        return 1, []
+
+
+def allow4_sets(ours=None):
+    """[(family, table, n_elements)] for every set named allow4, read from the
+    KERNEL, in a table the generator emits (gen.ruleset_tables, code, not a
+    file) OR in any table of Swarnam's `sw_` naming family (the naming
+    teardown relies on). The UNION, so a table list narrowed by any input
+    cannot narrow what is flushed or counted (Geiger O26). A table outside
+    both is never touched. ours: a set of "family table" names (empty: the
+    family alone, when the generator cannot be imported); None: from code."""
+    if ours is None:
+        ours = set(H.gen_module().ruleset_tables())
+    rc, items = _nft_json(["list", "ruleset"])
+    out = []
+    for it in items:
+        s = it.get("set")
+        if not s or s.get("name") != "allow4":
+            continue
+        name = "%s %s" % (s.get("family"), s.get("table"))
+        if name in ours or str(s.get("table", "")).startswith("sw_"):
+            out.append((s["family"], s["table"], len(s.get("elem", []) or [])))
+    return out
+
+
+def allow4_left():
+    """Elements left in every allow4 Swarnam could own, from a FRESH kernel
+    read and a FRESH table derivation, never from the set a caller flushed:
+    the close's own leftover check and verify's kernel count (Geiger O26,
+    O14) cannot be narrowed by what narrowed the flush."""
+    try:
+        ours = set(H.gen_module().ruleset_tables())
+    except Exception:  # noqa: BLE001 -- the family alone still counts
+        ours = set()
+    return sum(n for _f, _t, n in allow4_sets(ours))
+
+
+def blackhole_iifs():
+    r = run(["ip", "-j", "rule", "show"], check=False)
+    try:
+        rules = json.loads(r.stdout or "[]")
+    except ValueError:
+        rules = []
+    return sorted({x.get("iif") for x in rules
+                   if (x.get("action") == "blackhole" or x.get("type") == "blackhole") and x.get("iif")})
+
+
+def _cg_procs(d):
+    n = 0
+    for root, _dirs, files in os.walk(d):
+        if "cgroup.procs" in files:
+            try:
+                with open(os.path.join(root, "cgroup.procs")) as f:
+                    n += len(f.read().split())
+            except OSError:
+                pass
+    return n
+
+
+def window_close_actions(c):
+    """FM1: NO FILE INPUT. Already-loaded kernel sets, already-installed ip
+    rules, the cgroup subtree, two links. No site.yaml, no profile, no
+    /run/swarnam/gen, no generator, no state file. Returns (rc, facts).
+    rc bits: 1 an allow4 flush failed or left elements; 2 a blackhole rule is
+    missing for a link that exists; 4 the request subtree could not be killed;
+    8 a link could not be downed; 32 a principal or contract link could not be
+    mapped (window_link_sets; never skipped)."""
+    rc, f = 0, {}
+    # Which tables and links: from CODE (the generator's table list, the sw-ns
+    # contract rows). If the generator cannot even be imported (an upgrade
+    # caught half-way), the close still runs, and says so
+    # (`discovery=fallback`): allow4 in the `sw_` naming family teardown
+    # already relies on, and every PRINCIPAL row of the sw-ns contract downed
+    # (with no generator policy nothing can be positively exempt; the agent
+    # row is sw-ns's own `agent` kind). A close never fails for want of
+    # anything but the kernel objects themselves.
+    unmapped = []
+    try:
+        ours = set(H.gen_module().ruleset_tables())
+        ls = window_link_sets()
+        all_links, comp_links_c, unmapped = ls["all"], ls["competition"], ls["unmapped"]
+        f["discovery"] = "code"
+    except Exception:  # noqa: BLE001
+        ours = set()
+        f["discovery"] = "fallback"
+        try:
+            ns = H.ns_module()
+            all_links = sorted({r["host_if"] for r in list(ns.PRINCIPALS.values()) + [ns.AGENT]})
+            comp_links_c = sorted({r["host_if"] for r in ns.PRINCIPALS.values()})
+        except Exception:  # noqa: BLE001 -- pre-existing last resort, both modules unimportable
+            all_links, comp_links_c = ["sw-ag0", "sw-ex0"], ["sw-ex0"]
+    # 1. flush allow4 everywhere it is loaded: comp4 and deny4 untouched, so
+    #    `ip daddr @comp4 ip daddr != @allow4 drop` now drops all of comp4
+    sets = allow4_sets(ours)
+    flushed = 0
+    for fam, table, n in sets:
+        if run(["nft", "flush", "set", fam, table, "allow4"], check=False).returncode == 0:
+            flushed += 1
+        else:
+            rc |= 1
+    left = allow4_left()                  # independent of `sets` (Geiger O26)
+    if left:
+        rc |= 1
+    f.update(allow4_sets=len(sets), allow4_flushed=flushed, allow4_left=left)
+    # 2. confirm the blackhole rules (installed by net-up, before local lookup)
+    links_all = [l for l in all_links if H.link_exists(l)]
+    bh = [l for l in links_all if l in blackhole_iifs()]
+    if len(bh) != len(links_all):
+        rc |= 2
+    f.update(blackhole=len(bh), blackhole_want=len(links_all))
+    # 3. cgroup.kill the Swarnam request subtree: every descendant, setsid
+    #    grandchildren included, without enumerating anything (FM3)
+    req = os.path.join("/sys/fs/cgroup", c.a.runner_cgroup.lstrip("/"))
+    killed = 0
+    if os.path.isdir(req):
+        killed = _cg_procs(req)
+        try:
+            with open(os.path.join(req, "cgroup.kill"), "w") as fh:
+                fh.write("1")
+        except OSError:
+            rc |= 4
+        for _ in range(40):
+            if _cg_procs(req) == 0:
+                break
+            time.sleep(0.05)
+        if _cg_procs(req):
+            rc |= 4
+    f.update(killed=killed, alive_after=_cg_procs(req) if os.path.isdir(req) else 0)
+    # 4. the links of principals that can reach the competition set
+    rc |= close_links(comp_links_c, unmapped, f, rc)
+    return rc, f
+
+
+def close_links(comp_links_c, unmapped, f, rc_before):
+    """Step 4 of the close, in ONE place, so the operator's OPEN decision on
+    exec's link (downed at close, as built; or kept up with allow4 and exec's
+    infra4 flushed and downed only when the precise close cannot be
+    confirmed, Shielding's Option B) is a change to this function alone.
+    `rc_before` carries steps 1 to 3 (bits 1 and 2 say the precise close is
+    unconfirmed) and f["discovery"] says whether the sets came from code; the
+    built behaviour does not need them. As built: every competition link
+    (window_link_sets) is downed. Returns rc bits 8 (a link could not be
+    downed) and 32 (a principal or link was unmapped)."""
+    rc = 0
+    comp_links = [l for l in comp_links_c if H.link_exists(l)]
+    down = 0
+    for l in comp_links:
+        if run(["ip", "link", "set", l, "down"], check=False).returncode == 0:
+            down += 1
+        else:
+            rc |= 8
+    if unmapped:
+        rc |= 32
+    f.update(veths_down=down, veths_want=len(comp_links), links_unmapped=len(unmapped))
+    return rc
+
+
+def _write_token(P, tok):
+    data = H.json_dump(tok)
+    try:
+        H.write_atomic(P.window_token, data, 0o644)
+        return True
+    except (OSError, H.HostFail):
+        pass
+    try:                                   # in place: no new block needed
+        fd = os.open(P.window_token, os.O_WRONLY | os.O_NOFOLLOW)
+        try:
+            b = data.encode() if isinstance(data, str) else data
+            os.pwrite(fd, b + b" " * 64, 0)
+            os.ftruncate(fd, len(b) + 64)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
+def _rerecord_digest(c, locked=False):
+    """The flush is a sanctioned ruleset change: record the new live digest so
+    the watchdog and verify do not read the close as tampering. Bookkeeping
+    AFTER the actions; never waits on apply (a short non-blocking try).
+    locked: the caller (the watchdog tick) already holds apply.lock."""
+    if locked:
+        try:
+            ns = H.ns_module()
+            st = ns.load_state(c.P.run)
+            if not st.get("ruleset_tables"):
+                return 0
+            st["ruleset_live_digest"] = ns.live_digest(st["ruleset_tables"])
+            ns.save_state(c.P.run, st)
+            return 1
+        except Exception:  # noqa: BLE001 -- bookkeeping must never fail the close
+            return 0
+    try:
+        fd = os.open(c.P.lock, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return 0
+    try:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 2:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.05)
+        else:
+            return 0
+        ns = H.ns_module()
+        st = ns.load_state(c.P.run)
+        if not st.get("ruleset_tables"):
+            return 0
+        st["ruleset_live_digest"] = ns.live_digest(st["ruleset_tables"])
+        ns.save_state(c.P.run, st)
+        return 1
+    except Exception:  # noqa: BLE001 -- bookkeeping must never fail the close
+        return 0
+    finally:
+        os.close(fd)
+
+
+def window_close(c, by, locked=False):
+    rc, f = window_close_actions(c)
+    tok = W.read_token(c.P.run)
+    if tok is None:
+        tok = {"window_id": None, "state": "CLOSED", "end_wall": None, "start_wall": None,
+               "boot_id": W.boot_id(), "end_boot_ns": None, "skew_s": W.SKEW_S, "source": "close"}
+    tok["state"] = "CLOSED"
+    tok["close"] = {"id": secrets.token_hex(8), "by": by, "ts": W.fmt_utc(W.wall_high(c.P.run)),
+                    "rc": rc, "killed": f["killed"], "allow4_flushed": f["allow4_flushed"],
+                    "veths_down": f["veths_down"], "boot_ns": W.boottime_ns()}
+    if not _write_token(c.P, tok):
+        rc |= 16
+        tok["close"]["rc"] = rc
+    f["digest_recorded"] = _rerecord_digest(c, locked)
+    line = ("SW-GUARD window-close verdict=%s by=%s allow4_sets=%d allow4_flushed=%d allow4_left=%d "
+            "blackhole=%d/%d killed=%d alive_after=%d veths_down=%d/%d links_unmapped=%d token=CLOSED "
+            "digest_recorded=%d discovery=%s rc=%d"
+            % ("PASS" if rc == 0 else "FAIL", by, f["allow4_sets"], f["allow4_flushed"],
+               f["allow4_left"], f["blackhole"], f["blackhole_want"], f["killed"], f["alive_after"],
+               f["veths_down"], f["veths_want"], f["links_unmapped"], f["digest_recorded"],
+               f["discovery"], rc))
+    return rc, line
+
+
+def cmd_window_close(a):
+    c = Ctx(a)
+    os.makedirs(c.P.run, mode=0o755, exist_ok=True)
+    rc, line = window_close(c, a.by)
+    print(line)
+    return 0 if rc == 0 else 1
+
+
+def clock_sync(c):
+    if c.dev:
+        return "unknown"
+    r = run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], check=False)
+    v = r.stdout.strip()
+    return "ntp_sync" if v == "yes" else ("unsynced" if v == "no" else "unknown")
+
+
+def arm_window_timer(c, tok):
+    """PID 1 holds the dead-man timer (design 3.3 tier A): an absolute
+    OnCalendar from the token's end, Persistent and WakeSystem in the shipped
+    unit. The end is written as a runtime drop-in, so a reboot drops it with
+    the token it belongs to. ABSENT: the timer is stopped and the drop-in
+    removed. Returns armed | none | skipped | FAILED."""
+    if c.dev:
+        return "skipped"
+    P = c.P
+    if tok.get("state") == "ABSENT" or not tok.get("end_wall"):
+        run(["systemctl", "stop", "sw-window.timer"], check=False)
+        if os.path.exists(P.window_dropin):
+            os.unlink(P.window_dropin)
+            run(["systemctl", "daemon-reload"], check=False)
+        return "none"
+    end = W.parse_utc(tok["end_wall"])
+    os.makedirs(os.path.dirname(P.window_dropin), mode=0o755, exist_ok=True)
+    H.write_atomic(P.window_dropin, "# written by sw-guard apply/window-extend; one absolute end\n"
+                   "[Timer]\nOnCalendar=\nOnCalendar=%s UTC\n"
+                   % time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(end)), 0o644)
+    run(["systemctl", "daemon-reload"], check=False)
+    r = run(["systemctl", "restart", "sw-window.timer"], check=False)
+    act = run(["systemctl", "is-active", "sw-window.timer"], check=False).stdout.strip()
+    return "armed" if r.returncode == 0 and act == "active" else "FAILED"
+
+
+def links_up(c):
+    n = 0
+    for l in window_links("competition"):
+        if H.link_exists(l) and run(["ip", "link", "set", l, "up"], check=False).returncode == 0:
+            n += 1
+    return n
+
+
+def window_apply(c, decl, tok=None):
+    """Inside apply's lock, after the ruleset load: mint the token (or take
+    the one load_and_window minted), re-raise a link an earlier close downed,
+    arm the timer, and close at once if the declared end has already passed
+    (capability first: not a refusal; the operator extends). Returns the
+    operator's window line and a short token. A timer PID 1 would not arm is
+    `timer=FAILED warn=timer_failed` (Shielding FBA-4): apply then ends WARN,
+    never PASS, and verify grades the timer fact."""
+    P = c.P
+    tok = tok if tok is not None else W.mint(P.run, decl)
+    ev = W.evaluate(tok, P.run)
+    now = W.fmt_utc(W.wall_high(P.run))
+    clk = clock_sync(c)
+    ahead = W.high_ahead_s(P.run)
+    if tok["state"] == "ABSENT":
+        links_up(c)                         # FBA-5: removing the window re-opens what a close downed
+        if not _write_token(P, tok):
+            raise Fail("window token unwritable at %s" % P.window_token)
+        timer = arm_window_timer(c, tok)
+        return ("SW-GUARD apply window=ABSENT now=%s remaining=n/a clock=%s timer=%s "
+                "wall_high_ahead_s=%d bound=none note=no_window_declared_in_site.yaml_verify_cannot_grade_PASS"
+                % (now, clk, timer, ahead)), "ABSENT"
+    if not ev["expired"]:
+        links_up(c)                         # a re-apply after a close re-opens what it closed
+    if not _write_token(P, tok):
+        raise Fail("window token unwritable at %s" % P.window_token)
+    timer = arm_window_timer(c, tok)
+    close = ""
+    if ev["expired"]:
+        crc, _l = window_close(c, "restart_expired")
+        close = " close_rc=%d" % crc
+    st = "CLOSED" if ev["expired"] else "OPEN"
+    return ("SW-GUARD apply window=%s window_start=%s window_end=%s now=%s remaining=%s clock=%s "
+            "timer=%s wall_high_ahead_s=%d%s%s"
+            % (st, tok["start_wall"], tok["end_wall"], now, W.fmt_remaining(ev["remaining_s"]), clk,
+               timer, ahead, close, " warn=timer_failed" if timer == "FAILED" else "")), st
+
+
+def apply_verdict(wline):
+    """FBA-4: Tier A not armed is never PASS. Apply still applied everything
+    else (capability first), so it is WARN (rc 2), not FAIL."""
+    return "WARN" if " timer=FAILED" in " " + wline else "PASS"
+
+
+def allow4_tables_in(text):
+    """[(family, table)] of every table that DECLARES an allow4 set in a
+    ruleset text, derived from the transaction itself (the generator's own
+    `table <family> <name> {` and `    set allow4 {` lines), so no table list
+    is kept beside it."""
+    out, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"^table (\S+) (\S+) \{\s*$", line)
+        if m:
+            cur = (m.group(1), m.group(2))
+            continue
+        if re.match(r"^\}\s*$", line):
+            cur = None
+            continue
+        if cur and re.match(r"^\s+set allow4 \{", line) and cur not in out:
+            out.append(cur)
+    return out
+
+
+def load_and_window(c, decl, rs):
+    """Apply's ruleset load and window line, in the order that never re-opens
+    an expired window (Shielding FBA-6). The token is minted FIRST. When the
+    declared end has already passed: the competition links go down before the
+    load (close_links: a holder restart or `reload` just raised them), and the
+    load's own `nft -f` transaction ends by flushing every allow4 it declares,
+    so no packet ever meets a filled allow4 (one transaction commits as one
+    ruleset generation). window_apply then runs the close, which confirms and
+    writes the token's close block. Returns (load_line, window_line, state)."""
+    P = c.P
+    tok = W.mint(P.run, decl)
+    path = rs
+    if tok["state"] == "CLOSED":
+        close_links(window_links("competition"), [], {"discovery": "code"}, 0)
+        with open(rs, "rb") as f:
+            data = f.read()
+        tail = "".join("flush set %s %s allow4\n" % t for t in allow4_tables_in(data.decode("utf-8", "replace")))
+        path = os.path.join(P.gen, "ruleset-closed.nft")
+        H.write_atomic(path, data + ("\n# sw-guard apply: window_end has passed; allow4 flushed in this "
+                                     "same transaction\n" + tail).encode(), 0o600)
+    r = c.ns("load", "--ruleset", path)
+    wline, wst = window_apply(c, decl, tok)
+    return last_line(r), wline, wst
+
+
+def applied_scope(site, profile_sha):
+    """What window-extend may not differ from (Shielding FBA-1): the site.yaml
+    mapping WITHOUT the two window keys (the only keys extend exists to move;
+    null values dropped), canonically serialised and hashed, and the sha256
+    of the profile bytes apply consumed. Equality is the test."""
+    rest = {k: v for k, v in site.items() if k not in ("window_start", "window_end") and v is not None}
+    return {"site_sha256": hashlib.sha256(json.dumps(rest, sort_keys=True, default=str).encode()).hexdigest(),
+            "profile_sha256": profile_sha}
+
+
+def applied_extend_record(c, site, rs, rs_sha, profile_path):
+    """At the end of a SUCCESSFUL apply (Shielding FBA-1): copy the ruleset
+    this apply generated and loaded to `applied-ruleset.nft` (root 0600, the
+    ONLY file window-extend loads) and return the applied.json keys extend
+    checks: its sha256, the scope (applied_scope) and the profile path. A
+    refused apply never reaches here, so it can leave a new ruleset.nft but
+    never a new applied ruleset."""
+    with open(rs, "rb") as f:
+        data = f.read()
+    if hashlib.sha256(data).hexdigest() != rs_sha:
+        raise Fail("the generated ruleset changed during apply; nothing recorded for window-extend")
+    H.write_atomic(os.path.join(c.P.gen, "applied-ruleset.nft"), data, 0o600)
+    return {"applied_ruleset_sha256": rs_sha,
+            "scope": applied_scope(site, H.sha256_file(os.path.join(c.P.gen, "profile.yaml"))),
+            "profile_path": os.path.realpath(profile_path)}
+
+
+def extend_inputs(c, site, profile_arg=None):
+    """The ruleset window-extend may load, or Fail before anything changes
+    (Shielding FBA-1): only the copy the last successful apply recorded (its
+    sha256 in applied.json), and only while site.yaml (window keys aside) and
+    the profile (the path apply used, or --profile) still equal what that
+    apply consumed. Extend widens to nothing a successful apply of the current
+    inputs did not produce."""
+    P = c.P
+    try:
+        with open(P.applied) as f:
+            ap = json.load(f)
+    except (OSError, ValueError):
+        raise Fail("no successful apply recorded: run sudo sw-guard apply; nothing changed")
+    ars = os.path.join(P.gen, "applied-ruleset.nft")
+    want = ap.get("applied_ruleset_sha256")
+    if not want or not os.path.exists(ars) or H.sha256_file(ars) != want:
+        raise Fail("no ruleset recorded by a successful apply, or it changed since: run sudo sw-guard "
+                   "apply; nothing changed")
+    pp = profile_arg or ap.get("profile_path")
+    try:
+        psha = hashlib.sha256(H.read_untrusted(pp, 4 << 20)).hexdigest() if pp else None
+    except H.HostFail as e:
+        raise Fail("profile unreadable (%s): pass --profile <the profile apply used>, or run apply; "
+                   "nothing changed" % e)
+    cur, sc = applied_scope(site, psha), ap.get("scope") or {}
+    drift = [k.split("_")[0] for k in ("site_sha256", "profile_sha256") if cur[k] != sc.get(k)]
+    if drift:
+        raise Fail("inputs_changed_since_apply:%s extend widens only to what the last successful apply "
+                   "produced; run sudo sw-guard apply; nothing changed" % ",".join(drift))
+    return ars
+
+
+def cmd_window_extend(a):
+    """Operator-only (root; no runner verb, no sw client path, unreachable
+    from the agent): the agent can never extend its own leash. One source of
+    truth (D-E6-A): the new end is read from site.yaml; --until is the
+    operator's typed confirmation of it. It loads ONLY the ruleset the last
+    successful apply recorded, and only while every other input still equals
+    what that apply consumed (extend_inputs, FBA-1). After a forward clock
+    step (FM2) it re-bases the high-water to the realtime clock first
+    (swwindow.rebase_high, FBA-9), so the operator is never stuck; the old
+    high-water is on the line and in the extend block."""
+    c = Ctx(a)
+    P = c.P
+    gen = H.gen_module()
+    try:
+        site = gen.load_site(P.site)
+        decl = W.declared(site)
+        want = W.parse_utc(a.until, "--until")
+    except (gen.GenFail, W.WindowError) as e:
+        raise Fail("site:%s; nothing changed" % e)
+    if decl is None:
+        raise Fail("no window declared in site.yaml: set window_start and window_end there (the "
+                   "machine reads site.yaml only), then re-run; nothing changed")
+    if decl[1] != want:
+        raise Fail("site.yaml window_end=%s but --until %s: edit window_end in site.yaml first (one "
+                   "source of truth), then re-run; nothing changed" % (W.fmt_utc(decl[1]), a.until))
+    rs = extend_inputs(c, site, getattr(a, "profile", None))
+    rt = int(time.time())
+    if want <= rt:
+        raise Fail("--until %s is not in the future (now=%s); nothing changed" % (a.until, W.fmt_utc(rt)))
+    old = W.read_token(P.run)
+    old_end = old.get("end_wall") if old else None
+    lockfd = os.open(P.lock, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lockfd, fcntl.LOCK_EX)
+    try:
+        rebased = None
+        old_high = W.read_high(P.run)
+        if old_high > rt:
+            W.rebase_high(P.run, rt)        # FM2: the operator's own act re-bases the leash clock
+            rebased = W.fmt_utc(old_high)
+        ld = last_line(c.ns("load", "--ruleset", rs))
+        up = links_up(c)
+        tok = W.mint(P.run, decl)
+        tok["extend"] = {"id": secrets.token_hex(8), "old_end": old_end,
+                         "new_end": W.fmt_utc(want), "by": "operator"}
+        if rebased:
+            tok["extend"]["high_rebased_from"] = rebased
+        if not _write_token(P, tok):
+            raise Fail("window token unwritable at %s" % P.window_token)
+        timer = arm_window_timer(c, tok)
+    finally:
+        fcntl.flock(lockfd, fcntl.LOCK_UN)
+        os.close(lockfd)
+    now = W.wall_high(P.run)
+    allow = allow4_left()
+    v = "WARN" if timer == "FAILED" else "PASS"
+    print(ld)
+    print("SW-GUARD window-extend verdict=%s old_end=%s new_end=%s now=%s remaining=%s "
+          "allow4_elements=%d veths_up=%d timer=%s high_rebased_from=%s%s"
+          % (v, old_end or "none", W.fmt_utc(want), W.fmt_utc(now), W.fmt_remaining(want - now),
+             allow, up, timer, rebased or "none", " warn=timer_failed" if v == "WARN" else ""))
+    return 2 if v == "WARN" else 0
+
+
+def window_facts(c, acc=None):
+    """Verify's `window` facts section (W4): the token, the predicate's own
+    answer, the KERNEL's allow4 element count (allow4_left: a fresh read, not
+    the close's record) and link states, so a close that claimed success but
+    left elements grades FAIL. Plus:
+      perm  (Shielding FBA-3): the files the predicate ACTUALLY OPENED here
+            (swcommon.Reads, filled by swwindow's readers) and each one's
+            directory, with the agent and exec uid ranges; verify grades them
+            with the record_perms predicate (written by anyone but the owner,
+            or owned by an agent or exec uid), in every token state;
+      timer (FBA-4): what PID 1 holds for sw-window.timer (timer_fact)."""
+    P = c.P
+    reads = W.C.Reads()
+    tok = W.read_token(P.run, reads=reads)
+    ev = W.evaluate(tok, P.run, persist=False, reads=reads)
+    files, dirs = reads.record_paths()
+    uids = []
+    if acc:
+        uids = [[acc[n][0], acc[n][0]] for n in H.AGENT_SIDE if n in acc]
+        if "swexec" in acc:
+            uids.append([acc["swexec"][0], acc["swexec"][0]])
+        sr = subrange(c)
+        if sr:
+            uids.append([sr[0], sr[0] + sr[1] - 1])
+    ls = window_link_sets()
+    return {"token": tok, "state": W.state_of(ev), "expired": ev["expired"], "arms": ev["arms"],
+            "disagree": ev["disagree"],
+            "allow4_elements": allow4_left(),
+            "comp_links_up": sum(1 for l in ls["competition"] if link_up(l)),
+            "links_unmapped": len(ls["unmapped"]),
+            "perm": {"files": files, "dirs": dirs, "uids": uids},
+            "timer": timer_fact(c)}
+
+
+def systemd_ts(v):
+    """Epoch seconds from a `systemctl show` timestamp read with TZ=UTC
+    (`[Day ]YYYY-MM-DD HH:MM:SS UTC`, or `@<epoch>`); None for empty or n/a."""
+    v = (v or "").strip()
+    m = re.match(r"^@(\d+)$", v)
+    if m:
+        return int(m.group(1))
+    m = re.match(r"^(?:[A-Za-z]{3} )?(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC$", v)
+    if m:
+        try:
+            return W.parse_utc("%sT%sZ" % m.groups())
+        except W.WindowError:
+            return None
+    return None
+
+
+def timer_fact(c):
+    """FBA-4: Tier A as PID 1 holds it, so verify can grade it: the unit's
+    ActiveState and its next realtime elapse (systemd's own, read with
+    TZ=UTC), plus the end in the drop-in apply wrote (reported, not graded).
+    dev (no systemd): {"source": "skipped"}, which verify does not grade."""
+    if c.dev:
+        return {"source": "skipped"}
+    r = run(["systemctl", "show", "sw-window.timer", "-p", "ActiveState", "-p", "NextElapseUSecRealtime"],
+            check=False, env=dict(os.environ, TZ="UTC"))
+    kv = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+    dropin = None
+    try:
+        with open(c.P.window_dropin) as f:
+            m = re.search(r"^OnCalendar=(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC$", f.read(), re.M)
+        dropin = W.parse_utc("%sT%sZ" % m.groups()) if m else None
+    except (OSError, W.WindowError):
+        pass
+    return {"source": "systemd", "active": kv.get("ActiveState") or "unknown",
+            "next_elapse": systemd_ts(kv.get("NextElapseUSecRealtime")), "dropin_end": dropin}
+
+
+def link_up(name):
+    r = run(["ip", "-j", "link", "show", "dev", name], check=False)
+    try:
+        return any("UP" in (x.get("flags") or []) for x in json.loads(r.stdout or "[]"))
+    except ValueError:
+        return False
+
+
+# ------------------------------ holder staleness -----------------------------
+# D-HOLD-A (operator ruling): a re-apply is the operator's own act, so it
+# DETECTS stale holders and RESTARTS them. "Stale" is structural: the holder
+# is running from a different `up` argument vector than this apply produced,
+# from a different sw-ns.py than the one on disk, or from an interpreter
+# binary that has been replaced. Never a list of names. A restart signals only
+# processes this tool started (recorded start time, else the holder's own
+# command line), and the unit's control-group kill reaches only what the unit
+# started.
+
+def proc_start(pid):
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError, TypeError):
+        return None
+
+
+def holder_identity(cfg):
+    return {"up_args_sha256": hashlib.sha256(json.dumps(ns_up_args(cfg)).encode()).hexdigest(),
+            "code_sha256": H.sha256_file(tool("sw-ns.py"))}
+
+
+def read_holder_ident(P):
+    try:
+        with open(P.holder_ident) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def record_holder_ident(c, cfg):
+    st = H.ns_module().load_state(c.P.run)
+    pids = dict(st.get("pids") or {})
+    rec = dict(holder_identity(cfg), pids=pids,
+               starts={n: proc_start(p) for n, p in pids.items()},
+               exe={n: _exe(p) for n, p in pids.items()})
+    H.write_atomic(c.P.holder_ident, H.json_dump(rec), 0o644)
+    return rec
+
+
+def _exe(pid):
+    try:
+        return os.readlink("/proc/%d/exe" % pid)
+    except (OSError, TypeError):
+        return None
+
+
+def holder_ours(pid, name, rec):
+    """True only for a process this tool started: the (pid, start time) pair
+    recorded at `up`; with no record, its command line runs this sw-ns.py.
+    A recycled pid (same pid, other start) or a substituted one is never ours."""
+    st = proc_start(pid)
+    if st is None:
+        return False
+    if (rec.get("starts") or {}).get(name) is not None:
+        return pid == (rec.get("pids") or {}).get(name) and st == rec["starts"][name]
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            argv = f.read().split(b"\0")
+    except OSError:
+        return False
+    return os.path.realpath(tool("sw-ns.py")).encode() in argv
+
+
+def holder_staleness(c, cfg):
+    """(alive, reasons). alive False: nothing to restart."""
+    st = H.ns_module().load_state(c.P.run)
+    if not ns_alive(st):
+        return False, []
+    rec = read_holder_ident(c.P)
+    want = holder_identity(cfg)
+    reasons = []
+    if not rec:
+        reasons.append("identity_unrecorded")
+    else:
+        if rec.get("up_args_sha256") != want["up_args_sha256"]:
+            reasons.append("config")
+        if rec.get("code_sha256") != want["code_sha256"]:
+            reasons.append("code")
+    for name, pid in sorted((st.get("pids") or {}).items()):
+        if not holder_ours(pid, name, rec):
+            reasons.append("not_ours:" + name)      # dead or recycled: ours is gone
+            continue
+        exe = _exe(pid) or ""
+        if exe.endswith(" (deleted)"):
+            reasons.append("interpreter_replaced:" + name)
+    return True, reasons
+
+
+def restart_holders(c, cfg):
+    """Restart stale holders. Returns (restarted, failed, old, new)."""
+    ns = H.ns_module()
+    P = c.P
+    st = ns.load_state(P.run)
+    rec = read_holder_ident(P)
+    old = dict(st.get("pids") or {})
+    ours = {n: p for n, p in old.items() if holder_ours(p, n, rec)}
+    if ours != old:                    # never let `down` signal a process we did not start
+        st["pids"] = ours
+        ns.save_state(P.run, st)
+    try:
+        if c.dev:
+            run(PY + [tool("sw-ns.py"), "down", "--run", P.run], check=False)
+            ns_up(c)
+        else:
+            run(["systemctl", "restart", "sw-ns.service"])
+    except Fail:
+        pass
+    st2 = ns.load_state(P.run)
+    new = dict(st2.get("pids") or {})
+    rec2 = read_holder_ident(P)
+    want = holder_identity(cfg)
+    fresh = all(proc_start(new.get(n)) is not None
+                and (new.get(n) != p or proc_start(p) != (rec.get("starts") or {}).get(n))
+                for n, p in ours.items())
+    ok = (ns_alive(st2) and fresh and rec2.get("up_args_sha256") == want["up_args_sha256"]
+          and rec2.get("code_sha256") == want["code_sha256"])
+    n = max(len(ours), 1)
+    return (n, 0, old, new) if ok else (0, n, old, new)
+
+
 # ---------------------------------- status ----------------------------------
 
 def cmd_status(a):
@@ -1173,13 +2124,19 @@ def cmd_status(a):
     if ap.get("tunnel"):
         l3 = "up" if H.link_exists(ap["tunnel"]) else "DOWN"
     ir = ap.get("infra_reach") or [0, 0]
+    tok = W.read_token(P.run)
+    wev = W.evaluate(tok, P.run)
+    wtok = "window_state=%s window_end=%s window_remaining=%s window_closed_rc=%s wall_high_ahead_s=%d" % (
+        W.state_of(wev) if (tok is not None or ap) else "n/a",
+        (tok or {}).get("end_wall") or "none", W.fmt_remaining(wev["remaining_s"]),
+        ((tok or {}).get("close") or {}).get("rc", "n/a"), W.high_ahead_s(P.run))
     print("SW-GUARD status applied=%d mode=%s table_loaded=%s live_digest=%s fail_closed=%s "
           "dns_qtype_allowlist=%s watchdog=%s watchdog_violations=%s services=%s l3=%s callback=%s "
-          "append_only=%s internet_routable_targets=%s infra_reach=%d/%d"
+          "append_only=%s internet_routable_targets=%s infra_reach=%d/%d %s"
           % (int(bool(ap)), ap.get("mode", "none"), kv.get("table_loaded", "0"), kv.get("live_digest", "NONE"),
              kv.get("fail_closed", "off"), kv.get("dns_qtype_allowlist", "NONE"), wd, viol, svc, l3,
              ap.get("callback") or "none", ap.get("append_only", "n/a"),
-             ap.get("internet_routable_targets", "n/a"), ir[0], ir[1]))
+             ap.get("internet_routable_targets", "n/a"), ir[0], ir[1], wtok))
     return 0
 
 
@@ -1235,6 +2192,15 @@ def main(argv=None):
     s.add_argument("--exec-path", action="append", default=[])
     s.set_defaults(fn=cmd_view_check)
     common(sub.add_parser("cgroup-prep")).set_defaults(fn=cmd_cgroup_prep)
+    # W2: root operator commands only; no runner verb, no sw client path
+    s = common(sub.add_parser("window-close"))
+    s.add_argument("--by", choices=("timer", "operator", "watchdog", "restart_expired"),
+                   default="operator")
+    s.set_defaults(fn=cmd_window_close)
+    s = common(sub.add_parser("window-extend"))
+    s.add_argument("--until", required=True, help="the new window_end, as now written in site.yaml")
+    s.add_argument("--profile", help="the profile apply used (default: the path apply recorded)")
+    s.set_defaults(fn=cmd_window_extend)
     common(sub.add_parser("l3-key")).set_defaults(fn=cmd_l3_key)
     s = common(sub.add_parser("l3-peer"))
     s.add_argument("line")

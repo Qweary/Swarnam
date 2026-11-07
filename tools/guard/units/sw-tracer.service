@@ -1,0 +1,32 @@
+# Swarnam exec tracer (C6, PROTOCOL.md section 4b). Root, because bpftrace
+# needs CAP_BPF, CAP_PERFMON and the kernel BTF; its own leaf cgroup, so sink
+# admission (uid 0, /system.slice/sw-tracer.service) is exact. The BPF side
+# keeps only tasks inside the runner unit's subtree (anchored on the id of
+# system.slice and the unit's name at the next level, so a runner restart,
+# which recreates the unit cgroup with a new id, cannot blind it).
+# Its anchor and spool live in its own root store, /var/lib/swarnam/tracer
+# (0700), which the runner cannot write. Ordered before the runner and
+# stopped after it (`sw-guard` SERVICES order), never required BY the runner:
+# a dead tracer degrades verify (tracer_absent, coverage_gap_s,
+# join_unmeasured), it never blocks the operator or the agent.
+# KillMode=mixed: SIGTERM reaches the wrapper only; it sends SIGINT to
+# bpftrace, whose END prints the final counter snapshot, then writes
+# tracer_counts and tracer_stop. OOMScoreAdjust=-1000: never the OOM victim.
+[Unit]
+Description=Swarnam exec tracer
+After=sw-sinkd.service
+Before=sw-runner.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I @GUARD@/sw-tracer.py --sink /run/swarnam/sink/sink.sock --store /var/lib/swarnam/tracer --unit-cgroup /system.slice/sw-runner.service
+StateDirectory=swarnam/tracer
+StateDirectoryMode=0700
+KillMode=mixed
+TimeoutStopSec=20
+OOMScoreAdjust=-1000
+Restart=always
+RestartSec=1
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes

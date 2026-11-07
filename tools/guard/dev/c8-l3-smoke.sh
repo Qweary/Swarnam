@@ -16,6 +16,7 @@
 # Last line: C8-L3-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
 # Exit = mismatches (capped at 100); 3 = harness could not start.
 set -u
+umask 022     # the fixture's modes must not depend on the caller's umask (record_perms grades them)
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$(cd "$HERE/.." && pwd)
 if [ "${SW_C8_INNER:-}" != 1 ]; then
@@ -55,6 +56,14 @@ arm() { ARMS=$((ARMS+1))
   if [ "$2" = "$3" ]; then echo "ARM $1 want=$2 got=$3 ok"; else echo "ARM $1 want=$2 got=$3 MISMATCH"; BAD=$((BAD+1)); fi; }
 v() { grep -o 'verdict=[A-Z]*' <<<"$1" | tail -1 | cut -d= -f2; }
 tok() { grep -o "$2=[^ ]*" <<<"$1" | tail -1 | cut -d= -f2; }
+# cnt0 OUT DONE_RE GREP_ARGS...: a count for an arm that wants 0. A producer
+# that crashed prints nothing to match, so a bare `grep -c` of its output reads
+# 0 and the arm would say ok on a crash. Here the count is given only when OUT
+# also carries DONE_RE, the producer's own completion line; otherwise the arm
+# reads `incomplete` and goes MISMATCH. `tok` and `v` already read empty on a
+# crash, and an empty got= is a MISMATCH against every want in this file.
+cnt0() { local o="$1" d="$2"; shift 2
+  if [ "$(grep -c -- "$d" <<<"$o")" -ge 1 ]; then grep -c "$@" <<<"$o"; else echo incomplete; fi; }
 PIDS=()
 cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
             python3 -I "$SRC/sw-ns.py" down --run "$RUN" >/dev/null 2>&1; }
@@ -171,7 +180,9 @@ out=$("$G" l3-key "${GO[@]}"); arm l3.key PASS "$(v "$out")"
 cmdline=$("$G" l3-cmd "${GO[@]}" --jumpbox jb --profile "$FX/profile.yaml" --preflight "$FX/pf" | grep '^ssh ')
 args=$(sed -n "s/^ssh jb 'sudo bash -s -- \(.*\)' < .*/\1/p" <<<"$cmdline")
 arm l3.cmd_has_peer_allow_deny 3 "$(grep -o -- '--peer \|--allow \|--deny ' <<<"$args" | wc -l)"
-arm l3.cmd_allow_excludes_offlimits 0 "$(grep -c '198.51.100.50/32' <<<"$(sed -n 's/.*--allow \([^ ]*\).*/\1/p' <<<"$args")")"
+# the --allow value must exist (a CIDR) before its lack of the off-limits host means anything
+allowv=$(sed -n 's/.*--allow \([^ ]*\).*/\1/p' <<<"$args")
+arm l3.cmd_allow_excludes_offlimits 0 "$(cnt0 "$allowv" '[0-9]/[0-9]' '198.51.100.50/32')"
 out=$(SHIM_AS=2000 "$SH/ssh" jb "sudo bash -s -- $args" < "$JB" | tail -1); arm jb.not_root not-root "$(tok "$out" reason)"
 out=$("$SH/ssh" jb "sudo bash -s -- --peer notakey --allow 198.51.100.10/32" < "$JB" | tail -1)
 arm jb.bad_key bad_or_missing_peer_key "$(tok "$out" reason)"
@@ -443,7 +454,7 @@ arm log.facts_section_live LIVE "$(tok "$L" section)"
 arm log.facts_carries_dir_and_chain_evidence "0700 0640" "$(tok "$L" dir_mode) $(tok "$L" chain_mode)"
 # this harness runs on tmpfs, where the attribute cannot be set: the honest
 # token is anything but `enabled`, never a claim that it is on
-arm log.token_honest_on_a_filesystem_without_the_feature 0 "$(grep -c 'append_only=enabled' <<<"$L")"
+arm log.token_honest_on_a_filesystem_without_the_feature 0 "$(cnt0 "$L" '^section=LIVE' 'append_only=enabled')"
 # the REASON survives from the install record, which is the only step that can
 # tell a refusing filesystem from a file that merely lost the attribute
 echo '{"append_only":"unsupported"}' > "$PX/etc/swarnam/install.json"
@@ -457,15 +468,32 @@ arm log.absent_chain_reads_absent absent "$(tok "$L3" append_only)"
 # the token on the verdict line, and the ABSENT form it replaces
 VL=$("$G" verify "${GO[@]}")
 arm log.verify_line_carries_the_token 1 "$(grep -c 'append_only=[a-z]' <<<"$VL")"
-arm log.verify_line_not_absent 0 "$(grep -cE '(^| )log=ABSENT' <<<"$VL")"
-arm log.verify_measures_perms_ok ok "$(tok "$VL" log_perms)"
+arm log.verify_line_not_absent 0 "$(cnt0 "$VL" ' append_only=' -E '(^| )log=ABSENT')"
+# r7 renamed the row log_perms -> record_perms and widened it: verify now grades
+# every path its readers READ a writer's record from (PROTOCOL 9a), derived,
+# not listed. At the declared install modes (log dir 0700, chain 0640) the
+# derived set reads ok; the opposite arms loosen ONE member of that set at a
+# time through the shipped sw-guard verify and must read the defeat, then the
+# restored tree must read ok again.
+arm log.verify_measures_perms_ok ok "$(tok "$VL" record_perms)"
+chmod 660 "$LOGD/chain.jsonl"; VG=$("$G" verify "${GO[@]}"); chmod 640 "$LOGD/chain.jsonl"
+arm log.verify_measures_perms_group_writable_chain group_writable "$(tok "$VG" record_perms)"
+chmod 777 "$LOGD"; VW=$("$G" verify "${GO[@]}"); chmod 700 "$LOGD"
+arm log.verify_measures_perms_world_writable_dir world_writable "$(tok "$VW" record_perms)"
+VR=$("$G" verify "${GO[@]}")
+arm log.verify_measures_perms_ok_after_restore ok "$(tok "$VR" record_perms)"
 # both verdicts on the GRADE, through the shipped sw-verify: an append-only log
 # does not degrade, one without the attribute does. `enabled` cannot be
 # produced here (setting the attribute needs real root on a supporting
 # filesystem), so this arm drives the shipped grader with the token itself.
+# The count is read only from a line that actually GRADED the row (it carries
+# the append_only token). A crashed grader, or one that refused before grading
+# (sw-verify's pinned self-test prints `SW-VERIFY verdict=FAIL selftest=...`
+# and grades nothing), reads `incomplete`, never the 0 an absent degraded_by
+# would read (log.enabled_does_not_degrade wants 0).
 gr() { echo "{\"log\": {\"append_only\": \"$1\"}}" > "$FX/logf.json"
-       python3 -I "$SRC/sw-verify.py" --facts "$FX/logf.json" --log-dir "$LOGD" | tail -1 \
-         | grep -o 'degraded_by=[^ ]*' | grep -c 'append_only'; }
+       local o; o=$(python3 -I "$SRC/sw-verify.py" --facts "$FX/logf.json" --log-dir "$LOGD" 2>&1 | tail -1)
+       cnt0 "$o" " append_only=$1" -E 'degraded_by=[^ ]*append_only'; }
 arm log.enabled_does_not_degrade 0 "$(gr enabled)"
 arm log.unsupported_degrades 1 "$(gr unsupported)"
 arm log.off_degrades 1 "$(gr off)"

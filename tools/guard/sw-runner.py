@@ -80,6 +80,16 @@ capability beyond what spawning needs; the sink admits it by its exact
 (uid, leaf cgroup), and every request cgroup is a different leaf, so no exec
 process can write the sink (S-FIB-5).
 
+Engagement window (s4e3 W3, PROTOCOL section 14): with `window_token` in the
+config, every run/session gets effective deadline = min(requested, window end)
+(swwindow.admit), START carries window_end / window_clamped / window_absent, a
+request the window ends carries END cause `window-close`, and the ONE refusal
+is a recurring or persistent request (a session, or a run with no timeout)
+while the window is CLOSED: START, END `refused-window-closed`, `refused`
+why=window_closed (D8-A's shape). A bounded one-shot is never refused. Tier B:
+two timerfds (boottime, realtime with CANCEL_ON_SET) on the selector; the
+runner writes window_close / window_extend from the token's blocks.
+
 Value-free: no addresses, hostnames or tokens.
 Exit codes: 0 clean stop, 1 startup FAIL (one `SW-RUNNER verdict=FAIL` line).
 """
@@ -105,6 +115,10 @@ from collections import deque
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import swcommon as C  # noqa: E402
+# swwindow is imported only when the config names a window token (Runner
+# __init__): a runner given a token path without the module dies at start
+# (fail closed), and a harness that never configures one needs no new file.
+W = None
 
 VERSION = "s4e2-1"
 EXIT_REFUSED = 75
@@ -126,7 +140,7 @@ PROBE_TIMEOUT = 0.25         # one drain attempt is bounded by this ...
 DRAIN_BUDGET = 0.4           # ... and one drain pass by this (the loop never stalls on the sink)
 WS_MAX = 4                   # concurrent workspace children (put, fetch); more are queued (N4)
 WS_TIMEOUT = 120
-SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+SAFE_PATH = C.SPAWN_PATH          # PROTOCOL 4b F8: the placement environment is swcommon's
 SIGNALS = {"TERM": signal.SIGTERM, "KILL": signal.SIGKILL, "INT": signal.SIGINT,
            "HUP": signal.SIGHUP, "QUIT": signal.SIGQUIT, "USR1": signal.SIGUSR1,
            "USR2": signal.SIGUSR2, "STOP": signal.SIGSTOP, "CONT": signal.SIGCONT}
@@ -157,94 +171,7 @@ INPUT_BEARING = {"run/1", "session.start/1", "session.send/1", "put/1", "call/1"
 # Workspace operations, run by a DROPPED child inside the exec view (K5).
 # Every path is resolved from the workspace directory fd with openat2
 # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV.
-WSOP = r'''
-import ctypes, hashlib, json, os, socket, stat, sys
-libc = ctypes.CDLL(None, use_errno=True)
-class How(ctypes.Structure):
-    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
-RES = 0x01 | 0x02 | 0x04 | 0x08
-O_PATH = getattr(os, "O_PATH", 0o10000000)
-def oat2(dfd, path, flags, mode=0):
-    h = How(flags | os.O_CLOEXEC, mode, RES)
-    fd = libc.syscall(437, dfd, os.fsencode(path), ctypes.byref(h), ctypes.sizeof(h))
-    if fd < 0:
-        e = ctypes.get_errno()
-        raise OSError(e, os.strerror(e))
-    return fd
-def say(**k):
-    os.write(2, b"SWOP " + json.dumps(k, sort_keys=True).encode() + b"\n")
-def wall(fd, b):
-    mv = memoryview(b)
-    while mv:
-        mv = mv[os.write(fd, mv):]
-op, ws = sys.argv[1], sys.argv[2]
-try:
-    if op == "tcp":
-        s = socket.create_connection((ws, int(sys.argv[3])), timeout=float(sys.argv[4]))
-        s.settimeout(None)
-        while True:
-            b = os.read(0, 65536)
-            if not b:
-                break
-            s.sendall(b)
-        s.shutdown(socket.SHUT_WR)
-        while True:
-            b = s.recv(65536)
-            if not b:
-                break
-            wall(1, b)
-        s.close()
-        os.write(2, b"SWOP-EOF\n")      # the response is complete: the call window closes (N-R3-1)
-        sys.exit(0)
-    wfd = os.open(ws, O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    if op == "cd":
-        d = oat2(wfd, sys.argv[3], O_PATH | os.O_DIRECTORY)
-        os.fchdir(d)
-        argv = sys.argv[5:]
-        os.execvp(argv[0], argv)
-    elif op == "put":
-        rel, mode, replace = sys.argv[3], int(sys.argv[4], 8), sys.argv[5] == "1"
-        parent, name = os.path.split(rel)
-        if name in ("", ".", ".."):
-            raise OSError(22, "bad file name")
-        pfd = oat2(wfd, parent or ".", O_PATH | os.O_DIRECTORY)
-        tmp = (".sw-put-%d" % os.getpid()) if replace else name
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=pfd)
-        h, n = hashlib.sha256(), 0
-        while True:
-            b = os.read(0, 1 << 20)
-            if not b:
-                break
-            h.update(b); n += len(b); wall(fd, b)
-        os.fchmod(fd, mode); os.fsync(fd); os.close(fd)
-        if replace:
-            os.rename(tmp, name, src_dir_fd=pfd, dst_dir_fd=pfd)
-        say(ok=True, digest=h.hexdigest(), bytes=n)
-    elif op == "get":
-        rel, cap = sys.argv[3], int(sys.argv[4])
-        fd = oat2(wfd, rel, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(21, "not a regular file")
-        if st.st_size > cap:
-            raise OSError(27, "file larger than the fetch cap")
-        os.set_blocking(fd, True)
-        h, n = hashlib.sha256(), 0
-        while True:
-            b = os.read(fd, 1 << 20)
-            if not b:
-                break
-            n += len(b)
-            if n > cap:
-                raise OSError(27, "file grew past the fetch cap")
-            h.update(b); wall(1, b)
-        say(ok=True, digest=h.hexdigest(), bytes=n)
-    else:
-        raise OSError(22, "unknown op")
-except OSError as e:
-    say(ok=False, errno=e.errno or 0, why=(e.strerror or str(e))[:60])
-    sys.exit(3)
-'''
+WSOP = C.WSOP     # PROTOCOL 4b F1: one definition, in swcommon (verify rebuilds from it)
 
 
 def log(msg):
@@ -307,7 +234,8 @@ CFG_KEYS = {"socket", "socket_mode", "sink_socket", "store", "ns_run", "ns_tool"
             "req_parent", "principals", "clients", "channels", "mode", "callback_addr",
             "internet_routable_targets", "hb_s", "body_quota_bytes", "reserve_bytes",
             "spool_max_bytes", "max_body_bytes", "max_fetch_bytes", "tasks_max", "memory_max",
-            "default_timeout_s", "sink_timeout_s", "tracer", "input_quota_bytes", "input_inline_cap"}
+            "default_timeout_s", "sink_timeout_s", "tracer", "input_quota_bytes", "input_inline_cap",
+            "window_token", "python"}
 MODES = {"DIRECT", "L3", "TCP-ONLY"}
 
 
@@ -322,6 +250,12 @@ def load_config(path):
     for k in ("socket", "sink_socket", "store", "ns_run", "workspace", "req_parent"):
         if not isinstance(cfg.get(k), str) or not cfg[k].startswith("/"):
             die("config_bad_path:" + k)
+    # s4e3 W3: the window token path. Absent key = an apply that predates the
+    # window (reads ABSENT); present = this apply minted one, so a MISSING
+    # token file is expired (fail closed, swwindow).
+    wt = cfg.setdefault("window_token", None)
+    if wt is not None and not (isinstance(wt, str) and wt.startswith("/")):
+        die("config_bad_path:window_token")
     cfg.setdefault("ns_tool", os.path.join(HERE, "sw-ns.py"))
     cfg.setdefault("socket_mode", "666")
     cfg.setdefault("mode", "DIRECT")
@@ -366,7 +300,10 @@ def load_config(path):
                 "max_fetch_bytes": 256 << 20, "tasks_max": None, "memory_max": None,
                 "default_timeout_s": 0, "sink_timeout_s": 2, "callback_addr": None,
                 "internet_routable_targets": None, "tracer": "ABSENT",
-                "input_quota_bytes": 1 << 30, "input_inline_cap": INLINE_CAP}
+                "input_quota_bytes": 1 << 30, "input_inline_cap": INLINE_CAP,
+                # PROTOCOL 4b F1: the join's interpreter (apply writes it, so verify
+                # rebuilds every placement from the root-written config)
+                "python": sys.executable}
     for k, v in defaults.items():
         cfg.setdefault(k, v)
     if not isinstance(cfg["input_inline_cap"], int) or not 0 <= cfg["input_inline_cap"] <= INLINE_CAP:
@@ -992,6 +929,9 @@ class Req:
         self.t0 = time.monotonic()
         self.deadline = None
         self.flag = None
+        self.win_clamped = False        # s4e3 W3: the window end is this request's deadline
+        self.win_bound = False          # recurring/persistent and carrying a window deadline
+        self.win_after_close = False    # admitted after the window closed (bounded one-shot)
         self.before = None
         self.ended = False
         self.end = None
@@ -1019,8 +959,11 @@ class Req:
 # unapplied per-request limits (Shielding F6).
 INPUT_FIELDS = ("input_inline", "input_len", "input_sha256", "input_cap", "input_body_dropped")
 WANT_FIELDS = {"input": INPUT_FIELDS + ("client",), "call": INPUT_FIELDS + ("client",),
-               "start": ("client",), "paste_issued": ("client",), "refused": ("client",),
-               "heartbeat": ("held", "persist_failed", "refused_unwritable"),
+               "start": ("client", "window_end", "window_clamped", "window_absent"),
+               "paste_issued": ("client",), "refused": ("client",),
+               "heartbeat": ("held", "persist_failed", "refused_unwritable", "window_state",
+                             "window_end", "window_remaining_s", "bound", "window_clock_disagree",
+                             "window_timer"),
                "end": ("limits_unapplied",)}
 
 
@@ -1052,6 +995,13 @@ class Runner:
     def __init__(self, cfg):
         self.cfg = cfg
         self.ns = load_ns(cfg["ns_tool"])
+        # PROTOCOL 4b (R-TR-1 cure): under sw-runner-fence.py this process holds
+        # no capability; children are created by the fence's spawner, which
+        # keeps CAP_SETUID/SETGID and enforces the principal set (SW_SPAWN_FD).
+        self.spawner = None
+        if os.environ.get("SW_SPAWN_FD"):
+            fence = load_ns(os.path.join(HERE, "sw-runner-fence.py"))
+            self.spawner = fence.SpawnClient(int(os.environ["SW_SPAWN_FD"]))
         self.store = Store(cfg["store"], cfg["body_quota_bytes"], cfg["reserve_bytes"],
                            cfg["input_quota_bytes"])
         self.rec = Recorder(cfg, self.store)
@@ -1080,6 +1030,26 @@ class Runner:
         self.limits_ctl = "unset"
         self.next_hb = 0
         self.stop = False
+        # s4e3 W3: engagement window (swwindow is the ONE predicate)
+        self.win_path = cfg.get("window_token")
+        global W
+        if self.win_path and W is None:
+            import swwindow as W  # noqa: F811
+        self.win_timers = W.Timers() if self.win_path else None
+        self.win_armed_key = None
+        self.win_ev = {"expired": False, "state": "ABSENT", "arms": [], "end_wall": None,
+                       "remaining_s": None, "disagree": False}
+        self.win_tok = None
+        self.win_was_expired = False
+        self.win_disagree = 0
+        self.win_disagree_latched = False
+        self.win_next = 0.0
+        self.win_recorded_path = os.path.join(cfg["store"], "state", "window.recorded")
+        try:
+            with open(self.win_recorded_path) as f:
+                self.win_recorded = set(f.read().split())
+        except OSError:
+            self.win_recorded = set()
 
     def has_field(self, kind, field):
         sch = C.schema_for("runner", kind)
@@ -1139,6 +1109,7 @@ class Runner:
                                              "version": VERSION, "hb_s": self.cfg["hb_s"]})
         for rid, meta in survivors:
             self._end_restart(rid, meta)
+        self._window_refresh(force=True)
         self.ended_on_restart = [(rid, meta.get("owner"), meta.get("mode") or "run")
                                  for rid, meta in survivors]
         try:
@@ -1319,6 +1290,8 @@ class Runner:
                         self._stdin_flush(arg)
                     elif what in ("wserr", "wspid"):
                         self._ws_event(arg, what)
+                    elif what == "window":
+                        self._window_timer(arg)
                 except Exception as e:          # one bad request never stops the runner
                     log("handler %s error %s: %s" % (what, type(e).__name__, str(e)[:120]))
             self._tick()
@@ -1351,12 +1324,13 @@ class Runner:
         now = time.monotonic()
         self.rec.tick(now)
         self._ws_tick(now)
+        self._window_refresh()
         for r in list(self.reqs.values()):
             if not r.ended:
                 if r.out.due(now):
                     r.out.flush()
                 if r.deadline and now >= r.deadline and not r.flag:
-                    r.flag = "timeout"
+                    r.flag = "window-close" if r.win_clamped else "timeout"
                     self._signal_cgroup(r, signal.SIGKILL)
                 if r.kill_at and now >= r.kill_at:
                     r.kill_at = None
@@ -1370,9 +1344,114 @@ class Runner:
                                       "spool": len(self.rec.spool), "gap": self.rec.gap,
                                       "hb_s": self.cfg["hb_s"], "held": len(self.rec.held),
                                       "persist_failed": self.rec.persist_failed(),
-                                      "refused_unwritable": self.counts["refused_unwritable"]})
+                                      "refused_unwritable": self.counts["refused_unwritable"],
+                                      **self._window_hb()})
             self._reap_detached()
             self._evict(now)
+
+    # ── engagement window (s4e3 W3; design 3.3 tier B, 3.4) ──
+    def _window_refresh(self, force=False):
+        """Re-read the token at most once a second (and at once on a timer
+        event): evaluate it with the ONE predicate, re-arm the Tier B timers
+        when the token changed, write any close/extend the root commands
+        left in it, and act on the open->expired edge."""
+        now = time.monotonic()
+        if not force and now < self.win_next:
+            return
+        self.win_next = now + 1.0
+        if not self.win_path:                      # apply predates the window: ABSENT
+            return
+        tok = W.read_token(path=self.win_path)
+        self.win_tok = tok
+        ev = W.evaluate(tok, os.path.dirname(self.win_path), persist=False)
+        self.win_ev = ev
+        if ev["disagree"] and not self.win_disagree_latched:
+            self.win_disagree += 1                 # one per episode, never per tick
+        self.win_disagree_latched = ev["disagree"]
+        key = None if tok is None else (tok.get("window_id"), tok.get("end_wall"), tok.get("state"))
+        if key != self.win_armed_key:
+            for fd in self.win_timers.fds():
+                try:
+                    self.sel.unregister(fd)
+                except (KeyError, ValueError):
+                    pass
+            for fd in self.win_timers.arm(tok if not ev["expired"] else None):
+                self.sel.register(fd, selectors.EVENT_READ, ("window", fd))
+            self.win_armed_key = key
+        if tok is not None:
+            self._window_records(tok)
+        if ev["expired"] and not self.win_was_expired:
+            self._window_closed()
+        self.win_was_expired = ev["expired"]
+
+    def _window_timer(self, fd):
+        what = self.win_timers.ready(fd)
+        if what == "cancelled":
+            # TFD_TIMER_CANCEL_ON_SET: the realtime clock was set
+            # discontinuously. Counted (verify grades it DEGRADED) and the
+            # predicate is re-evaluated against wall_high at once (FM2).
+            self.win_disagree += 1
+            self.win_armed_key = None              # re-arm the wall timer
+        if what is not None:
+            self._window_refresh(force=True)
+
+    def _window_records(self, tok):
+        """The runner is the ONE writer of its epoch, so window_close and
+        window_extend are written here from the block the root command put
+        in the token (never by a second process bumping this anchor)."""
+        for blk, kind in (("close", "window_close"), ("extend", "window_extend")):
+            b = tok.get(blk)
+            if not isinstance(b, dict) or not isinstance(b.get("id"), str) \
+                    or b["id"] in self.win_recorded or C.schema_for("runner", kind) is None:
+                continue
+            if kind == "window_close":
+                f = {"closed_by": b.get("by"), "end_wall": tok.get("end_wall"),
+                     "killed": b.get("killed", 0), "allow4_flushed": b.get("allow4_flushed", 0),
+                     "veths_down": b.get("veths_down", 0), "rc": b.get("rc", 0)}
+            else:
+                f = {"old_end": b.get("old_end"), "new_end": b.get("new_end"), "by": b.get("by")}
+                if b.get("high_rebased_from") is not None:      # FM2 recovery (FBA-9)
+                    f["high_rebased_from"] = b["high_rebased_from"]
+            if C.validate_fields("runner", kind, f) is not None:
+                continue
+            if self.record(kind, f) is None:
+                continue                               # retried at the next refresh
+            self.win_recorded.add(b["id"])
+            try:
+                with open(self.win_recorded_path, "a") as fh:
+                    fh.write(b["id"] + "\n")
+            except OSError:
+                pass
+
+    def _window_closed(self):
+        """The open->expired edge: every live request ends with cause
+        window-close. Requests admitted AFTER the close (bounded one-shots)
+        are never touched by this; their own deadline bounds them."""
+        for r in list(self.reqs.values()):
+            if not r.ended and r.mode != "call":
+                r.flag = r.flag or "window-close"
+                self._signal_cgroup(r, signal.SIGKILL)
+        log("window closed (%s): live requests ended" % ",".join(self.win_ev["arms"]) or "-")
+
+    def _window_admit(self, tmo, recurring):
+        if not self.win_path:                  # no token configured: ABSENT, loud, never refused
+            return {"refuse": False, "deadline_s": float(tmo) if tmo else None,
+                    "fields": {"window_end": None, "window_clamped": False, "window_absent": True}}
+        self._window_refresh(force=True)
+        return W.admit(self.win_ev, tmo, recurring, wired=True)
+
+    def _window_hb(self):
+        if not self.win_path:
+            return {"window_state": "ABSENT", "window_end": None, "window_remaining_s": None,
+                    "bound": 0, "window_clock_disagree": 0, "window_timer": "none+none"}
+        ev = self.win_ev
+        rem = ev["remaining_s"]
+        return {"window_state": W.state_of(ev),
+                "window_end": W.fmt_utc(ev["end_wall"]) if ev["end_wall"] is not None else None,
+                "window_remaining_s": int(rem) if rem is not None else None,
+                "bound": sum(1 for r in self.reqs.values() if not r.ended and r.win_bound),
+                "window_clock_disagree": self.win_disagree,
+                "window_timer": self.win_timers.label()}
 
     def _shutdown(self):
         for r in list(self.reqs.values()):
@@ -1560,6 +1639,23 @@ class Runner:
                       "use": "nothing ran; the operator restores the log store or the sink",
                       "exit": EXIT_REFUSED})
 
+    def _refuse_window(self, c, verb, rid):
+        """s4e3 W3, the ONE window refusal (design 3.4): the window is CLOSED
+        and the request is recurring or persistent, so there is no deadline to
+        attach and it cannot be bound. Shaped exactly like D8-A's unwritable
+        refusal: START is already recorded, an END says it never ran
+        (`refused-window-closed`), a `refused` record carries the req_id.
+        A bounded one-shot never reaches here. Un-block: the operator's own
+        `sudo sw-guard window-extend` (no runner verb exists for it)."""
+        self._finish_unstarted(Req(self, rid, verb, c.client, "swexec"), "refused-window-closed")
+        self.record("refused", {"verb": verb[:16], "why": "window_closed"}, req_id=rid,
+                    client=c.client)
+        self.counts["refused_window_closed"] = self.counts.get("refused_window_closed", 0) + 1
+        self.send(c, {"t": "refused/1", "why": "window_closed", "verb": verb, "req_id": rid,
+                      "use": "the engagement window is closed; a bounded run (--timeout) still "
+                             "runs; only the operator can extend (sudo sw-guard window-extend)",
+                      "exit": EXIT_REFUSED})
+
     def _receipt(self, c, rid, where, extra=None):
         o = {"t": "receipt/1", "req_id": rid, "rseq": self.rec.state.rseq_high,
              "where": where, "write_state": self.rec.write_state(), "spool": len(self.rec.spool)}
@@ -1670,12 +1766,28 @@ class Runner:
                  "labels": labels, "minion_claim": claim, "principal": principal,
                  "timeout_s": tmo, "run_id": fr.get("run_id"), "batch_id": fr.get("batch_id"),
                  "session": (name or rid) if session else None}
+        # s4e3 W3: effective deadline = min(requested, window end), decided
+        # once in swwindow.admit. Recurring or persistent = a session, or a
+        # run with no timeout. The clamp fields ride on START.
+        recurring = session or not tmo
+        wa = self._window_admit(tmo, recurring)
+        start.update(wa["fields"])
+        # PROTOCOL 4b: the exact argument area this request hands to execve,
+        # so the tracer's view of its placement is compared byte for byte.
+        # Built by swcommon's one constructor FROM THESE FIELDS (review F1):
+        # verify rebuilds the same bytes from the record and the config.
+        start["spawn_digest"] = C.argv_area_digest(C.placement_argv(self.cfg, "start", start))
         where = self.record("start", start, req_id=rid, input_bearing=True, client=c.client)
         if where is None:
             return self._refuse_unwritable(c, verb, rid)
+        if wa["refuse"]:
+            return self._refuse_window(c, verb, rid)
         r = Req(self, rid, "session" if session else "run", c.client, principal)
         r.name = name or rid
         r.channel = channel
+        r.win_clamped = bool(wa["fields"]["window_clamped"])
+        r.win_bound = recurring and wa["deadline_s"] is not None and not wa["fields"]["window_absent"]
+        r.win_after_close = bool(self.win_ev["expired"]) and bool(self.win_path)
         self._meta(rid, {"mode": r.mode, "owner": c.client, "principal": principal, "name": r.name})
         if n:
             w2 = self.record("input", dict(inp, idx=0, src="stdin", digest=digest, bytes=n, path=None),
@@ -1687,9 +1799,9 @@ class Runner:
             r.stdin_n = n
             r.stdin_digest_fixed = digest
             os.lseek(mfd, 0, os.SEEK_SET)
-        argv = self._shell_argv(cmd, cwd)
-        if tmo:
-            r.deadline = time.monotonic() + tmo
+        argv = C.placement(self.cfg, "start", start)[1]
+        if wa["deadline_s"] is not None:
+            r.deadline = time.monotonic() + wa["deadline_s"]
         err = self._spawn(r, argv, stdin_fd=mfd if (n and not session) else None,
                           session=session, merge_err=session)
         self.reqs[rid] = r
@@ -1717,19 +1829,13 @@ class Runner:
             return False
         return all(p not in (b"..",) for p in cwd.split(b"/"))
 
+    # PROTOCOL 4b (review F1, F8): the argv and environment constructors are
+    # swcommon's, the one definition the spawner and verify also use.
     def _shell_argv(self, cmd, cwd):
-        sh = ["bash", "--norc", "--noprofile", "-c", os.fsdecode(cmd)]
-        if cwd in (b".", b""):
-            return sh
-        return ["python3", "-I", "-c", WSOP, "cd", self.cfg["workspace"], os.fsdecode(cwd), "--"] + sh
+        return C.shell_argv(self.cfg, cmd, cwd)
 
     def _env(self, principal):
-        env = {"PATH": SAFE_PATH, "HOME": self.cfg["workspace"], "LANG": "C.UTF-8",
-               "TERM": "dumb", "NMAP_PRIVILEGED": "1", "SW_PRINCIPAL": principal,
-               "PYTHONUNBUFFERED": "1"}            # F7: interpreter prompts are not block-buffered
-        if self.cfg.get("callback_addr"):
-            env["SW_CALLBACK_ADDR"] = self.cfg["callback_addr"]
-        return env
+        return C.spawn_env(self.cfg, principal)
 
     def _mkcgroup(self, rid):
         """(cgroup path, number of limit writes that failed). Shielding F6:
@@ -1753,11 +1859,17 @@ class Runner:
             self.counts["limits_unapplied"] += 1
         return cg, failed
 
+    def _spawn_child(self, principal, argv, cgroup, stdio):
+        """A child in its request cgroup from birth. Through the fence's
+        spawner when there is one (it builds the same join argv and env from
+        the same config, so spawn_digest holds), else directly."""
+        if self.spawner is not None:
+            return self.spawner.spawn(principal, argv, cgroup, stdio)
+        return self.ns.spawn_into_cgroup(self._join_argv(principal, argv), cgroup,
+                                         env=self._env(principal), stdio=stdio)
+
     def _join_argv(self, principal, argv):
-        row = self.cfg["principals"][principal]
-        return [sys.executable, "-I", self.cfg["ns_tool"], "exec-join", "--run", self.cfg["ns_run"],
-                "--principal", principal, "--uid", str(row["uid"]), "--gid", str(row["gid"]),
-                "--cwd", self.cfg["workspace"], "--"] + argv
+        return C.join_argv(self.cfg, principal, argv)
 
     def _spawn(self, r, argv, stdin_fd=None, session=False, merge_err=False):
         """Child in its own cgroup from birth; returns an error string or None.
@@ -1785,8 +1897,7 @@ class Runner:
             else:
                 re_, we = os.pipe2(os.O_CLOEXEC)
                 opened += [re_, we]
-            pid, pidfd, how = self.ns.spawn_into_cgroup(self._join_argv(r.principal, argv), r.cgroup,
-                                                        env=self._env(r.principal), stdio=(sin, wo, we))
+            pid, pidfd, how = self._spawn_child(r.principal, argv, r.cgroup, (sin, wo, we))
         except Exception as e:
             log("spawn failed %s: %s: %s" % (r.id, type(e).__name__, str(e)[:100]))
             for fd in opened:
@@ -1909,8 +2020,12 @@ class Runner:
             rc, sig = os.WEXITSTATUS(status), None
         after = self.ns.cgroup_counters(r.cgroup)
         lim = self.ns.end_cause(r.before or {"oom_kill": 0, "pids_max": 0}, after)
-        if r.flag in ("timeout", "client-signal"):
+        if r.flag in ("timeout", "client-signal", "window-close"):
             cause = r.flag
+        elif sig and self.win_path and not r.win_after_close and W.evaluate(
+                W.read_token(path=self.win_path), os.path.dirname(self.win_path),
+                persist=False)["expired"]:
+            cause = "window-close"         # window-close's cgroup.kill won the race to the tick
         elif lim in ("oom_kill", "tasks_max"):
             cause = lim
             self.counts[lim] += 1
@@ -2202,8 +2317,7 @@ class Runner:
             if sout is None:
                 sout = os.open(os.devnull, os.O_WRONLY | os.O_CLOEXEC)
                 opened.append(sout)
-            pid, pidfd, _how = self.ns.spawn_into_cgroup(self._join_argv("swexec", op.argv), op.cg,
-                                                         env=self._env("swexec"), stdio=(sin, sout, ew))
+            pid, pidfd, _how = self._spawn_child("swexec", op.argv, op.cg, (sin, sout, ew))
         except Exception as e:
             log("ws spawn failed %s: %s" % (op.rid, type(e).__name__))
             for fd in opened + ([er] if er is not None else []):
@@ -2340,9 +2454,13 @@ class Runner:
             inp = self._capture(c, "put", mfd, digest, n, rid)
             if inp is None:
                 return
-            where = self.record("input", dict(inp, idx=0, src="put", digest=digest, bytes=n,
-                                              path=C.b64(path)),
-                                req_id=rid, input_bearing=True, client=c.client)
+            # PROTOCOL 4b F1: mode and replace are recorded, so the record alone
+            # (plus the config) determines the argv; built by the one constructor
+            rf = dict(inp, idx=0, src="put", digest=digest, bytes=n, path=C.b64(path),
+                      mode=mode, replace=replace)
+            _pr, ws_argv = C.placement(self.cfg, "input", rf)
+            rf["spawn_digest"] = C.argv_area_digest(C.placement_argv(self.cfg, "input", rf))
+            where = self.record("input", rf, req_id=rid, input_bearing=True, client=c.client)
             if where is None:
                 return self._refuse_unwritable(c, "put", rid, idx=0)
             fd = os.dup(mfd)
@@ -2360,8 +2478,7 @@ class Runner:
                           "write_state": self.rec.write_state(), "spool": len(self.rec.spool),
                           "body_stored": stored, "inline": inp.get("input_inline") is not None,
                           "input_body_dropped": inp["input_body_dropped"]})
-        self._ws_submit(WsOp(rid, ["python3", "-I", "-c", WSOP, "put", self.cfg["workspace"],
-                                   os.fsdecode(path), "%o" % mode, "1" if replace else "0"], fd, None, done))
+        self._ws_submit(WsOp(rid, ws_argv, fd, None, done))
 
     def _fetch(self, c, fr, mfd, digest, n):
         path, why = self._bytes_field(fr, "path", "", 4096)
@@ -2369,6 +2486,15 @@ class Runner:
         if not path or not self._rel_ok(path) or not isinstance(cap, int) or cap < 0:
             return self._refuse_framing(c, "fetch", "bad_field", use="a relative workspace path")
         cap = min(cap, self.cfg["max_fetch_bytes"])
+        # PROTOCOL 4b: a fetch spawns a child too, so it is recorded before
+        # the spawn like every other verb that does (written or refused).
+        rid = new_req_id()
+        rf = {"path": C.b64(path), "max": cap}
+        _pr, ws_argv = C.placement(self.cfg, "fetch", rf)          # PROTOCOL 4b F1: from the record
+        rf["spawn_digest"] = C.argv_area_digest(C.placement_argv(self.cfg, "fetch", rf))
+        where = self.record("fetch", rf, req_id=rid, input_bearing=True, client=c.client)
+        if where is None:
+            return self._refuse_unwritable(c, "fetch", rid)
         out = os.memfd_create("swfetch", os.MFD_CLOEXEC)
 
         def done(rc, res):
@@ -2380,8 +2506,7 @@ class Runner:
             os.lseek(out, 0, os.SEEK_SET)
             c.src = (out, size, {"t": "eof/1", "bytes": size, "digest": res.get("digest")})
             self._conn_flush(c)
-        self._ws_submit(WsOp(new_req_id(), ["python3", "-I", "-c", WSOP, "get", self.cfg["workspace"],
-                                            os.fsdecode(path), str(cap)], None, out, done))
+        self._ws_submit(WsOp(rid, ws_argv, None, out, done))
 
     # ── generic call (addendum C item 2; MCP is channel mcp) ──
     def _call(self, c, fr, mfd, digest, n):
@@ -2403,9 +2528,11 @@ class Runner:
             if inp is None:
                 return
             stored = inp.pop("body_stored")
-            where = self.record("call", dict(inp, channel=ch, tool=tool, req_digest=digest, req_bytes=n,
-                                             req_stored=stored, rc=None),
-                                req_id=rid, input_bearing=True, client=c.client)
+            rf = dict(inp, channel=ch, tool=tool, req_digest=digest, req_bytes=n,
+                      req_stored=stored, rc=None)
+            _pr, argv = C.placement(self.cfg, "call", rf)          # PROTOCOL 4b F1: from the record
+            rf["spawn_digest"] = C.argv_area_digest(C.placement_argv(self.cfg, "call", rf))
+            where = self.record("call", rf, req_id=rid, input_bearing=True, client=c.client)
             if where is None:
                 return self._refuse_unwritable(c, "call", rid)
             r = Req(self, rid, "call", c.client, row["principal"])
@@ -2423,8 +2550,6 @@ class Runner:
                 self.mcp_live.add(rid)
             r.deadline = time.monotonic() + row["timeout_s"] if row["timeout_s"] else None
             os.lseek(mfd, 0, os.SEEK_SET)
-            argv = ["python3", "-I", "-c", WSOP, "tcp", row["host"], str(row["port"]),
-                    str(min(row["timeout_s"] or 30, 30))]
             self.reqs[rid] = r
             if self._spawn(r, argv, stdin_fd=mfd):
                 self.counts["spawn_failed"] += 1
@@ -2484,6 +2609,25 @@ class Runner:
             return self._refuse_unwritable(c, "paste", rid)
         self._receipt(c, rid, where, {"digest": digest})
 
+    def _tracer_status(self):
+        """What `sw status` says about the tracer (PROTOCOL 4b). The config
+        names the status file sw-tracer.py rewrites at every heartbeat (root,
+        0644); a fresh one reads its method (EBPF), a stale or missing one
+        ABSENT. A display only: verify's `tracer` presence is the evidence.
+        A config from before this carries a literal, shown as it is."""
+        t = self.cfg.get("tracer")
+        if not (isinstance(t, str) and t.startswith("/")):
+            return t
+        try:
+            with open(t) as f:
+                st = json.load(f)
+            age = time.time() - float(st["wall"])
+            if 0 <= age <= 3 * int(st["hb_s"]) and st.get("method") in ("EBPF", "PROC"):
+                return st["method"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return "ABSENT"
+
     def _status(self, c, fr, mfd, digest, n):
         m = self.cfg["mode"]
         tcp = m == "TCP-ONLY"
@@ -2494,7 +2638,7 @@ class Runner:
             "raw": "n" if tcp else "y", "udp": "n" if tcp else "y", "icmp": "n" if tcp else "y",
             "inbound": "unprivileged" if tcp else "any", "scan_reliable": "n" if tcp else "y",
             "log": self.rec.write_state(), "sink": self.rec.last_where,
-            "sink_admission": self.rec.sink_admission, "tracer": self.cfg["tracer"],
+            "sink_admission": self.rec.sink_admission, "tracer": self._tracer_status(),
             "sink_suspect": "y" if self.rec.suspect else "n", "sink_timeouts": self.rec.timeouts,
             "mcp": self.mcp_state,
             "internet_routable_targets": self.cfg["internet_routable_targets"]

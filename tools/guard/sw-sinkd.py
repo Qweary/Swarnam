@@ -71,7 +71,8 @@ def load_config(path):
     if not isinstance(cfg, dict):
         die("config_not_a_mapping")
     allowed = {"necromancer_id", "machine_label", "swarm", "launch_session",
-               "launch_state_path", "feed_argv", "hb_s", "reserve_bytes", "writers"}
+               "launch_state_path", "feed_argv", "hb_s", "reserve_bytes", "writers",
+               "window_token"}
     extra = sorted(set(cfg) - allowed)
     if extra:
         die("config_unknown_key:" + extra[0])
@@ -82,6 +83,9 @@ def load_config(path):
         die("config_bad_label:launch_session")
     if cfg.get("feed_argv", "digest") not in ("full", "digest"):
         die("config_bad_feed_argv")
+    wt = cfg.get("window_token")
+    if wt is not None and not (isinstance(wt, str) and wt.startswith("/")):
+        die("config_bad_window_token")
     writers = cfg.get("writers")
     if not isinstance(writers, list) or not writers:
         die("config_no_writers")
@@ -466,6 +470,42 @@ def serve(args, cfg):
     sel.register(wr, selectors.EVENT_READ, WAKE)
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
+    # s4e3 W3, Tier B: the sink's own view of the window. It only STAMPS
+    # what it sees into its heartbeat; it never stops recording at a close,
+    # because the close's own records (and every END the close causes) must
+    # still land. A clock step (TFD_TIMER_CANCEL_ON_SET) is counted.
+    W = None
+    if cfg.get("window_token"):                 # imported only when configured
+        import swwindow as W
+    win = {"path": cfg.get("window_token"), "timers": W.Timers() if W else None, "key": None,
+           "disagree": 0, "latched": False, "state": "ABSENT"}
+
+    def _win_eval():
+        if not win["path"]:
+            return
+        tok = W.read_token(path=win["path"])
+        ev = W.evaluate(tok, os.path.dirname(win["path"]), persist=False)
+        if ev["disagree"] and not win["latched"]:
+            win["disagree"] += 1
+        win["latched"] = ev["disagree"]
+        win["state"] = W.state_of(ev)
+        key = None if tok is None else (tok.get("window_id"), tok.get("end_wall"), tok.get("state"))
+        if key != win["key"]:
+            for fd in win["timers"].fds():
+                try:
+                    sel.unregister(fd)
+                except (KeyError, ValueError):
+                    pass
+            for fd in win["timers"].arm(tok if not ev["expired"] else None):
+                sel.register(fd, selectors.EVENT_READ, ("window", fd))
+            win["key"] = key
+
+    def _win_fields():
+        if not win["path"]:
+            return {}
+        return {"window_state": win["state"], "window_clock_disagree": win["disagree"],
+                "window_timer": win["timers"].label()}
+    _win_eval()
     next_hb = time.monotonic() + hb_s
     while not stop["now"]:
         timeout = max(0.0, next_hb - time.monotonic())
@@ -479,6 +519,12 @@ def serve(args, cfg):
                     wr.recv(64)
                 except OSError:
                     pass
+                continue
+            if isinstance(key.data, tuple) and key.data[0] == "window":
+                if win["timers"].ready(key.data[1]) == "cancelled":
+                    win["disagree"] += 1
+                    win["key"] = None             # re-arm
+                _win_eval()
                 continue
             if key.data is None:
                 try:
@@ -537,7 +583,8 @@ def serve(args, cfg):
         if time.monotonic() >= next_hb:
             next_hb = time.monotonic() + hb_s
             try:
-                chain.own_record("sink_heartbeat", dict(chain.counts, hb_s=hb_s))
+                _win_eval()
+                chain.own_record("sink_heartbeat", dict(chain.counts, hb_s=hb_s, **_win_fields()))
             except OSError:
                 pass
         if args.max_seconds and time.monotonic() - START > args.max_seconds:

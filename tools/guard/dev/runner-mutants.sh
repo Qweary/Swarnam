@@ -11,7 +11,17 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 mk() { # name old new [old new ...]   (each old must occur exactly once)
   local n=$1; shift
-  python3 - "$HERE/../sw-runner.py" "$W/$n.py" "$@" <<'PY'
+  _mk "$HERE/../sw-runner.py" "$W/$n.py" "$@"
+}
+# mkc: the same, applied to swcommon.py (WSOP, the workspace-op program the
+# runner's children run, lives there since PROTOCOL 4b F1: one definition the
+# runner, its spawner and verify share); passed to the smoke as SW_COMMON
+mkc() {
+  local n=$1; shift
+  _mk "$HERE/../swcommon.py" "$W/$n.common.py" "$@"
+}
+_mk() {
+  python3 - "$@" <<'PY'
 import sys
 s = open(sys.argv[1]).read()
 pairs = sys.argv[3:]
@@ -20,11 +30,11 @@ for old, new in zip(pairs[0::2], pairs[1::2]):
     s = s.replace(old, new)
 open(sys.argv[2], "w").write(s)
 PY
-  [ $? -eq 0 ] || { echo "RUNNER-MUTANTS verdict=FAIL reason=anchor_not_found:$n"; exit 1; }
+  [ $? -eq 0 ] || { echo "RUNNER-MUTANTS verdict=FAIL reason=anchor_not_found:$(basename "$2")"; exit 1; }
 }
 # --- slice-1 controls (round 1)
 mk no_refusal $'        if where is None:\n            return self._refuse_unwritable(c, verb, rid)' $'        if False:\n            pass'
-mk no_beneath 'RES = 0x01 | 0x02 | 0x04 | 0x08' 'RES = 0'
+mkc no_beneath 'RES = 0x01 | 0x02 | 0x04 | 0x08' 'RES = 0'
 mk no_hold '            if self._hold(name, frame, reserve):' '            if False:'
 mk no_spool '        if self.bytes + len(frame) > self.max:' $'        return False\n        if self.bytes + len(frame) > self.max:'
 mk no_send_mark '        r.out.flush()                                   # a mark at each send (A6.1)' '        pass'
@@ -49,7 +59,7 @@ mk spawn_error_escapes $'        except Exception as e:\n            log("spawn 
 mk limits_silent $'                except OSError:\n                    failed += 1' $'                except OSError:\n                    pass'
 mk ws_synchronous $'        else:\n            self._ws_start(op)' $'        else:\n            self._ws_start(op)\n            while op in self.ws_live:\n                time.sleep(0.01)\n                self._ws_event(op, "poll")'
 mk no_controller_enable '        self.limits_ctl = self._enable_controllers() if self.limits else "unset"' '        self.limits_ctl = "ok"'
-mk call_window_until_end '        os.write(2, b"SWOP-EOF\n")      # the response is complete: the call window closes (N-R3-1)' '        pass'
+mkc call_window_until_end '        os.write(2, b"SWOP-EOF\n")      # the response is complete: the call window closes (N-R3-1)' '        pass'
 N=0; B=0
 for pair in no_refusal:refused.run_exit no_beneath:k5.put_symlink_escape_refused \
             no_hold:held.end_landed no_spool:sinkdown.command_ran no_send_mark:session.marks_at_send \
@@ -63,7 +73,11 @@ for pair in no_refusal:refused.run_exit no_beneath:k5.put_symlink_escape_refused
   m=${pair%%:*}; a=${pair#*:}
   if [ -n "${ONLY:-}" ] && ! tr , '\n' <<<"$ONLY" | grep -qx "$m"; then continue; fi
   N=$((N+1))
-  out=$(SW_RUNNER="$W/$m.py" timeout 900 "$HERE/runner-smoke.sh" 2>&1)
+  if [ -f "$W/$m.common.py" ]; then
+    out=$(SW_COMMON="$W/$m.common.py" timeout 900 "$HERE/runner-smoke.sh" 2>&1)
+  else
+    out=$(SW_RUNNER="$W/$m.py" timeout 900 "$HERE/runner-smoke.sh" 2>&1)
+  fi
   got=$(grep "^ARM $a " <<<"$out" | head -1 | awk '{print $NF}')
   if [ "$got" = MISMATCH ]; then B=$((B+1)); r=bites; else r=DOES-NOT-BITE; fi
   echo "MUTANT $m arm=$a got=${got:-absent} $r ($(tail -1 <<<"$out"))"
