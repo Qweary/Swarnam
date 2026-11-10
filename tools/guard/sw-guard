@@ -19,9 +19,12 @@ side of C8). Root, operator-run. Value-free.
                                     measured: each bound path is the host inode inside
                                     its view; "SW-GUARD view-check verdict=PASS|FAIL ..."
   sudo sw-guard window-close [--by timer|operator|watchdog|restart_expired]
-                                    s4e3 W2, takes NO FILE INPUT (FM1): flush allow4,
-                                    confirm blackholes, cgroup.kill the request subtree,
-                                    competition links down, token CLOSED
+                                    s4e3 W2, takes NO FILE INPUT (FM1): flush allow4 and
+                                    infra4, check found sets = expected (FL-1), confirm
+                                    blackholes, cgroup.kill the request subtree; D1-A:
+                                    a confirmed close keeps exec's link up, a doubted
+                                    one (rc bit 1|2, discovery=fallback) downs it; other
+                                    competition links down; token CLOSED
                                     "SW-GUARD window-close verdict=PASS|FAIL ... rc=<bits>"
   sudo sw-guard window-extend --until <t> [--profile <p>]
                                     s4e3 W2: <t> must equal the window_end now written
@@ -1353,12 +1356,21 @@ def window_link_sets():
     callback relay reaches the competition through the jumpbox, which allow4
     does not govern) is downed. A principal whose contract row does not
     resolve, or a contract link no principal maps, is `unmapped`: never
-    skipped; the close downs every link it can name and FAILs (rc bit 32)."""
+    skipped; the close downs every link it can name and FAILs (rc bit 32).
+
+    "precise" (operator ruling D1-A, Shielding Option B): the competition
+    links a CONFIRMED close keeps up, because their whole competition and
+    infra reach is governed by sets the close flushes (`allow4`, `infra4*`).
+    Only a link mapped, and mapped only, to principals with `competition:
+    allow` (today exec's `sw-ex0`, which keeps its internet after the
+    event, design 3.4). A `none`-with-infra link (its reach is transitive,
+    no set governs it) and an unmapped link are never precise: always downed."""
     ns = H.ns_module()
     gen = H.gen_module()
     k = {"principals": ns.PRINCIPALS, "agent": ns.AGENT}
     all_links = {r["host_if"] for r in list(k["principals"].values()) + [k["agent"]]}
     exempt, downed, mapped, unmapped = set(), set(), set(), []
+    kinds = {}
     for p in gen.PRINCIPALS:
         row = k
         try:
@@ -1369,12 +1381,15 @@ def window_link_sets():
             unmapped.append(str(p.get("name", "?")))
             continue
         mapped.add(hif)
+        kinds.setdefault(hif, set()).add("allow" if p.get("competition") == "allow" else "other")
         if p.get("competition") == "none" and not p.get("infra"):
             exempt.add(hif)
         else:
             downed.add(hif)
     unmapped += ["link:" + l for l in sorted(all_links - mapped)]
-    return {"all": sorted(all_links), "competition": sorted(all_links - (exempt - downed)),
+    comp = sorted(all_links - (exempt - downed))
+    return {"all": sorted(all_links), "competition": comp,
+            "precise": [l for l in comp if kinds.get(l) == {"allow"}],
             "unmapped": unmapped}
 
 
@@ -1393,6 +1408,28 @@ def _nft_json(args):
         return 1, []
 
 
+def _is_infra4(name):
+    return name == "infra4" or name.startswith("infra4_")
+
+
+def _kernel_sets(match, ours):
+    """[(family, table, set_name, n_elements)] for every KERNEL set whose name
+    `match` accepts, in a table the generator emits OR in Swarnam's `sw_`
+    naming family (the union; see allow4_sets)."""
+    if ours is None:
+        ours = set(H.gen_module().ruleset_tables())
+    rc, items = _nft_json(["list", "ruleset"])
+    out = []
+    for it in items:
+        s = it.get("set")
+        if not s or not match(str(s.get("name", ""))):
+            continue
+        name = "%s %s" % (s.get("family"), s.get("table"))
+        if name in ours or str(s.get("table", "")).startswith("sw_"):
+            out.append((s["family"], s["table"], s["name"], len(s.get("elem", []) or [])))
+    return out
+
+
 def allow4_sets(ours=None):
     """[(family, table, n_elements)] for every set named allow4, read from the
     KERNEL, in a table the generator emits (gen.ruleset_tables, code, not a
@@ -1401,18 +1438,47 @@ def allow4_sets(ours=None):
     cannot narrow what is flushed or counted (Geiger O26). A table outside
     both is never touched. ours: a set of "family table" names (empty: the
     family alone, when the generator cannot be imported); None: from code."""
-    if ours is None:
-        ours = set(H.gen_module().ruleset_tables())
-    rc, items = _nft_json(["list", "ruleset"])
-    out = []
-    for it in items:
-        s = it.get("set")
-        if not s or s.get("name") != "allow4":
-            continue
-        name = "%s %s" % (s.get("family"), s.get("table"))
-        if name in ours or str(s.get("table", "")).startswith("sw_"):
-            out.append((s["family"], s["table"], len(s.get("elem", []) or [])))
-    return out
+    return [(f, t, n) for f, t, _s, n in _kernel_sets(lambda x: x == "allow4", ours)]
+
+
+def infra4_sets(ours=None):
+    """[(family, table, set_name, n_elements)] for every infra set (`infra4`
+    in a principal's netdev table, `infra4_<principal>` in inet sw_guard),
+    over the same kernel union as allow4_sets (D1-A: the close flushes them,
+    which is what cuts an infra pivot without downing exec's link)."""
+    return _kernel_sets(_is_infra4, ours)
+
+
+def _ours_fresh():
+    try:
+        return set(H.gen_module().ruleset_tables())
+    except Exception:  # noqa: BLE001 -- the family alone still counts
+        return set()
+
+
+def infra4_left():
+    """Elements left in every infra4 set Swarnam could own, from a FRESH
+    kernel read and table derivation (as allow4_left)."""
+    return sum(n for _f, _t, _s, n in infra4_sets(_ours_fresh()))
+
+
+def expected_close_sets():
+    """What the generator's code says the kernel holds, from gen.PRINCIPALS
+    (code, not a file; render_ruleset's own conditions): the "family table"
+    names declaring allow4, and the (family, table, set) infra sets. The
+    close compares what it FOUND with this (Shielding FL-1): a mismatch is rc
+    bit 1, so a renamed or missing table can no longer read as a clean close,
+    and (D1-A) the close falls back to downing exec's link."""
+    gen = H.gen_module()
+    allow = {"inet sw_guard"}
+    infra = set()
+    for p in gen.PRINCIPALS:
+        if p.get("competition") == "allow":
+            allow.add("netdev sw_p_%s" % p["name"])
+        if p.get("infra"):
+            infra.add(("netdev", "sw_p_%s" % p["name"], "infra4"))
+            infra.add(("inet", "sw_guard", "infra4_%s" % p["name"]))
+    return allow, infra
 
 
 def allow4_left():
@@ -1420,11 +1486,7 @@ def allow4_left():
     read and a FRESH table derivation, never from the set a caller flushed:
     the close's own leftover check and verify's kernel count (Geiger O26,
     O14) cannot be narrowed by what narrowed the flush."""
-    try:
-        ours = set(H.gen_module().ruleset_tables())
-    except Exception:  # noqa: BLE001 -- the family alone still counts
-        ours = set()
-    return sum(n for _f, _t, n in allow4_sets(ours))
+    return sum(n for _f, _t, n in allow4_sets(_ours_fresh()))
 
 
 def blackhole_iifs():
@@ -1453,7 +1515,8 @@ def window_close_actions(c):
     """FM1: NO FILE INPUT. Already-loaded kernel sets, already-installed ip
     rules, the cgroup subtree, two links. No site.yaml, no profile, no
     /run/swarnam/gen, no generator, no state file. Returns (rc, facts).
-    rc bits: 1 an allow4 flush failed or left elements; 2 a blackhole rule is
+    rc bits: 1 an allow4 or infra4 flush failed or left elements, or the sets
+    found differ from the ones the code expects (FL-1); 2 a blackhole rule is
     missing for a link that exists; 4 the request subtree could not be killed;
     8 a link could not be downed; 32 a principal or contract link could not be
     mapped (window_link_sets; never skipped)."""
@@ -1466,11 +1529,13 @@ def window_close_actions(c):
     # (with no generator policy nothing can be positively exempt; the agent
     # row is sw-ns's own `agent` kind). A close never fails for want of
     # anything but the kernel objects themselves.
-    unmapped = []
+    unmapped, precise, expected = [], [], None
     try:
         ours = set(H.gen_module().ruleset_tables())
         ls = window_link_sets()
         all_links, comp_links_c, unmapped = ls["all"], ls["competition"], ls["unmapped"]
+        precise = ls["precise"]
+        expected = expected_close_sets()
         f["discovery"] = "code"
     except Exception:  # noqa: BLE001
         ours = set()
@@ -1494,6 +1559,31 @@ def window_close_actions(c):
     if left:
         rc |= 1
     f.update(allow4_sets=len(sets), allow4_flushed=flushed, allow4_left=left)
+    # 1b. (D1-A) flush every infra set too: infra endpoints are accepted
+    #     BEFORE the allow4 check and may sit inside comp4, so this, not the
+    #     link-down, is what cuts an infra pivot when exec's link stays up
+    isets = infra4_sets(ours)
+    iflushed = 0
+    for fam, table, name, n in isets:
+        if run(["nft", "flush", "set", fam, table, name], check=False).returncode == 0:
+            iflushed += 1
+        else:
+            rc |= 1
+    ileft = infra4_left()
+    if ileft:
+        rc |= 1
+    f.update(infra4_sets=len(isets), infra4_flushed=iflushed, infra4_left=ileft)
+    # 1c. FL-1: what was FOUND must be what the code EXPECTS, both ways; a
+    #     difference is rc bit 1 (the close then downs exec's link, D1-A).
+    #     No expectation under discovery=fallback, which is doubt already.
+    mism = 0
+    if expected is not None:
+        found_a = {"%s %s" % (fam, t) for fam, t, _n in sets}
+        found_i = {(fam, t, s_) for fam, t, s_, _n in isets}
+        mism = len(found_a ^ expected[0]) + len(found_i ^ expected[1])
+        if mism:
+            rc |= 1
+    f["sets_mismatch"] = mism
     # 2. confirm the blackhole rules (installed by net-up, before local lookup)
     links_all = [l for l in all_links if H.link_exists(l)]
     bh = [l for l in links_all if l in blackhole_iifs()]
@@ -1519,31 +1609,45 @@ def window_close_actions(c):
             rc |= 4
     f.update(killed=killed, alive_after=_cg_procs(req) if os.path.isdir(req) else 0)
     # 4. the links of principals that can reach the competition set
-    rc |= close_links(comp_links_c, unmapped, f, rc)
+    rc |= close_links(comp_links_c, unmapped, f, rc, precise)
     return rc, f
 
 
-def close_links(comp_links_c, unmapped, f, rc_before):
-    """Step 4 of the close, in ONE place, so the operator's OPEN decision on
-    exec's link (downed at close, as built; or kept up with allow4 and exec's
-    infra4 flushed and downed only when the precise close cannot be
-    confirmed, Shielding's Option B) is a change to this function alone.
-    `rc_before` carries steps 1 to 3 (bits 1 and 2 say the precise close is
-    unconfirmed) and f["discovery"] says whether the sets came from code; the
-    built behaviour does not need them. As built: every competition link
-    (window_link_sets) is downed. Returns rc bits 8 (a link could not be
-    downed) and 32 (a principal or link was unmapped)."""
+def close_links(comp_links_c, unmapped, f, rc_before, precise=(), coarse=False):
+    """Step 4 of the close, in ONE place: operator ruling D1-A (Shielding
+    Option B, "precise first, coarse on doubt").
+
+    PRECISE (the close is confirmed): steps 1 to 3 left rc bits 1 and 2
+    clear (allow4 AND infra4 flushed and read back empty, found sets equal
+    the expected ones (FL-1), every blackhole present) and the sets came
+    from code (`discovery=code`). Then every competition link EXCEPT the
+    `precise` ones (window_link_sets: exec's) is downed, and each precise
+    link is held UP, so exec keeps its internet after the event (design
+    3.4) while its competition and infra reach are gone with the sets.
+    COARSE (doubt): rc bit 1 or 2, `discovery` other than code, or the
+    caller says so (`coarse`, apply's pre-load step): every competition link
+    is downed, exec's included, as built before D1-A.
+    Returns rc bits 8 (a link could not be downed or held up) and 32 (a
+    principal or link was unmapped). f["close"] says which: precise|coarse."""
     rc = 0
+    doubt = bool(coarse or (rc_before & 3) or f.get("discovery") != "code")
+    keep = set() if doubt else set(precise)
     comp_links = [l for l in comp_links_c if H.link_exists(l)]
-    down = 0
+    down, kept = 0, 0
     for l in comp_links:
-        if run(["ip", "link", "set", l, "down"], check=False).returncode == 0:
+        if l in keep:
+            if run(["ip", "link", "set", l, "up"], check=False).returncode == 0:
+                kept += 1
+            else:
+                rc |= 8
+        elif run(["ip", "link", "set", l, "down"], check=False).returncode == 0:
             down += 1
         else:
             rc |= 8
     if unmapped:
         rc |= 32
-    f.update(veths_down=down, veths_want=len(comp_links), links_unmapped=len(unmapped))
+    f.update(veths_down=down, veths_want=len([l for l in comp_links if l not in keep]),
+             veths_kept=kept, links_unmapped=len(unmapped), close="coarse" if doubt else "precise")
     return rc
 
 
@@ -1620,18 +1724,23 @@ def window_close(c, by, locked=False):
     tok["state"] = "CLOSED"
     tok["close"] = {"id": secrets.token_hex(8), "by": by, "ts": W.fmt_utc(W.wall_high(c.P.run)),
                     "rc": rc, "killed": f["killed"], "allow4_flushed": f["allow4_flushed"],
-                    "veths_down": f["veths_down"], "boot_ns": W.boottime_ns()}
+                    "veths_down": f["veths_down"], "boot_ns": W.boottime_ns(),
+                    # D1-A: verify grades exec's link by this (precise: up; coarse: down)
+                    "coarse": f["close"] != "precise", "discovery": f["discovery"],
+                    "infra4_flushed": f["infra4_flushed"]}
     if not _write_token(c.P, tok):
         rc |= 16
         tok["close"]["rc"] = rc
     f["digest_recorded"] = _rerecord_digest(c, locked)
     line = ("SW-GUARD window-close verdict=%s by=%s allow4_sets=%d allow4_flushed=%d allow4_left=%d "
-            "blackhole=%d/%d killed=%d alive_after=%d veths_down=%d/%d links_unmapped=%d token=CLOSED "
-            "digest_recorded=%d discovery=%s rc=%d"
+            "infra4_sets=%d infra4_flushed=%d infra4_left=%d sets_mismatch=%d "
+            "blackhole=%d/%d killed=%d alive_after=%d veths_down=%d/%d veths_kept=%d close=%s "
+            "links_unmapped=%d token=CLOSED digest_recorded=%d discovery=%s rc=%d"
             % ("PASS" if rc == 0 else "FAIL", by, f["allow4_sets"], f["allow4_flushed"],
-               f["allow4_left"], f["blackhole"], f["blackhole_want"], f["killed"], f["alive_after"],
-               f["veths_down"], f["veths_want"], f["links_unmapped"], f["digest_recorded"],
-               f["discovery"], rc))
+               f["allow4_left"], f["infra4_sets"], f["infra4_flushed"], f["infra4_left"],
+               f["sets_mismatch"], f["blackhole"], f["blackhole_want"], f["killed"], f["alive_after"],
+               f["veths_down"], f["veths_want"], f["veths_kept"], f["close"], f["links_unmapped"],
+               f["digest_recorded"], f["discovery"], rc))
     return rc, line
 
 
@@ -1748,6 +1857,25 @@ def allow4_tables_in(text):
     return out
 
 
+def infra4_sets_in(text):
+    """[(family, table, set)] of every infra set a ruleset text DECLARES
+    (`set infra4 {` / `set infra4_<p> {` inside a `table <f> <n> {`), the
+    infra counterpart of allow4_tables_in (D1-A)."""
+    out, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"^table (\S+) (\S+) \{\s*$", line)
+        if m:
+            cur = (m.group(1), m.group(2))
+            continue
+        if re.match(r"^\}\s*$", line):
+            cur = None
+            continue
+        m = re.match(r"^\s+set (infra4(?:_\S+)?) \{", line)
+        if cur and m and cur + (m.group(1),) not in out:
+            out.append(cur + (m.group(1),))
+    return out
+
+
 def load_and_window(c, decl, rs):
     """Apply's ruleset load and window line, in the order that never re-opens
     an expired window (Shielding FBA-6). The token is minted FIRST. When the
@@ -1761,10 +1889,12 @@ def load_and_window(c, decl, rs):
     tok = W.mint(P.run, decl)
     path = rs
     if tok["state"] == "CLOSED":
-        close_links(window_links("competition"), [], {"discovery": "code"}, 0)
+        close_links(window_links("competition"), [], {"discovery": "code"}, 0, coarse=True)
         with open(rs, "rb") as f:
             data = f.read()
-        tail = "".join("flush set %s %s allow4\n" % t for t in allow4_tables_in(data.decode("utf-8", "replace")))
+        txt = data.decode("utf-8", "replace")
+        tail = "".join("flush set %s %s allow4\n" % t for t in allow4_tables_in(txt))
+        tail += "".join("flush set %s %s %s\n" % t for t in infra4_sets_in(txt))   # D1-A
         path = os.path.join(P.gen, "ruleset-closed.nft")
         H.write_atomic(path, data + ("\n# sw-guard apply: window_end has passed; allow4 flushed in this "
                                      "same transaction\n" + tail).encode(), 0o600)
@@ -1897,9 +2027,11 @@ def cmd_window_extend(a):
 
 def window_facts(c, acc=None):
     """Verify's `window` facts section (W4): the token, the predicate's own
-    answer, the KERNEL's allow4 element count (allow4_left: a fresh read, not
-    the close's record) and link states, so a close that claimed success but
-    left elements grades FAIL. Plus:
+    answer, the KERNEL's allow4 and infra4 element counts (allow4_left,
+    infra4_left: fresh reads, not the close's record) and link states split
+    as D1-A grades them (precise links: up after a confirmed close, down
+    after a coarse one; every other competition link: down), so a close that
+    claimed success but left elements or links grades FAIL. Plus:
       perm  (Shielding FBA-3): the files the predicate ACTUALLY OPENED here
             (swcommon.Reads, filled by swwindow's readers) and each one's
             directory, with the agent and exec uid ranges; verify grades them
@@ -1923,7 +2055,14 @@ def window_facts(c, acc=None):
     return {"token": tok, "state": W.state_of(ev), "expired": ev["expired"], "arms": ev["arms"],
             "disagree": ev["disagree"],
             "allow4_elements": allow4_left(),
+            # D1-A: the infra sets the close flushes, counted from the kernel
+            "infra4_elements": infra4_left(),
             "comp_links_up": sum(1 for l in ls["competition"] if link_up(l)),
+            # D1-A: a confirmed (precise) close keeps these up, a coarse one
+            # downs them; every other competition link is down after any close
+            "precise_links": sum(1 for l in ls["precise"] if H.link_exists(l)),
+            "precise_links_up": sum(1 for l in ls["precise"] if link_up(l)),
+            "coarse_links_up": sum(1 for l in ls["competition"] if l not in ls["precise"] and link_up(l)),
             "links_unmapped": len(ls["unmapped"]),
             "perm": {"files": files, "dirs": dirs, "uids": uids},
             "timer": timer_fact(c)}

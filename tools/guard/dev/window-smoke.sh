@@ -16,6 +16,12 @@
 #      /run/swarnam/gen (FM1 test arm) and the regenerating build's failing
 #      arm; slice-wide cgroup.kill vs a request-only build (FM3); a process
 #      outside the slice survives (D-E3-A); the agent link stays up.
+#      D1-A (Shielding Option B): a CONFIRMED close flushes allow4 AND every
+#      infra4 set and keeps exec's link up; a DOUBTED close (rc bit 1 or 2,
+#      discovery=fallback, found/expected set mismatch, FL-1) downs it.
+#   F  D1-A at verify: the window facts a real close leaves, graded by
+#      sw-verify's own grade() (precise: ok; infra4 refilled: infra4_left;
+#      exec downed after a precise close: exec_link_down).
 #   D  D-HOLD-A: staleness by config, by code, a recycled pid never killed,
 #      a restart that could not bring holders back graded failed.
 #
@@ -236,19 +242,25 @@ table netdev sw_p_swexec {
   set comp4 { type ipv4_addr; flags interval; elements = { 192.0.2.0/24, 198.51.100.0/24 } }
   set allow4 { type ipv4_addr; flags interval; elements = { 192.0.2.10/32, 192.0.2.11/32 } }
   set deny4 { type ipv4_addr; flags interval; elements = { 192.0.2.20/32 } }
+  set infra4 { type ipv4_addr . inet_proto . inet_service; elements = { 192.0.2.30 . tcp . 22, 198.51.100.30 . tcp . 443 } }
 }
 table netdev sw_p_swarnam {
-  set allow4 { type ipv4_addr; flags interval; }
+  set comp4 { type ipv4_addr; flags interval; elements = { 192.0.2.0/24, 198.51.100.0/24 } }
 }
 table inet sw_guard {
   set comp4 { type ipv4_addr; flags interval; elements = { 192.0.2.0/24, 198.51.100.0/24 } }
   set allow4 { type ipv4_addr; flags interval; elements = { 192.0.2.10/32, 192.0.2.11/32 } }
+  set infra4_swexec { type ipv4_addr . inet_proto . inet_service; elements = { 192.0.2.30 . tcp . 22 } }
 }
 table inet someone_else {
   set allow4 { type ipv4_addr; flags interval; elements = { 203.0.113.9/32 } }
+  set infra4 { type ipv4_addr . inet_proto . inet_service; elements = { 203.0.113.9 . tcp . 22 } }
 }
 NFT
 }
+# the generator's shape above: sw_p_swexec (competition allow, infra) holds
+# allow4 and infra4; sw_p_swarnam (the agent, competition none) holds neither;
+# sw_guard holds allow4 and infra4_swexec. Anything else is a FL-1 mismatch.
 # a request whose shell daemonizes a setsid grandchild that keeps a heartbeat
 spawn_req() { # cgroup marker
   in_cg "$1" setsid bash -c "( setsid bash -c 'while :; do date +%s%N > $2; sleep 0.1; done' & ) ; sleep 1000" >/dev/null 2>&1 &
@@ -271,13 +283,44 @@ arm close.rc_zero_without_inputs 0 "$rc"
 arm close.verdict PASS "$(tok "$out" verdict)"
 arm close.allow4_empty_in_kernel "0 0" "$(nelem netdev sw_p_swexec allow4) $(nelem inet sw_guard allow4)"
 arm close.comp4_and_deny4_kept "2 1 2" "$(nelem netdev sw_p_swexec comp4) $(nelem netdev sw_p_swexec deny4) $(nelem inet sw_guard comp4)"
-arm close.foreign_table_untouched 1 "$(nelem inet someone_else allow4)"
+# D1-A: exec's infra sets are flushed too (an infra pivot is cut without the link-down)
+arm close.infra4_empty_in_kernel "0 0 2 2 0" "$(nelem netdev sw_p_swexec infra4) $(nelem inet sw_guard infra4_swexec) $(tok "$out" infra4_sets) $(tok "$out" infra4_flushed) $(tok "$out" infra4_left)"
+arm close.foreign_table_untouched "1 1" "$(nelem inet someone_else allow4) $(nelem inet someone_else infra4)"
 arm close.blackhole_confirmed 2/2 "$(tok "$out" blackhole)"
 arm close.slice_kill_reaches_setsid_grandchildren "0 0" "$(alive_hb "$T/hbA") $(alive_hb "$T/hbB")"
 arm close.process_outside_slice_survives 1 "$(alive_hb "$T/hbO")"
-arm close.exec_link_down 0 "$(linkup sw-ex0)"
+# D1-A capability arm: a CONFIRMED close keeps exec's link up (design 3.4)
+arm close.precise_exec_link_kept_up "1 precise 0 0/0 1" "$(linkup sw-ex0) $(tok "$out" close) $(tok "$out" sets_mismatch) $(tok "$out" veths_down) $(tok "$out" veths_kept)"
 arm close.agent_link_untouched 1 "$(linkup sw-ag0)"
-arm close.token_closed_with_rc "CLOSED 0 timer" "$(python3 -c 'import json,sys;t=json.load(open(sys.argv[1]));print(t["state"],t["close"]["rc"],t["close"]["by"])' "$PX/run/swarnam/window.json")"
+arm close.token_closed_with_rc "CLOSED 0 timer False" "$(python3 -c 'import json,sys;t=json.load(open(sys.argv[1]));print(t["state"],t["close"]["rc"],t["close"]["by"],t["close"]["coarse"])' "$PX/run/swarnam/window.json")"
+# D1-A: a confirmed close HOLDS exec's link up, so one after a coarse close
+# (or apply's pre-load down) gives it back
+setup_net; ip link set sw-ex0 down
+out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by operator); rc=$?
+arm close.precise_raises_exec_after_coarse "0 precise 1" "$rc $(tok "$out" close) $(linkup sw-ex0)"
+# D1-A doubt, rc bit 2: exec's blackhole rule missing; the close is coarse
+setup_net; ip rule del pref 2
+out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer); rc=$?
+echo "  $out"
+arm close_nobh.doubt_downs_exec "2 coarse 0 1" "$(( $(tok "$out" rc) & 2 )) $(tok "$out" close) $(linkup sw-ex0) $(linkup sw-ag0)"
+# D1-A doubt, FL-1 mismatch, found > expected: a renamed sw_ table still
+# holding allow4 (a reinstall under a live ruleset). Flushed (the union) AND
+# rc bit 1 AND exec's link down
+setup_net
+nft -f - <<'NFT'
+table netdev sw_p_old {
+  set allow4 { type ipv4_addr; flags interval; elements = { 192.0.2.12/32 } }
+}
+NFT
+out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer); rc=$?
+echo "  $out"
+arm close_mismatch_extra.doubt_downs_exec "1 1 0 coarse 0 0" "$(( $(tok "$out" rc) & 1 )) $(tok "$out" sets_mismatch) $(tok "$out" allow4_left) $(tok "$out" close) $(nelem netdev sw_p_old allow4) $(linkup sw-ex0)"
+nft delete table netdev sw_p_old
+# FL-1 mismatch, expected > found: the code expects inet sw_guard's
+# infra4_swexec and the kernel has none
+setup_net; nft delete set inet sw_guard infra4_swexec
+out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer); rc=$?
+arm close_mismatch_missing.doubt_downs_exec "1 1 coarse 0" "$(( $(tok "$out" rc) & 1 )) $(tok "$out" sets_mismatch) $(tok "$out" close) $(linkup sw-ex0)"
 # FM1 failing arm: a test build of window-close that REGENERATES (re-reads
 # site.yaml and the profile, as "just re-run apply with an empty allow set"
 # would) instead of flushing. With the inputs gone it cannot close, and the
@@ -306,9 +349,10 @@ setup_net
 cp "$G/sw-guard-gen.py" "$T/gen.keep"; echo 'this is not python (' > "$G/sw-guard-gen.py"
 out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer); rc=$?
 cp "$T/gen.keep" "$G/sw-guard-gen.py"
-arm close_brokengen.still_closes "0 fallback 0 1" "$rc $(tok "$out" discovery) $(nelem netdev sw_p_swexec allow4) $(nelem inet someone_else allow4)"
-# Geiger O01: the fallback still downs exec's link, and keeps the agent's
-arm close_brokengen.exec_link_down_agent_up "0 1" "$(linkup sw-ex0) $(linkup sw-ag0)"
+arm close_brokengen.still_closes "0 fallback 0 0 1" "$rc $(tok "$out" discovery) $(nelem netdev sw_p_swexec allow4) $(nelem netdev sw_p_swexec infra4) $(nelem inet someone_else allow4)"
+# Geiger O01, and D1-A doubt by discovery=fallback: the close is coarse and
+# downs exec's link, and keeps the agent's
+arm close_brokengen.exec_link_down_agent_up "0 1 coarse" "$(linkup sw-ex0) $(linkup sw-ag0) $(tok "$out" close)"
 # Geiger O26, FM1's PRESENCE direction: a file that names fewer tables
 # cannot narrow the close (it reads no file; it flushes every allow4
 # Swarnam could own: the generator's tables united with the sw_ family)
@@ -332,6 +376,8 @@ arm close_narrow.mutation_applied 1 "$(grep -c "if x\[1\] == 'sw_guard'\]" "$G/s
 out=$(python3 -I "$G/sw-guard.narrow" window-close "${GO[@]}" --by timer); rc=$?
 echo "  $out"
 arm close_narrow.leftover_seen "1 FAIL 2 1" "$rc $(tok "$out" verdict) $(tok "$out" allow4_left) $(( $(tok "$out" rc) & 1 ))"
+# D1-A doubt, rc bit 1: the precise close is unconfirmed, so exec's link is downed
+arm close_narrow.doubt_downs_exec "coarse 0" "$(tok "$out" close) $(linkup sw-ex0)"
 # FM3 failing arm: a build that kills only ONE request's cgroup, not the slice
 setup_net
 spawn_req "$CG/req/rA" "$T/hbA"; spawn_req "$CG/req/rB" "$T/hbB"; sleep 0.8
@@ -391,6 +437,11 @@ arm("apply.past_end_closes_now", "CLOSED EXPIRED 0", "%s %s %s" % (tok(line, "wi
 arm("apply.past_end_close_by", "restart_expired", W.read_token(c.P.run)["close"]["by"])
 # Shielding FBA-5: after a close, a re-apply that REMOVES the window gives
 # exec its link back (the close downed it; nothing else would raise it)
+# (D1-A: a confirmed close keeps exec up, so the link is downed here as a
+# COARSE close leaves it; the precise close itself is graded in part B)
+arm("apply.past_end_close_precise_exec_up", "False 1", "%s %d" % (
+    W.read_token(c.P.run)["close"]["coarse"], int(M.link_up("sw-ex0"))))
+subprocess.run(["ip", "link", "set", "sw-ex0", "down"], check=True)
 arm("apply.absent_after_close_exec_link_back", "0 ABSENT 1", "%d %s %d" % (
     int(M.link_up("sw-ex0")), M.window_apply(c, None)[1], int(M.link_up("sw-ex0"))))
 # window-extend: one source of truth (site.yaml), operator-typed confirmation
@@ -585,12 +636,18 @@ arm("fm2.extend_records_old_high_and_clears_lead", "%s 0" % W.fmt_utc(step), "%s
 RS_FULL = ("table netdev sw_p_swexec\ndelete table netdev sw_p_swexec\ntable inet sw_guard\ndelete table inet sw_guard\n"
            "table netdev sw_p_swexec {\n    set comp4 {\n        type ipv4_addr\n        flags interval\n"
            "        elements = { 192.0.2.0/24 }\n    }\n    set allow4 {\n        type ipv4_addr\n        flags interval\n"
-           "        elements = { 192.0.2.10/32, 192.0.2.11/32 }\n    }\n}\n"
+           "        elements = { 192.0.2.10/32, 192.0.2.11/32 }\n    }\n"
+           "    set infra4 {\n        type ipv4_addr . inet_proto . inet_service\n"
+           "        elements = { 192.0.2.30 . tcp . 22 }\n    }\n}\n"
            "table inet sw_guard {\n    set allow4 {\n        type ipv4_addr\n        flags interval\n"
-           "        elements = { 192.0.2.10/32 }\n    }\n}\n")
+           "        elements = { 192.0.2.10/32 }\n    }\n"
+           "    set infra4_swexec {\n        type ipv4_addr . inet_proto . inet_service\n"
+           "        elements = { 192.0.2.30 . tcp . 22 }\n    }\n}\n")
 rsf = os.path.join(c.P.gen, "ruleset-full.nft")
 open(rsf, "w").write(RS_FULL)
 arm("fba6.flush_set_derived_from_transaction", "[('netdev', 'sw_p_swexec'), ('inet', 'sw_guard')]", M.allow4_tables_in(RS_FULL))
+arm("fba6.infra_flush_derived_from_transaction", "[('netdev', 'sw_p_swexec', 'infra4'), ('inet', 'sw_guard', 'infra4_swexec')]",
+    M.infra4_sets_in(RS_FULL))
 def watched(fn):
     stop, seen = threading.Event(), []
     def poll():
@@ -598,7 +655,8 @@ def watched(fn):
             r = subprocess.run(["nft", "-j", "list", "ruleset"], capture_output=True, text=True)
             try:
                 seen.append(sum(len(x["set"].get("elem", []) or []) for x in json.loads(r.stdout)["nftables"]
-                                if "set" in x and x["set"]["name"] == "allow4" and x["set"]["table"].startswith("sw_")))
+                                if "set" in x and (x["set"]["name"] == "allow4" or x["set"]["name"].startswith("infra4"))
+                                and x["set"]["table"].startswith("sw_")))
             except (ValueError, KeyError):
                 pass
     th = threading.Thread(target=poll); th.start(); time.sleep(0.3)
@@ -612,12 +670,66 @@ M.window_close(c, "operator")               # the window has ended: allow4 empty
 arm("fba6.precondition_closed_empty", "CLOSED 0", "%s %d" % (W.read_token(c.P.run)["state"], M.allow4_left()))
 subprocess.run(["ip", "link", "set", "sw-ex0", "up"], check=True)      # as a holder restart leaves it
 mx, n = watched(lambda: M.load_and_window(c, past, rsf))
-arm("fba6.expired_apply_never_fills_allow4", "0 0 CLOSED 1", "%d %d %s %d" % (
-    mx, int(M.link_up("sw-ex0")), W.read_token(c.P.run)["state"], int(n >= 10)))
+# (allow4 AND infra4 never filled; D1-A: the confirmed close then holds
+# exec's link up, so the link reads 1 and the close block reads precise)
+arm("fba6.expired_apply_never_fills_allow4", "0 1 CLOSED False 1", "%d %d %s %s %d" % (
+    mx, int(M.link_up("sw-ex0")), W.read_token(c.P.run)["state"],
+    W.read_token(c.P.run)["close"]["coarse"], int(n >= 10)))
 # the instrument is not blind: the old order (load full, then close) is seen
 subprocess.run(["ip", "link", "set", "sw-ex0", "up"], check=True)
 mx2, n2 = watched(lambda: (fake_ns("load", "--ruleset", rsf), M.window_apply(c, past)))
 arm("fba6.instrument_sees_load_then_close", "1 0", "%d %d" % (int(mx2 > 0), M.allow4_left()))
+PY
+
+echo "== F D1-A at verify: a real close's window facts, graded by sw-verify's own grade()"
+setup_net
+pyarms partF "$G" "$PX" "${CGP#/}/req" <<'PY'
+import sys, os, types, subprocess, tempfile, importlib.machinery, importlib.util
+G, PX, RCG = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, G)
+def load(name, path):
+    ld = importlib.machinery.SourceFileLoader(name, path)
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, ld)); ld.exec_module(m); return m
+M = load("swguard", os.path.join(G, "sw-guard"))
+V = load("swverify", os.path.join(G, "sw-verify.py"))
+def arm(n, want, got):
+    print("ARM %s want=%s got=%s %s" % (n, want, got, "ok" if str(want) == str(got) else "MISMATCH"))
+a = types.SimpleNamespace(prefix=PX, no_systemd=True, test_build=[], runner_cgroup=RCG, runner_pid=None,
+                          accounts=None, subuid=None, by="operator", until=None)
+c = M.Ctx(a)
+os.makedirs(c.P.run, exist_ok=True)
+sink = V._load_sink()
+base = tempfile.mkdtemp(dir="/mnt")
+def graded(tag):
+    """sw-verify's grade() over a clean fixture whose window facts are the
+    ones window_facts reads from THIS kernel now (the fixture's leash files
+    and timer fact kept: they are graded elsewhere)."""
+    fx = V.build_clean(os.path.join(base, tag), sink)
+    V._win_close()(fx)                       # the fixture's processes and record, as closed
+    real = M.window_facts(c)
+    keep = {k: fx.facts["window"][k] for k in ("perm", "timer")}
+    fx.facts["window"] = dict(real, **keep)
+    verdict, v, pres, deg, fails = V.grade(fx.inputs())
+    return "%s %s" % (verdict, v["window"])
+crc, line = M.window_close(c, "operator")
+arm("verify.precise_close_ok", "0 PASS ok", "%d %s" % (crc, graded("precise")))
+wf = M.window_facts(c)
+arm("verify.facts_split", "0 0 1 1 0", "%d %d %d %d %d" % (wf["allow4_elements"], wf["infra4_elements"],
+    wf["precise_links"], wf["precise_links_up"], wf["coarse_links_up"]))
+# a close that left an infra set filled must FAIL verify (as infra4_left)
+subprocess.run(["nft", "add", "element", "netdev", "sw_p_swexec", "infra4", "{ 192.0.2.30 . tcp . 22 }"], check=True)
+arm("verify.infra4_left_fails", "FAIL infra4_left", graded("infra"))
+subprocess.run(["nft", "flush", "set", "netdev", "sw_p_swexec", "infra4"], check=True)
+# capability: a confirmed close whose exec link is down FAILs as exec_link_down
+subprocess.run(["ip", "link", "set", "sw-ex0", "down"], check=True)
+arm("verify.precise_close_exec_down_fails", "FAIL exec_link_down", graded("down"))
+# a coarse (doubted: blackhole missing) close downs exec; verify FAILs it
+# only as close_failed (its own rc), never as links_up
+subprocess.run(["ip", "link", "set", "sw-ex0", "up"], check=True)
+subprocess.run(["ip", "rule", "del", "pref", "2"], check=True)
+crc, line = M.window_close(c, "operator")
+arm("verify.coarse_close_graded", "2 True 0 FAIL close_failed", "%d %s %d %s" % (
+    crc & 2, M.W.read_token(c.P.run)["close"]["coarse"], int(M.link_up("sw-ex0")), graded("coarse")))
 PY
 
 echo "== E the sink's Tier B view of the window (stamped, never stops recording)"
@@ -724,7 +836,7 @@ PY
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=125
+PINNED_ARMS=139
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1

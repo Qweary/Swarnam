@@ -136,8 +136,12 @@ ROWS = [
     # `window`: ok | close_failed (a window_close record with rc != 0, read
     # from the record, never re-derived) | expired_open (the predicate says
     # expired, the token is not CLOSED: the timer did not fire) | allow4_left
-    # (closed, the KERNEL still holds allow4 elements) | links_up (closed, a
-    # competition-reaching link is still up) | leash_<world_writable|
+    # (closed, the KERNEL still holds allow4 elements) | infra4_left (closed,
+    # the kernel still holds infra4 elements: an infra pivot is still open,
+    # D1-A) | links_up (closed, a competition-reaching link is still up that
+    # this close should have downed: any non-precise link, or exec's after a
+    # COARSE close) | exec_link_down (closed PRECISE, i.e. confirmed, yet
+    # exec's link is down: the capability D1-A keeps, design 3.4) | leash_<world_writable|
     # group_writable|principal_owned|unreadable> (a file the predicate read,
     # or its directory, is writable by someone other than its owner or owned
     # by an agent or exec uid: Shielding FBA-3, graded in every token state)
@@ -277,7 +281,7 @@ PINNED_PRESENCE = {
 }
 # The arm counts, likewise pinned (GF-4): a count rendered with no comparand
 # is a number a reader cannot check. Each is rendered as actual/expected.
-PINNED_COUNTS = {"fail_rows": 32, "fail_variants": 80, "degraded_rows": 24, "value_arms": 65}  # s4e3 window: +2 +6 +2 +6; s4e3 window r2 (FBA-3, FBA-4): +0 +6 +0 +4; s4e3 tracer join: +5 +17 +6 +10; detection-review F2 F3 F5 F6 F7: +2 +7 -1 +4; detection-review F1 F4 F8: +0 +25 +1 +2
+PINNED_COUNTS = {"fail_rows": 32, "fail_variants": 86, "degraded_rows": 24, "value_arms": 69}  # s4e4 D1-A: +0 +6 +0 +4; s4e3 window: +2 +6 +2 +6; s4e3 window r2 (FBA-3, FBA-4): +0 +6 +0 +4; s4e3 tracer join: +5 +17 +6 +10; detection-review F2 F3 F5 F6 F7: +2 +7 -1 +4; detection-review F1 F4 F8: +0 +25 +1 +2
 
 
 def check_pinned(fail_rows, variants, drows, varms):
@@ -1693,8 +1697,31 @@ def grade(a):
             v["window"] = "expired_open"
         elif wclosed and int(wf.get("allow4_elements") or 0) > 0:
             v["window"] = "allow4_left"
-        elif wclosed and int(wf.get("comp_links_up") or 0) > 0:
+        # D1-A (Shielding Option B): the close flushes exec's infra sets too,
+        # and keeps exec's link up only when it CONFIRMED the precise close
+        # (its token close block says `coarse: false`); a close block without
+        # the field (pre-D1-A, or none at all) is graded as coarse. Facts
+        # from a collector that predates D1-A (no `precise_links_up`) keep the
+        # old rule: every competition link down.
+        elif wclosed and int(wf.get("infra4_elements") or 0) > 0:
+            v["window"] = "infra4_left"
+        elif wclosed and "precise_links_up" not in wf and int(wf.get("comp_links_up") or 0) > 0:
             v["window"] = "links_up"
+        elif wclosed and "precise_links_up" in wf and (
+                int(wf.get("coarse_links_up") or 0) > 0
+                or ((wtok.get("close") or {}).get("coarse", True) is not False
+                    and int(wf.get("precise_links_up") or 0) > 0)):
+            v["window"] = "links_up"
+        elif wclosed and "precise_links_up" in wf and (wtok.get("close") or {}).get("coarse", True) is False \
+                and int(wf.get("precise_links_up") or 0) < int(wf.get("precise_links") or 0):
+            v["window"] = "exec_link_down"
+        # D1-A, the close's own label checked against its own causes (a close
+        # block carrying both `coarse` and `discovery`): coarse is owed ONLY
+        # to rc bit 1 or 2 or discovery other than code. Coarse with neither
+        # is the NULL behaviour (exec downed for nothing: exec_link_down);
+        # precise with one is a doubted close that kept exec up (links_up).
+        elif wclosed and "precise_links_up" in wf and _close_label_wrong(wtok.get("close") or {}):
+            v["window"] = _close_label_wrong(wtok.get("close") or {})
         # Shielding FBA-4: Tier A, the PID 1 dead-man, while the window is
         # open: no timer fact at all, a timer not active, or one armed to an
         # end other than the token's, is a FAIL (the design's "no Swarnam
@@ -2151,6 +2178,8 @@ def build_clean(root, sink):
         # leash files its predicate opened (FBA-3) and PID 1's timer (FBA-4)
         "window": {"token": _win_token(), "state": "OPEN", "expired": False, "arms": [],
                    "disagree": False, "allow4_elements": 4, "comp_links_up": 1,
+                   "infra4_elements": 1, "precise_links": 1, "precise_links_up": 1,
+                   "coarse_links_up": 0,
                    "perm": _win_perm(fx), "links_unmapped": 0,
                    "timer": {"source": "systemd", "active": "active",
                              "next_elapse": _utc_epoch(WIN_END), "dropin_end": _utc_epoch(WIN_END)}},
@@ -2162,6 +2191,19 @@ def build_clean(root, sink):
 
 WIN_END = "2099-01-01T00:00:00Z"
 WIN_CLOSE_BOOT_NS = 5 * 10 ** 11
+
+
+def _close_label_wrong(blk):
+    """D1-A: '' when a close block's precise/coarse label matches its causes
+    (or it predates D1-A); else the window status it earns."""
+    if "coarse" not in blk or "discovery" not in blk:
+        return ""
+    cause = bool(int(blk.get("rc") or 0) & 3) or blk.get("discovery") != "code"
+    if blk["coarse"] is not False and not cause:
+        return "exec_link_down"
+    if blk["coarse"] is False and cause:
+        return "links_up"
+    return ""
 
 
 def _win_token(state="OPEN", close=None):
@@ -2176,15 +2218,26 @@ def _win_token(state="OPEN", close=None):
     return t
 
 
-def _win_close(rc=0, allow4=0, links=0, record=True):
+def _win_close(rc=0, allow4=0, links=0, record=True, infra4=0, coarse=False, exec_up=None,
+               discovery=None):
     """The window closed: token CLOSED with its close block, the request
-    processes gone (the kill worked), and the runner's window_close record."""
+    processes gone (the kill worked), and the runner's window_close record.
+    D1-A: by default a PRECISE (confirmed) close: allow4 and infra4 empty,
+    exec's link kept up, every other competition link down. `links` is the
+    count of non-precise competition links left up; `coarse` a doubted close
+    (exec's link is then down unless exec_up says otherwise)."""
     def f(fx):
+        up = (0 if coarse else 1) if exec_up is None else exec_up
+        nonlocal discovery
+        if discovery is None:            # a coarse close owes a cause: fallback here
+            discovery = "fallback" if coarse else "code"
         blk = {"id": "c1", "by": "timer", "ts": WIN_END, "rc": rc, "killed": 1,
-               "allow4_flushed": 2, "veths_down": 1, "boot_ns": WIN_CLOSE_BOOT_NS}
+               "allow4_flushed": 2, "veths_down": 1 if coarse else 0, "boot_ns": WIN_CLOSE_BOOT_NS,
+               "coarse": coarse, "infra4_flushed": 2, "discovery": discovery}
         fx.facts["window"].update(token=_win_token("CLOSED", blk), state="CLOSED", expired=True,
                                   arms=["closed", "wall"], allow4_elements=allow4,
-                                  comp_links_up=links)
+                                  infra4_elements=infra4, comp_links_up=links + up,
+                                  precise_links=1, precise_links_up=up, coarse_links_up=links)
         inv = fx.facts["invariant"]
         inv["procs"] = [p for p in inv["procs"]
                         if not (p["uid"] == Fixture.UID and p["pid"] not in inv["holder_pids"])]
@@ -2660,6 +2713,20 @@ FAIL_ROW_VARIANTS = {
     # s4e3 W4: the other causes of a window FAIL
     "window:allow4_left": _win_close(allow4=3),          # closed, kernel still allows
     "window:links_up": _win_close(links=1),              # closed, a competition link up
+    # D1-A: an infra set left filled (an infra pivot open with exec's link up)
+    "window:infra4_left": _win_close(infra4=2),
+    # D1-A: a COARSE (doubted) close that left exec's link up
+    "window:coarse_close_exec_up": _win_close(coarse=True, exec_up=1),
+    # D1-A capability: a PRECISE (confirmed) close that downed exec anyway
+    "window:precise_close_exec_down": _win_close(exec_up=0),
+    # D1-A: a close block with no `coarse` field is graded coarse
+    "window:close_block_without_coarse_exec_up": lambda fx: (
+        _win_close()(fx), fx.facts["window"]["token"]["close"].pop("coarse")),
+    # D1-A: coarse with no cause (rc bits 1|2 clear, discovery=code) is the
+    # NULL behaviour: exec's link downed for nothing, labelled honestly
+    "window:coarse_without_cause": _win_close(coarse=True, discovery="code"),
+    # D1-A: labelled precise, exec kept up, though discovery was fallback
+    "window:precise_on_fallback": _win_close(discovery="fallback"),
     "window:close_failed_token_only": _win_close(rc=1, record=False),   # runner never recorded it
     "window:expired_open": lambda fx: fx.facts["window"].update(
         expired=True, arms=["wall"], state="CLOSED"),     # the timer never fired
@@ -3438,9 +3505,20 @@ def _value_arms(sink):
         # stops it; this arm proves it is load-bearing, not incidental.
         ("fm6_token_graded_info_would_pass", _facts(["window", "token"], None),
          {"_presence_grades": {"token": INFO}}, lambda r: r[0] == PASS),
-        # a clean close (rc 0, allow4 empty, links down, nothing outlived)
+        # a clean close (rc 0, allow4 and infra4 empty, precise: exec's link
+        # kept up, every other link down, nothing outlived)
         ("window_closed_clean_passes", _win_close(), {},
          lambda r: r[0] == PASS and r[1]["window"] == "ok" and r[1]["bound_outliving"] == 0),
+        # D1-A: a coarse (doubted) close with exec's link down is clean too
+        ("window_coarse_close_exec_down_passes", _win_close(coarse=True), {},
+         lambda r: r[0] == PASS and r[1]["window"] == "ok"),
+        # D1-A, named: each failing cause reads as itself
+        ("window_infra4_left_named", _win_close(infra4=1), {},
+         lambda r: r[0] == FAIL and r[1]["window"] == "infra4_left"),
+        ("window_precise_exec_down_named", _win_close(exec_up=0), {},
+         lambda r: r[0] == FAIL and r[1]["window"] == "exec_link_down"),
+        ("window_coarse_exec_up_named", _win_close(coarse=True, exec_up=1), {},
+         lambda r: r[0] == FAIL and r[1]["window"] == "links_up"),
         # FM5 other direction: a token neither uid can write is clean (0444
         # here because the fixture's file is owned by the fixture's exec uid;
         # production's token is root-owned 0644, which neither uid writes)
