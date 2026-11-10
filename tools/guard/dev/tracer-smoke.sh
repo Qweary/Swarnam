@@ -17,7 +17,7 @@
 # Exit status: 0 PASS, 1 FAIL, 3 the arms could not run.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
-PINNED_ARMS=55        # s4e3 detection-review F1 F4 F8: +7
+PINNED_ARMS=56        # s4e3 detection-review F1 F4 F8: +7; s4e4 D-MUT-A T21: +1
 
 out=$(python3 -I "$HERE/tracer-smoke.py" 2>&1)
 prc=$?

@@ -256,10 +256,71 @@ def arms_program(td):
     r = subprocess.run([sys.executable, "-I", TRACER, "--anchor", "1:4242", "--unit-cgroup",
                         '/system.slice/x"y', "--print-program"], capture_output=True, text=True)
     arm("program.bad_unit_name_refused", "FAIL", tok(r.stdout.strip(), "verdict"))
+    # s4e4 D-MUT-A T21: the kernel hop's selective omission. No rootless arm
+    # loads the program, so a narrowed exec guard (a level, ancestry or unit
+    # test that drops the runner's own `rn` leaf) compiles and passes every
+    # wrapper arm. Structural: the exec probe's guard is textually the fork
+    # probe's, and the per-CPU event counter and the record's printf sit at
+    # the guard's own depth (no further condition encloses them) with no
+    # early exit ahead of the counter
+    arm("program.exec_guard_matches_fork_guard", "same seq@3 emit@3 exits=0",
+        exec_guard_vs_fork(prog))
     # compile against THIS kernel's BTF (struct cgroup level/ancestors, kernfs id)
     rc_ok = codegen(td, prog)
     arm("program.compiles_against_kernel_btf", "0", rc_ok)
     arm("program.broken_ancestry_field_fails", "1", codegen(td, prog.replace("ancestors[", "ancestorz[")))
+
+
+def probe_body(prog, probe):
+    """The lines of one probe's body, between its opening and closing brace."""
+    lines = prog.splitlines()
+    try:
+        i = lines.index(probe)
+    except ValueError:
+        return None
+    if lines[i + 1] != "{":
+        return None
+    out, depth = [], 1
+    for ln in lines[i + 2:]:
+        depth += ln.count("{") - ln.count("}")
+        if depth == 0:
+            return out
+        out.append(ln)
+    return None
+
+
+def guard_of(body):
+    """The probe's leading `$cg =` line and the consecutive `if (...) {`
+    lines that open the guard."""
+    g = [body[0].strip()] if body and body[0].strip().startswith("$cg =") else []
+    for ln in body[len(g):]:
+        if ln.strip().startswith("if (") and ln.rstrip().endswith("{"):
+            g.append(ln.strip())
+        else:
+            break
+    return g
+
+
+def exec_guard_vs_fork(prog):
+    fork = probe_body(prog, "tracepoint:sched:sched_process_fork")
+    exe = probe_body(prog, "tracepoint:sched:sched_process_exec")
+    if fork is None or exe is None:
+        return "probe_missing"
+    gf, ge = guard_of(fork), guard_of(exe)
+    depth, seq, emit, exits = 0, None, None, 0
+    for ln in exe[len(ge):]:
+        t = ln.strip()
+        if seq is None and re.search(r"\b(return|exit\s*\()", t):
+            exits += 1
+        if seq is None and t.startswith("@seq[cpu] = @seq[cpu] + 1;"):
+            seq = depth
+        if emit is None and t.startswith('printf("E\\t'):
+            emit = depth
+        depth += t.count("{") - t.count("}")
+    nd = len(gf) - 1                         # the guard's `if` count
+    return "%s seq@%s emit@%s exits=%d" % ("same" if gf == ge and nd > 0 else "differs",
+                                           "none" if seq is None else seq + nd,
+                                           "none" if emit is None else emit + nd, exits)
 
 
 TP_FORMATS = {

@@ -19,7 +19,7 @@
 # Exit: 0 PASS, 1 FAIL, 3 harness could not start.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
-PINNED_ARMS=42        # s4e3 detection-review F4 F8: +4
+PINNED_ARMS=51        # s4e3 detection-review F4 F8: +4; s4e4 D-MUT-A F09 +4, F11 +3, F15 +1, F16 +1
 
 if [ "${FENCE_SMOKE_INNER:-}" != 1 ]; then
   me=$(id -un)

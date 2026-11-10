@@ -5,7 +5,7 @@
 # logger is not built in s4e3.
 #
 #   usage: sudo tools/tests/guard/root/t6-tracer.sh
-#   SUCCESS SIGNAL (last line): SW-T6 verdict=PASS arms=30
+#   SUCCESS SIGNAL (last line): SW-T6 verdict=PASS arms=31
 #
 # RUN ON A TEST INSTALL, NEVER DURING AN ENGAGEMENT. After `install.sh` and
 # `sw-guard apply`, with sw-sinkd, sw-tracer and sw-runner active. The FAIL
@@ -60,6 +60,13 @@
 #   T6.22 F7: the tracer run with a 64-key lineage map and 200 processes
 #         forked in the subtree: tracer_counts reports bpf_errors > 0
 #   T6.23 ... and verify FAILs naming tracer_bpf_errors
+# The kernel hop's selective omission (s4e4 D-MUT-A T21; the rootless half is
+# tracer-smoke's program.exec_guard_matches_fork_guard):
+#   T6.31 the exec root placed into the runner's own `rn` leaf (T6.25) and the
+#         exec in the unnamed request cgroup (T6.20) each have an exec record
+#         in the chain, in `rn` and in `req/<id>` respectively, as the KERNEL
+#         reported them: a probe guard narrowed to drop either leaf reads
+#         `none` here (and T6.25 / T6.21 read 0 where the join should FAIL)
 # T6.20 to T6.23 run LAST: they leave FAIL records that would otherwise make
 # T6.12's exec_unclaimed check vacuous.
 # The detection-review cures F1, F4, F8 (the start chain DERIVED from the
@@ -174,6 +181,13 @@ elif what == "fork_placement":              # needle placed-pid: entry origin pl
     for r in execs:
         if base64.b64decode(f(r, "argv")).rstrip(b"\0").split(b"\0")[-1] == sys.argv[3].encode():
             print("%s %s %d" % (f(r, "entry"), f(r, "origin"), int(f(r, "place_pid") == int(sys.argv[4]))))
+            break
+    else:
+        print("none")
+elif what == "cg_of_last_arg":              # needle: cg_rel of the first exec whose LAST argument is needle
+    for r in execs:
+        if base64.b64decode(f(r, "argv")).rstrip(b"\0").split(b"\0")[-1] == sys.argv[3].encode():
+            print(f(r, "cg_rel"))
             break
     else:
         print("none")
@@ -385,6 +399,9 @@ a "T6.20 placement_without_exec_is_a_placement" "False outside 1" "$(q fork_plac
 rmdir "$CG" 2>/dev/null
 a "T6.21 unnamed_req_outside_is_unclaimed" 1 "$(( $(vtok exec_unclaimed "$(vline)") - before ))"
 
+# T6.31 (s4e4 D-MUT-A T21): the kernel hop saw both leaves' execs
+a "T6.31 kernel_hop_records_rn_and_req_execs" "rn req/t6fork$$" "$(q cg_of_last_arg "T6RNMARK$$") $(q cg_of_last_arg "T6FORKMARK$$")"
+
 # T6.22-23 (F7): a lineage map too small for the subtree's processes
 cat > /run/systemd/system/sw-tracer.service.d/t6.conf <<EOF
 [Service]
@@ -417,6 +434,6 @@ rm -f /run/systemd/system/sw-tracer.service.d/t6.conf; systemctl daemon-reload; 
 a "T6.23 map_full_verify_fails_tracer_bpf_errors" 1 "$(has tracer_bpf_errors "$(vtok failed_by "$(vline)")")"
 
 V=PASS; [ "$FAILS" -gt 0 ] && V=FAIL
-[ "$ARMS" -ne 30 ] && V=FAIL
+[ "$ARMS" -ne 31 ] && V=FAIL
 echo "SW-T6 verdict=$V arms=$ARMS fail=$FAILS"
 [ "$V" = PASS ]
