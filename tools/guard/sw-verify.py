@@ -282,7 +282,7 @@ PINNED_PRESENCE = {
 }
 # The arm counts, likewise pinned (GF-4): a count rendered with no comparand
 # is a number a reader cannot check. Each is rendered as actual/expected.
-PINNED_COUNTS = {"fail_rows": 32, "fail_variants": 87, "degraded_rows": 24, "value_arms": 70}  # s4e4 FBA-10: +0 +1 +0 +1; s4e4 D1-A: +0 +6 +0 +4; s4e3 window: +2 +6 +2 +6; s4e3 window r2 (FBA-3, FBA-4): +0 +6 +0 +4; s4e3 tracer join: +5 +17 +6 +10; detection-review F2 F3 F5 F6 F7: +2 +7 -1 +4; detection-review F1 F4 F8: +0 +25 +1 +2
+PINNED_COUNTS = {"fail_rows": 32, "fail_variants": 88, "degraded_rows": 24, "value_arms": 71}  # s4e4 R5-A N7: +0 +1 +0 +1; s4e4 FBA-10: +0 +1 +0 +1; s4e4 D1-A: +0 +6 +0 +4; s4e3 window: +2 +6 +2 +6; s4e3 window r2 (FBA-3, FBA-4): +0 +6 +0 +4; s4e3 tracer join: +5 +17 +6 +10; detection-review F2 F3 F5 F6 F7: +2 +7 -1 +4; detection-review F1 F4 F8: +0 +25 +1 +2
 
 
 def check_pinned(fail_rows, variants, drows, varms):
@@ -2723,6 +2723,9 @@ FAIL_ROW_VARIANTS = {
     "window:infra4_left": _win_close(infra4=2),
     # s4e4 FBA-10: exec's DNS competition-resolver set refilled after a close
     "window:dns_left": _win_close(dns=2),
+    # s4e4 R5-A (Geiger outsider round 4 N7): the same leftover after a COARSE
+    # close (exec's link down cannot cut exec's host-netns DNS instance)
+    "window:dns_left_after_coarse": _win_close(dns=2, coarse=True),
     # D1-A: a COARSE (doubted) close that left exec's link up
     "window:coarse_close_exec_up": _win_close(coarse=True, exec_up=1),
     # D1-A capability: a PRECISE (confirmed) close that downed exec anyway
@@ -3524,6 +3527,9 @@ def _value_arms(sink):
         ("window_infra4_left_named", _win_close(infra4=1), {},
          lambda r: r[0] == FAIL and r[1]["window"] == "infra4_left"),
         ("window_dns_left_named", _win_close(dns=1), {},
+         lambda r: r[0] == FAIL and r[1]["window"] == "dns_left"),
+        # s4e4 R5-A (N7): dns_left is graded after ANY close, coarse included
+        ("window_dns_left_coarse_named", _win_close(dns=1, coarse=True), {},
          lambda r: r[0] == FAIL and r[1]["window"] == "dns_left"),
         ("window_precise_exec_down_named", _win_close(exec_up=0), {},
          lambda r: r[0] == FAIL and r[1]["window"] == "exec_link_down"),

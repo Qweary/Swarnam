@@ -24,6 +24,10 @@
 #      exec downed after a precise close: exec_link_down).
 #   D  D-HOLD-A: staleness by config, by code, a recycled pid never killed,
 #      a restart that could not bring holders back graded failed.
+#   H  FBA-10 REACH (s4e4 R5-A): real DNS packets from exec's fence uid to
+#      fixture resolvers inside the competition prefixes, judged by the
+#      answer, never by the set: open, then precise / coarse / fallback
+#      closes and an sw-ns reload under an OPEN-but-expired token.
 #
 # Every control shows both verdicts. One line per arm:
 #   ARM <name> want=<v> got=<v> ok|MISMATCH
@@ -1093,10 +1097,111 @@ tl() { grep -cxF "$1" "$G/units/sw-window.timer"; }
 arm timer.unit_resume_wake_exact "1 1 1 1" "$(tl Persistent=true) $(tl WakeSystem=true) $(tl AccuracySec=1s) $(tl Unit=sw-window.service)"
 arm timer.unit_no_contrary_lines "0" "$(grep -cE '^(Persistent|WakeSystem|AccuracySec)=' "$G/units/sw-window.timer" | awk '{print $1-3}')"
 
+echo "== H FBA-10 REACH: real DNS packets from exec's uid through sw-ns's own fence"
+# s4e4 R5-A (declared reframe, Geiger outsider round 4 N1 N2 N4 N5 N6): every
+# FBA-10 arm above reads the STATE of exec_comp_dns4. These arms read REACH:
+# a real UDP DNS query (dev/dnsq.py) leaves this netns from the uid the fence
+# keys exec's instance on, through `inet swarnam_dns` exactly as `sw-ns.py
+# dns-egress` renders and loads it, to a fixture resolver in a second netns
+# behind a real veth (sw-rq0). The resolver is a python fixture (dev
+# unbound is AppArmor-confined on the host; no unbound is used here) that
+# answers on 192.0.2.53 and 198.51.100.53 (inside the competition prefixes,
+# the zone's resolvers) and on 203.0.113.1 (the declared internet upstream),
+# each with its own address as the A record. Exec's uid in the fence is 0:
+# the one uid this user namespace maps (the harness itself) stands in for
+# swdns-exec. A reading is what came back: the answering address, or DROPPED
+# (no answer; the fence refuses the send at output). No arm reads the set.
+cat > "$T/fixres.py" <<'PY'
+import socket, struct, sys, select
+socks = {}
+for a in sys.argv[1:]:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((a, 53)); socks[s] = a
+while True:
+    for s in select.select(list(socks), [], [])[0]:
+        q, peer = s.recvfrom(4096)
+        i = 12
+        while q[i] != 0:
+            i += q[i] + 1
+        s.sendto(q[:2] + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0) + q[12:i + 5] + b"\xc0\x0c"
+                 + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton(socks[s]), peer)
+PY
+RUNP="$PX/run/swarnam"
+nft delete table netdev sw_p_swfront 2>/dev/null     # part G's front table: not this contract's
+in_cg "$CG/other" unshare --net -- sleep 1000 & RHP=$!; sleep 0.3
+ip link set lo up; ip link del sw-rq0 2>/dev/null
+ip link add sw-rq0 type veth peer name sw-rq0p; ip link set sw-rq0p netns "$RHP"
+ip link set sw-rq0 up; ip addr add 203.0.113.254/24 dev sw-rq0
+nsenter -t "$RHP" -n sh -c 'ip link set lo up; ip link set sw-rq0p up; ip addr add 203.0.113.1/24 dev sw-rq0p
+  ip addr add 192.0.2.53/32 dev sw-rq0p; ip addr add 198.51.100.53/32 dev sw-rq0p'
+ip route add 192.0.2.53/32 via 203.0.113.1 dev sw-rq0; ip route add 198.51.100.53/32 via 203.0.113.1 dev sw-rq0
+in_cg "$CG/other" nsenter -t "$RHP" -n python3 -I "$T/fixres.py" 192.0.2.53 198.51.100.53 203.0.113.1 & sleep 0.5
+q1() { local r; r=$(timeout -k 2 8 python3 -I "$HERE/dnsq.py" "$1" host.corp.example 1); [ "$(tok "$r" rcode)" = 0 ] && tok "$r" a || echo DROPPED; }
+reach() { echo "$(q1 192.0.2.53) $(q1 198.51.100.53) $(q1 203.0.113.1)"; }
+cat > "$RUNP/state.json" <<'JSON'
+{"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2301}, "exec": {"uid": 0, "gid": 0}},
+ "upstreams": ["203.0.113.1"], "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"]}}}
+JSON
+mktok() { python3 -I - "$G" "$RUNP" "$1" <<'PY'
+import sys, os, json
+sys.path.insert(0, sys.argv[1]); import swwindow as W
+run = sys.argv[2]; now = int(W.wall_high(run))
+t = W.mint(run, (now - 60, now + 3600))
+if sys.argv[3] == "expired_open":          # past its end, no close has rewritten it
+    t["end_wall"] = W.fmt_utc(now - 5)
+p = W.token_path(run); open(p + ".tmp", "w").write(json.dumps(t)); os.chmod(p + ".tmp", 0o644); os.replace(p + ".tmp", p)
+ev = W.evaluate(W.read_token(run), run, persist=False)
+print("%s %s" % (W.read_token(run)["state"], ev["expired"]))
+PY
+}
+fence() { python3 -I "$G/sw-ns.py" dns-egress --run "$RUNP" >/dev/null 2>&1; }
+OPEN3="192.0.2.53 198.51.100.53 203.0.113.1"; SHUT3="DROPPED DROPPED 203.0.113.1"
+arm reach.fixture_path_unfenced "$OPEN3" "$(nft delete table inet swarnam_dns 2>/dev/null; reach)"
+# (a) PRECISE close (exec's link held up). D1-A capability: the internet
+#     resolver stays reachable while both competition resolvers are cut
+setup_net; mktok open >/dev/null; fence
+arm reach_precise.open_answered "$OPEN3" "$(reach)"
+out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer)
+echo "  $out"
+arm reach_precise.close_shape "precise code" "$(tok "$out" close) $(tok "$out" discovery)"
+arm reach_precise.after_close "$SHUT3" "$(reach)"
+# (b) COARSE close (doubt: exec's blackhole rule missing). Downing sw-ex0
+#     cannot cut this path: exec's instance is in the host netns
+setup_net; ip rule del pref 2; mktok open >/dev/null; fence
+arm reach_coarse.open_answered "$OPEN3" "$(reach)"
+out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer)
+arm reach_coarse.close_shape "coarse code" "$(tok "$out" close) $(tok "$out" discovery)"
+arm reach_coarse.after_close "$SHUT3" "$(reach)"
+# (c1) FALLBACK close, the generator unimportable (close_brokengen's shape)
+setup_net; mktok open >/dev/null; fence
+arm reach_fallback_gen.open_answered "$OPEN3" "$(reach)"
+cp "$G/sw-guard-gen.py" "$T/gen.keep"; echo 'this is not python (' > "$G/sw-guard-gen.py"
+out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer)
+cp "$T/gen.keep" "$G/sw-guard-gen.py"
+arm reach_fallback_gen.close_shape "coarse fallback" "$(tok "$out" close) $(tok "$out" discovery)"
+arm reach_fallback_gen.after_close "$SHUT3" "$(reach)"
+# (c2) FALLBACK close, sw-ns unimportable after it loaded the fence (an
+#      upgrade caught half-way): the close names the set from its literal
+setup_net; mktok open >/dev/null; fence
+arm reach_fallback_ns.open_answered "$OPEN3" "$(reach)"
+cp "$G/sw-ns.py" "$T/ns.keep"; echo 'this is not python (' > "$G/sw-ns.py"
+out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer)
+cp "$T/ns.keep" "$G/sw-ns.py"
+arm reach_fallback_ns.close_shape "coarse fallback" "$(tok "$out" close) $(tok "$out" discovery)"
+arm reach_fallback_ns.after_close "$SHUT3" "$(reach)"
+# (d) NO close at all: the token is OPEN but past its end (the timer did
+#     not fire) and sw-ns reloads the fence (sw-ns.service reload, zone add)
+setup_net; mktok open >/dev/null; fence
+arm reach_expired_open.open_answered "$OPEN3" "$(reach)"
+arm reach_expired_open.token_open_but_expired "OPEN True" "$(mktok expired_open)"
+fence
+arm reach_expired_open.after_reload "$SHUT3" "$(reach)"
+nft delete table inet swarnam_dns 2>/dev/null; rm -f "$RUNP/state.json"
+ip link del sw-rq0 2>/dev/null; for p in $(cat "$CG/other/cgroup.procs"); do kill -9 "$p" 2>/dev/null; done
+
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=172
+PINNED_ARMS=188
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1
