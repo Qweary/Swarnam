@@ -52,12 +52,21 @@
 #       under /run/swarnam) die at start, and `sw-guard ns-up` then FAILs with
 #       `sw-ns dns-up verdict=FAIL reason=dns_instance_dead instance=<kind>
 #       log=...Permission_denied` (s4e5 D2-A; before it this misreported
-#       DEGRADED with pids). Check: `sudo aa-status | grep -c unbound`
-#       (0: no profile loaded) and whether it is listed under enforce mode.
-#       Enforced: `sudo aa-complain unbound`, or a local profile override
-#       that lets unbound read /run/swarnam; then `sudo sw-guard ns-up` must
-#       print dns-up verdict=PASS (or DEGRADED with dns_qtype_allowlist=ABSENT
-#       and its probe= reason, the allowlist alone missing).
+#       DEGRADED with pids). Check, want 0:
+#         sudo grep -c '^unbound (enforce)' /sys/kernel/security/apparmor/profiles
+#       (counts only the profile in enforce mode; `aa-status | grep -c unbound`
+#       also counts complain mode and processes). Not 0: put the profile in
+#       complain mode, `sudo aa-complain /etc/apparmor.d/usr.sbin.unbound`
+#       (both ship in apparmor-utils: `sudo apt install
+#       apparmor-utils`), or disable it, `sudo aa-disable` on the same path.
+#       Then `sudo sw-guard ns-up` must print dns-up verdict=PASS (or
+#       DEGRADED with dns_qtype_allowlist=ABSENT and its probe= reason, the
+#       allowlist alone missing). An unbound package upgrade can reinstall
+#       the profile in enforce mode: re-run the check on event day, after any
+#       upgrade. No local profile override is offered: the shipped profile
+#       grants nothing under /run/swarnam, no python libraries, no pid or log
+#       writes, and the allowlist probe runs from TMPDIR, so an override
+#       short of all of that still FAILs or DEGRADEs (Shielding S4E5 D-1).
 #   [ ] the query-type allowlist: unbound built with its python module
 #       (`unbound -V` lists python under Linked modules) and python3-unbound
 #       installed; dns-up reads dns_qtype_allowlist=LIVE only when its probe

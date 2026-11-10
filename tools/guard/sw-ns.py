@@ -1553,7 +1553,8 @@ def cmd_status(a):
         dig = "MATCH" if live_digest(tables) == st.get("ruleset_live_digest") else "MISMATCH"
     print(f"SW-NS status table_loaded={int(loaded)} live_digest={dig} rules={len(st.get('rules', []))} "
           f"fail_closed={'on' if st.get('rules_installed') else 'off'} "
-          f"dns_qtype_allowlist={'NONE' if 'dns' not in st else ('LIVE' if st['dns'].get('qtype_allowlist') else 'ABSENT')}")
+          f"dns_qtype_allowlist={'NONE' if 'dns' not in st else ('LIVE' if st['dns'].get('qtype_allowlist') else 'ABSENT')} "
+          f"dns_fence={dns_fence_status(st)}")
 
 
 # ----------------------------------------------------------------------------
@@ -1686,12 +1687,10 @@ def stage_qtype_module(run):
     live. The installed tree (/opt/swarnam/guard, umask 022) is readable, so
     there this only means the instance reads nothing outside its own
     directory. Returns the staged path."""
-    d = dns_dir(run, "exec")
-    os.makedirs(d, mode=0o755, exist_ok=True)
-    dst = os.path.join(d, QTYPE_MODULE_NAME)
-    shutil.copyfile(QTYPE_MODULE_SRC, dst)
-    os.chmod(dst, 0o644)
-    return dst
+    d = dns_dir_secure(run, "exec")
+    with open(QTYPE_MODULE_SRC, "rb") as f:
+        data = f.read()
+    return write_dns_file(d, QTYPE_MODULE_NAME, data)
 
 
 def unbound_conf(kind, listen, peer_net, upstreams, zones, ddir, pymod, agent_refuse=()):
@@ -1699,7 +1698,8 @@ def unbound_conf(kind, listen, peer_net, upstreams, zones, ddir, pymod, agent_re
              f"  interface: {listen}", "  port: 53",
              f"  access-control: {peer_net} allow", "  access-control: 0.0.0.0/0 refuse",
              "  do-ip6: no", '  username: ""', '  chroot: ""', f'  directory: "{ddir}"',
-             f'  pidfile: "{ddir}/unbound.pid"', "  use-syslog: no", f'  logfile: "{ddir}/unbound.log"',
+             f'  pidfile: "{ddir}/{DNS_VAR}/unbound.pid"', "  use-syslog: no",
+             f'  logfile: "{ddir}/{DNS_VAR}/unbound.log"',
              "  log-queries: yes", "  log-replies: no", "  do-daemonize: no", "  deny-any: yes",
              "  ratelimit: 1000", "  harden-glue: yes", "  hide-identity: yes", "  hide-version: yes"]
     if any(ipaddress.ip_address(u).is_loopback for u in upstreams):
@@ -1733,6 +1733,125 @@ def unbound_conf(kind, listen, peer_net, upstreams, zones, ddir, pymod, agent_re
 
 def dns_dir(run, kind):
     return os.path.join(run, "dns", kind)
+
+
+# s4e5 F2 (Shielding): root writes into the instance directory, so the
+# instance must not own it. dns/<kind>/ and every file root writes there
+# (unbound.conf, zones.json, the staged module, stderr.log) are ROOT-owned
+# and only read by the instance; the instance's only writable place is
+# dns/<kind>/var/ (its pidfile and logfile), which root never writes into.
+# Root's writes replace the directory entry (temp file O_EXCL|O_NOFOLLOW in
+# the same directory, fchmod on the fd, rename over the name), so a link
+# planted at a name, symbolic or hard, is replaced and never written through.
+DNS_VAR = "var"
+
+
+def _own_dir(path, uid, gid, mode):
+    """fchown/fchmod a directory through an fd opened O_NOFOLLOW|O_DIRECTORY:
+    a symlink or a non-directory at `path` raises, nothing is followed."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as e:
+        raise NsError(f"dns_dir_not_directory:{os.path.basename(path)}:{errno.errorcode.get(e.errno, e.errno)}")
+    try:
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def dns_dir_secure(run, kind, acct=None):
+    """The instance directory, root-owned 0755 (re-owned if an earlier
+    layout left it owned by the instance; a symlink there is refused: its
+    parent is root's, so only root could have put one). With `acct`, also
+    the instance's own var/ (owned by it): a non-directory planted at var/
+    while the old layout let the instance write here is removed, never
+    followed. Returns the directory."""
+    base = os.path.join(run, "dns")
+    os.makedirs(base, mode=0o755, exist_ok=True)
+    _own_dir(base, os.geteuid(), os.getegid(), 0o755)
+    d = dns_dir(run, kind)
+    try:
+        os.mkdir(d, 0o755)
+    except FileExistsError:
+        pass
+    _own_dir(d, os.geteuid(), os.getegid(), 0o755)
+    if acct:
+        v = os.path.join(d, DNS_VAR)
+        try:
+            if not stat.S_ISDIR(os.lstat(v).st_mode):
+                os.unlink(v)
+        except FileNotFoundError:
+            pass
+        try:
+            os.mkdir(v, 0o755)
+        except FileExistsError:
+            pass
+        _own_dir(v, acct["uid"], acct["gid"], 0o755)
+    return d
+
+
+def write_dns_file(d, name, data, mode=0o644):
+    """Write `name` in root's instance directory `d` without following
+    anything: a new temp file (O_CREAT|O_EXCL|O_NOFOLLOW), fchmod on its fd,
+    rename over `name`. A symlink or hard link at `name` is replaced (the
+    link itself, never its target); a directory there is refused. Returns
+    the path."""
+    if isinstance(data, str):
+        data = data.encode()
+    dst = os.path.join(d, name)
+    tmp = os.path.join(d, ".%s.%d.%s.tmp" % (name, os.getpid(), os.urandom(4).hex()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+        os.rename(tmp, dst)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise NsError(f"dns_write_refused:{name}:{errno.errorcode.get(e.errno, e.errno)}")
+    return dst
+
+
+def open_dns_log(d, name):
+    """Root's append log in its instance directory: anything at `name` that
+    is not a regular single-link file root owns is removed first (never
+    followed), then opened O_APPEND|O_NOFOLLOW. Returns (file, size)."""
+    p = os.path.join(d, name)
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1:
+            os.unlink(p)
+    except FileNotFoundError:
+        pass
+    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+        os.close(fd)
+        raise NsError(f"dns_log_refused:{name}")
+    return os.fdopen(fd, "ab"), st.st_size
+
+
+def _read_nofollow(p, limit=1 << 20, offset=0):
+    """Bytes of a regular file, never through a link (the instance's own
+    var/ is the instance's to plant in). None when it is not one."""
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return os.pread(fd, limit, offset)
+    finally:
+        os.close(fd)
 
 
 def _proc_start_time(pid):
@@ -1803,15 +1922,56 @@ def dns_egress_ruleset(acct, links, upstreams, zones, fill=True):
             + " } drop\n" + "\n".join(rules) + "\n\t}\n}\n")
 
 
+def dns_fence_digest():
+    """sha256 of the fence chain as the kernel holds it, stateless (`nft -s`:
+    no counter values) so traffic does not move it, and set ELEMENTS are not
+    in a chain listing, so a fill or a close flush does not either. None when
+    the chain cannot be listed."""
+    r = subprocess.run(["nft", "-s", "list", "chain", "inet", DNS_EGRESS_TABLE, "out"], capture_output=True)
+    return hashlib.sha256(r.stdout).hexdigest() if r.returncode == 0 else None
+
+
+def dns_fence_status(st):
+    """s4e5 F1 (Shielding): the DNS egress fence as the KERNEL holds it,
+    whenever DNS instances are recorded. "n/a" with none recorded; else "ok"
+    or the named reason: missing_table, missing_set (exec_comp_dns4: the
+    window close counts it, and a missing set must never count as 0, i.e.
+    clean), missing_chain, digest_unrecorded, chain_changed (the chain is
+    not the one sw-ns loaded), unreadable. Every reason but ok is FAIL for
+    verify (row dns_fence) and MISMATCH for the watchdog: deleting the table
+    while the instances run leaves exec resolving competition names with no
+    fence at all, after a close as well."""
+    if not any(isinstance(i, dict) for i in (st.get("dns_pids") or {}).values()):
+        return "n/a"
+    r = subprocess.run(["nft", "-j", "list", "table", "inet", DNS_EGRESS_TABLE], capture_output=True, text=True)
+    if r.returncode != 0:
+        return "missing_table"
+    try:
+        items = json.loads(r.stdout).get("nftables", [])
+    except ValueError:
+        return "unreadable"
+    if not any("set" in x and x["set"].get("name") == DNS_COMP_SET for x in items):
+        return "missing_set"
+    if not any("chain" in x and x["chain"].get("name") == "out" and x["chain"].get("hook") == "output"
+               for x in items):
+        return "missing_chain"
+    want = st.get("dns_fence_digest")
+    if not want:
+        return "digest_unrecorded"
+    return "ok" if dns_fence_digest() == want else "chain_changed"
+
+
 def apply_dns_egress(st, run):
     """Load the egress fence; the competition-resolver set is filled only
-    while the window allows (dns_comp_fill). Returns (elements, why)."""
+    while the window allows (dns_comp_fill). Returns (elements, why).
+    Records the chain's digest in `st` (F1); the caller saves it."""
     d = st["dns"]
     fill, why = dns_comp_fill(run)
     text = dns_egress_ruleset(d["accounts"], st.get("links", {}), d["upstreams"], d["zones"], fill)
     r = subprocess.run(["nft", "-f", "-"], input=text.encode(), capture_output=True)
     if r.returncode != 0:
         raise NsError("dns_egress_load:" + r.stderr.decode()[:160].replace("\n", " "))
+    st["dns_fence_digest"] = dns_fence_digest()
     return (len({x for v in d["zones"].values() for x in v}) if fill else 0), why
 
 
@@ -1837,26 +1997,22 @@ def dns_accounts(a):
 
 
 def _start_unbound(run, kind, conf_text, zones, egress=(), cgroup_root=None, acct=None):
-    d = dns_dir(run, kind)
-    os.makedirs(d, mode=0o755, exist_ok=True)
-    with open(os.path.join(d, "zones.json"), "w") as f:
-        json.dump(sorted(zones), f)
-    with open(os.path.join(d, "unbound.conf"), "w") as f:
-        f.write(conf_text)
+    d = dns_dir_secure(run, kind, acct)
+    write_dns_file(d, "zones.json", json.dumps(sorted(zones)))
+    write_dns_file(d, "unbound.conf", conf_text)
     chk = sh(["unbound-checkconf", os.path.join(d, "unbound.conf")], check=False)
     if chk.returncode != 0:
         raise NsError(f"unbound_checkconf_{kind}:{chk.stdout.strip()[:200]}")
     env = dict(os.environ, SW_DNS_ZONES_FILE=os.path.join(d, "zones.json"))
     # where this start's output begins in the (appended) logs, for D2-A's report
-    log_off = {}
-    for name in ("stderr.log", "unbound.log"):
-        try:
-            log_off[name] = os.path.getsize(os.path.join(d, name))
-        except OSError:
-            log_off[name] = 0
-    log = open(os.path.join(d, "stderr.log"), "ab")
-    for f in [d] + [os.path.join(d, x) for x in os.listdir(d)]:
-        os.chown(f, acct["uid"], acct["gid"])
+    log, so = open_dns_log(d, "stderr.log")
+    log_off = {"stderr.log": so}
+    try:
+        ul = os.lstat(os.path.join(d, DNS_VAR, "unbound.log"))
+        log_off["unbound.log"] = ul.st_size if stat.S_ISREG(ul.st_mode) else 0
+    except OSError:
+        log_off["unbound.log"] = 0
+    # F2: nothing is chowned to the instance but its own var/ (dns_dir_secure)
     # dedicated non-zero uid, only NET_BIND_SERVICE, no_new_privs
     sp = subprocess.run(["sh", "-c", "command -v setpriv"], capture_output=True, text=True).stdout.strip() or "setpriv"
     argv = [sp, f"--reuid={acct['uid']}", f"--regid={acct['gid']}", "--clear-groups",
@@ -1956,18 +2112,18 @@ def cmd_dns_zone_add(a):
     zones = st.get("dns", {}).get("zones", {})
     zones[a.zone.rstrip(".") + "."] = [_ip(x) for x in a.resolver]
     ex = st["links"][a.principal]
-    pymod = stage_qtype_module(a.run) if st["dns"].get("qtype_allowlist") else None
-    d = dns_dir(a.run, "exec")
-    conf = unbound_conf("exec", ex["host_addr"], PRINCIPALS[a.principal]["link"], st["dns"]["upstreams"],
-                        zones, d, pymod)
-    with open(os.path.join(d, "zones.json"), "w") as f:
-        json.dump(sorted(zones), f)
-    with open(os.path.join(d, "unbound.conf"), "w") as f:
-        f.write(conf)
+    try:
+        pymod = stage_qtype_module(a.run) if st["dns"].get("qtype_allowlist") else None
+        d = dns_dir_secure(a.run, "exec")
+        conf = unbound_conf("exec", ex["host_addr"], PRINCIPALS[a.principal]["link"], st["dns"]["upstreams"],
+                            zones, d, pymod)
+        # F2: root-owned, written by replace-the-entry (write_dns_file); no chown
+        write_dns_file(d, "zones.json", json.dumps(sorted(zones)))
+        write_dns_file(d, "unbound.conf", conf)
+    except (NsError, OSError) as e:
+        die(f"dns_zone_add:{e}")
     st["dns"]["zones"] = zones
     ncomp, cfill = apply_dns_egress(st, a.run)
-    os.chown(os.path.join(d, "unbound.conf"), st["dns"]["accounts"]["exec"]["uid"], st["dns"]["accounts"]["exec"]["gid"])
-    os.chown(os.path.join(d, "zones.json"), st["dns"]["accounts"]["exec"]["uid"], st["dns"]["accounts"]["exec"]["gid"])
     ex_inst = st["dns_pids"]["exec"]
     if _proc_start_time(ex_inst["pid"]) == ex_inst["start"]:
         os.kill(ex_inst["pid"], signal.SIGHUP)
@@ -2027,13 +2183,12 @@ def verify_dns_instances(insts, deadline=DNS_VERIFY_S):
 def _dns_log_tail(run, kind, inst):
     """Last line unbound wrote for this instance during THIS start (the logs
     are appended across starts), sanitised to one token."""
-    for name in ("stderr.log", "unbound.log"):
-        try:
-            with open(os.path.join(dns_dir(run, kind), name), "rb") as f:
-                f.seek((inst.get("log_off") or {}).get(name, 0))
-                lines = [x for x in f.read().decode(errors="replace").splitlines() if x.strip()]
-        except OSError:
+    for name, rel in (("stderr.log", "stderr.log"), ("unbound.log", os.path.join(DNS_VAR, "unbound.log"))):
+        raw = _read_nofollow(os.path.join(dns_dir(run, kind), rel), 4 << 20,
+                             (inst.get("log_off") or {}).get(name, 0))
+        if raw is None:
             continue
+        lines = [x for x in raw.decode(errors="replace").splitlines() if x.strip()]
         if lines:
             return re.sub(r"[^A-Za-z0-9_.:/-]+", "_", _UB_PREFIX.sub("", lines[-1]).strip())[:140]
     return ""
@@ -2100,6 +2255,7 @@ def cmd_dns_egress(a):
         print(f"SW-NS dns-egress verdict=SKIP reason=dns_not_up table=inet {DNS_EGRESS_TABLE}")
         return 0
     ncomp, cfill = apply_dns_egress(st, a.run)
+    save_state(a.run, st)
     print(f"SW-NS dns-egress verdict=PASS table=inet {DNS_EGRESS_TABLE} {DNS_COMP_SET}={ncomp} "
           f"dns_comp_fill={cfill}")
 

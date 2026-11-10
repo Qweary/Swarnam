@@ -529,7 +529,36 @@ if [ "$UBMODE" = copy ]; then
   arm dnsverify.lsm_confined_unbound_verdict FAIL "$(grep -o 'verdict=[A-Z]*' <<<"$out" | cut -d= -f2)"
   arm dnsverify.lsm_confined_unbound_reason dns_instance_dead "$(grep -o 'reason=[a-z_]*' <<<"$out" | cut -d= -f2)"
 fi
+echo "-- s4e5 F2: root never writes, chmods or chowns through a link planted in an instance directory"
+# The compromised-instance state of the OLD layout (dns/<kind>/ owned by the
+# instance): every name root writes is a symlink to a root-only victim, and
+# var/ is a symlink to a root-only directory. dns-up must replace each link
+# (never follow it) and leave every victim's content, mode and owner as they
+# were; the directory comes back root-owned with only var/ the instance's.
+VIC=$T/f2victim; mkdir -p "$VIC/dir"; chmod 700 "$VIC/dir"
+F2N="unbound.conf zones.json unbound-qtype-allow.py stderr.log"
+for k in exec agent; do mkdir -p "$RUN/dns/$k"; chown 23$([ $k = exec ] && echo 02 || echo 01):0 "$RUN/dns/$k"; done
+for n in $F2N; do printf 'VICTIM %s\n' "$n" >"$VIC/$n"; chmod 600 "$VIC/$n"; rm -rf "$RUN/dns/exec/$n"; ln -s "$VIC/$n" "$RUN/dns/exec/$n"; done
+rm -rf "$RUN/dns/exec/var"; ln -s "$VIC/dir" "$RUN/dns/exec/var"
+vicfp() { (cd "$VIC" && for n in $F2N dir; do stat -c '%n %a %u %g' "$n"; [ -f "$n" ] && sha256sum "$n"; done) | sha256sum | cut -c1-16; }
+VFP0=$(vicfp)
 DNSUP=$(python3 -I "$G" dns-up --run "$RUN" "${DNSARGS[@]}" "${DNSCG[@]}" 2>/dev/null | tail -1); echo "$DNSUP"
+arm f2.dnsup_victims_unchanged "$VFP0" "$(vicfp)"
+arm f2.dnsup_links_replaced 0 "$(n=0; for x in unbound.conf zones.json stderr.log var; do [ -L "$RUN/dns/exec/$x" ] && n=$((n+1)); done; echo $n)"
+arm f2.dns_dir_root_owned "0 0 755" "$(stat -c %u "$RUN/dns/exec") $(stat -c %u "$RUN/dns/agent") $(stat -c %a "$RUN/dns/exec")"
+arm f2.written_files_root_owned "file:0 file:0 file:0" "$(for x in unbound.conf zones.json stderr.log; do p="$RUN/dns/exec/$x"; t=link; [ -f "$p" ] && [ ! -L "$p" ] && t=file; printf '%s:%s ' "$t" "$(stat -c %u "$p")"; done | sed 's/ $//')"
+arm f2.var_is_instances_own_dir "2302 2301 dir" "$(stat -c %u "$RUN/dns/exec/var") $(stat -c %u "$RUN/dns/agent/var") $([ -d "$RUN/dns/exec/var" ] && [ ! -L "$RUN/dns/exec/var" ] && echo dir)"
+# the module stager on its own (dns-up stages it only when the allowlist is
+# LIVE): a link at its name is replaced, the victim untouched
+rm -f "$VIC/unbound-qtype-allow.py.link"; rm -f "$RUN/dns/exec/unbound-qtype-allow.py"; ln -s "$VIC/unbound-qtype-allow.py" "$RUN/dns/exec/unbound-qtype-allow.py"
+python3 -I - "$(dirname "$(realpath "$G")")" "$RUN" <<'PYSTAGE' >/dev/null 2>&1
+import sys, importlib.machinery, importlib.util, os
+ld = importlib.machinery.SourceFileLoader("swns", os.path.join(sys.argv[1], "sw-ns.py"))
+spec = importlib.util.spec_from_loader("swns", ld); M = importlib.util.module_from_spec(spec); ld.exec_module(M)
+M.stage_qtype_module(sys.argv[2])
+PYSTAGE
+arm f2.stage_module_victim_unchanged "$VFP0" "$(vicfp)"
+arm f2.stage_module_link_replaced "file 644 0" "$([ -f "$RUN/dns/exec/unbound-qtype-allow.py" ] && [ ! -L "$RUN/dns/exec/unbound-qtype-allow.py" ] && echo file) $(stat -c '%a %u' "$RUN/dns/exec/unbound-qtype-allow.py")"
 arm dnsverify.healthy_instances_serving 2 "$(grep -o 'instances_serving=[0-9]*' <<<"$DNSUP" | cut -d= -f2)"
 arm dnsverify.healthy_verdict_not_fail 0 "$(grep -c 'verdict=FAIL' <<<"$DNSUP")"
 QT=$(grep -o 'dns_qtype_allowlist=[A-Z]*' <<<"$DNSUP" | cut -d= -f2)
@@ -616,10 +645,47 @@ kill -HUP "$(DP agent)"; sleep 1.5
 arm af12.unfenced_mutated_cfg_leaks 192.0.2.11 "$(adnsq 169.254.73.5 fs.corp.example 1 | grep -o 'a=[^ ]*' | cut -d= -f2)"
 cp "$T/agent-unbound.orig" "$RUN/dns/agent/unbound.conf"
 python3 -I "$G" dns-egress --run "$RUN" | tail -1
+echo "-- s4e5 F1: a missing DNS fence (table, or just its set) while the instances run is a named FAIL, never 0/clean"
+# status (sw-ns), the watchdog tick and verify's facts (sw-guard) all read
+# the kernel; the run dir is reached through a prefix the guard's Paths know
+mkdir -p "$T/wdpx/run"; ln -sfn "$RUN" "$T/wdpx/run/swarnam"
+WDF() { python3 -I - "$(dirname "$(realpath "$G")")" "$T/wdpx" <<'PYWD' 2>/dev/null
+import sys, types, os, importlib.machinery, importlib.util
+G, PX = sys.argv[1], sys.argv[2]
+sys.path.insert(0, G)
+ld = importlib.machinery.SourceFileLoader("swguard", os.path.join(G, "sw-guard"))
+spec = importlib.util.spec_from_loader("swguard", ld); M = importlib.util.module_from_spec(spec); ld.exec_module(M)
+c = M.Ctx(types.SimpleNamespace(prefix=PX, no_systemd=True, test_build=["report_only"], runner_cgroup="/sw-none",
+                                runner_pid=None, accounts=None, subuid=None))
+acc = {"swexec": (2000, 2000), "swarnam": (2100, 2100), "swrelay": (2200, 2200)}
+st = M.watchdog_tick(c, acc, {})
+try:
+    f = M.collect_facts(c, acc).get("dns_fence", {}).get("status")
+except Exception as e:  # noqa: BLE001
+    f = "facts_error:" + type(e).__name__
+print(st["digest"], st.get("dns_fence"), f)
+PYWD
+}
+NSST() { python3 -I "$G" status --run "$RUN" 2>/dev/null | grep -o 'dns_fence=[a-z_/]*' | cut -d= -f2; }
+arm f1.honest_fence_ok "ok ok ok" "$(NSST) $(WDF | cut -d' ' -f2-)"
+nft delete table inet swarnam_dns
+arm f1.table_deleted_status missing_table "$(NSST)"
+arm f1.table_deleted_watchdog_and_facts "MISMATCH missing_table missing_table" "$(WDF)"
+python3 -I "$G" dns-egress --run "$RUN" | tail -1
+H=$(nft -a list chain inet swarnam_dns out | grep '@exec_comp_dns4' | grep -o 'handle [0-9]*' | cut -d' ' -f2)
+nft delete rule inet swarnam_dns out handle "$H"; nft delete set inet swarnam_dns exec_comp_dns4
+arm f1.set_deleted_status missing_set "$(NSST)"
+arm f1.set_deleted_watchdog_and_facts "MISMATCH missing_set missing_set" "$(WDF)"
+python3 -I "$G" dns-egress --run "$RUN" | tail -1
+arm f1.restored_fence_ok "ok ok ok" "$(NSST) $(WDF | cut -d' ' -f2-)"
 kill -HUP "$(DP agent)"; sleep 1.5
 arm af12.restored_agent_internet 203.0.113.1 "$(adnsq 169.254.73.5 www.internet.example 1 | grep -o 'a=[^ ]*' | cut -d= -f2)"
 arm dns.exec_forward_only "no" "$(grep -m1 -o 'forward-first: [a-z]*' "$RUN/dns/exec/unbound.conf" | cut -d' ' -f2)"
+# s4e5 F2: zone-add's writes (and its old chowns) with links planted at both names
+for n in unbound.conf zones.json; do rm -f "$RUN/dns/exec/$n"; ln -s "$VIC/$n" "$RUN/dns/exec/$n"; done
 python3 -I "$G" dns-zone-add --run "$RUN" lab.example --resolver 192.0.2.53 | tail -1
+arm f2.zone_add_victims_unchanged "$VFP0" "$(vicfp)"
+arm f2.zone_add_links_replaced "0 0 0" "$(n=0; for x in unbound.conf zones.json; do [ -L "$RUN/dns/exec/$x" ] && n=$((n+1)); done; echo $n) $(stat -c %u "$RUN/dns/exec/unbound.conf") $(stat -c %u "$RUN/dns/exec/zones.json")"
 arm dns.zone_add_exec_only 1 "$(grep -c 'name: "lab.example' "$RUN/dns/exec/unbound.conf")"
 arm dns.zone_add_agent_untouched 0 "$(grep -c 'lab.example' "$RUN/dns/agent/unbound.conf")"
 

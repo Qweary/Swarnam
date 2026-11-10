@@ -61,6 +61,11 @@ LIVE_FRESH_S = 10.0     # an anchor older than this has no record in flight
 # (token, presence, grade when bad, kind, good_value_for_status)
 ROWS = [
     ("rules", "ruleset", FAIL, "status", "match"),
+    # s4e5 F1: the DNS egress fence (inet swarnam_dns) as the kernel holds
+    # it, whenever DNS instances are recorded: ok, or the named reason
+    # (missing_table|missing_set|missing_chain|chain_changed|
+    # digest_unrecorded|unreadable|unmeasured:*). n/a with no instances.
+    ("dns_fence", "ruleset", FAIL, "status", "ok"),
     ("invariant", "watchdog", FAIL, "status", "ok"),
     ("out_of_subtree", "watchdog", FAIL, "int", None),
     ("uidmap", "holder", FAIL, "status", "ok"),
@@ -194,6 +199,7 @@ PRESENCE = [
 # severity of a row is a decision, not an implementation detail.
 PINNED_ROWS = {
     "rules": (FAIL, "status"),
+    "dns_fence": (FAIL, "status"),
     "invariant": (FAIL, "status"),
     "out_of_subtree": (FAIL, "int"),
     "uidmap": (FAIL, "status"),
@@ -282,7 +288,7 @@ PINNED_PRESENCE = {
 }
 # The arm counts, likewise pinned (GF-4): a count rendered with no comparand
 # is a number a reader cannot check. Each is rendered as actual/expected.
-PINNED_COUNTS = {"fail_rows": 32, "fail_variants": 88, "degraded_rows": 24, "value_arms": 71}  # s4e4 R5-A N7: +0 +1 +0 +1; s4e4 FBA-10: +0 +1 +0 +1; s4e4 D1-A: +0 +6 +0 +4; s4e3 window: +2 +6 +2 +6; s4e3 window r2 (FBA-3, FBA-4): +0 +6 +0 +4; s4e3 tracer join: +5 +17 +6 +10; detection-review F2 F3 F5 F6 F7: +2 +7 -1 +4; detection-review F1 F4 F8: +0 +25 +1 +2
+PINNED_COUNTS = {"fail_rows": 33, "fail_variants": 90, "degraded_rows": 24, "value_arms": 73}  # s4e5 F1 dns_fence: +1 +2 +0 +2; s4e4 R5-A N7: +0 +1 +0 +1; s4e4 FBA-10: +0 +1 +0 +1; s4e4 D1-A: +0 +6 +0 +4; s4e3 window: +2 +6 +2 +6; s4e3 window r2 (FBA-3, FBA-4): +0 +6 +0 +4; s4e3 tracer join: +5 +17 +6 +10; detection-review F2 F3 F5 F6 F7: +2 +7 -1 +4; detection-review F1 F4 F8: +0 +25 +1 +2
 
 
 def check_pinned(fail_rows, variants, drows, varms):
@@ -1773,6 +1779,12 @@ def grade(a):
         r = facts["rules"]
         v["rules"] = "match" if r.get("expected_sha256") and r.get("expected_sha256") == r.get("loaded_sha256") \
             else "MISMATCH"
+    if "dns_fence" in facts:
+        df = facts["dns_fence"] if isinstance(facts["dns_fence"], dict) else {}
+        n = df.get("instances")
+        if not isinstance(n, int) or n > 0:       # instances recorded (or unknown): graded
+            s_ = df.get("status")
+            v["dns_fence"] = s_ if isinstance(s_, str) and s_ and s_ != "n/a" else "unmeasured"
     if "walk" in facts:
         pres["walk"] = "LIVE"
         v["cross_uid_paths"], v["walk_truncated"] = walk_cross_uid(facts["walk"])
@@ -2175,6 +2187,7 @@ def build_clean(root, sink):
                   "child_log_path_present": False,
                   "runner_cap_eff": "0"},
         "rules": {"expected_sha256": Z, "loaded_sha256": Z},
+        "dns_fence": {"instances": 2, "status": "ok"},
         "walk": {"roots": [fx.walk], "agent_uid": u + 1, "agent_gids": [u + 1],
                  "exec_uid": u, "exec_gids": [u + 7]},
         "audit": {"lost": 0},
@@ -2531,6 +2544,8 @@ def _hole_then_plant(body):
 
 FAIL_ROW_MUTATORS = {
     "rules": _facts(["rules", "loaded_sha256"], "1" * 64),
+    # s4e5 F1: the fence table deleted while the instances run
+    "dns_fence": _facts(["dns_fence", "status"], "missing_table"),
     "invariant": lambda fx: fx.facts["invariant"]["procs"].append(
         {"pid": 40, "uid": Fixture.UID + 1, "netns": "net:[1]", "cgroup": "/x", "dumpable": 1}),
     "out_of_subtree": lambda fx: fx.facts["invariant"]["procs"].append(
@@ -2615,6 +2630,10 @@ DEGRADED_ROW_MUTATORS = {
 }
 # Same rows, other causes named by the reviews; graded exactly as their row.
 FAIL_ROW_VARIANTS = {
+    # s4e5 F1: just the set gone (a close would count it as 0), and a fact
+    # with instances recorded but no status at all (never clean)
+    "dns_fence:missing_set": _facts(["dns_fence", "status"], "missing_set"),
+    "dns_fence:no_status": _facts(["dns_fence", "status"], None),
     # the flag alone, inline bytes present and whole: still FAIL under the cap
     "input_unrecorded:dropped_flag_under_cap": _sess("R7", [_send(b"whoami\n", 0, dropped=1)]),
     # inline bytes that are not the input (length and digest disagree)
@@ -3526,6 +3545,11 @@ def _value_arms(sink):
         # D1-A, named: each failing cause reads as itself
         ("window_infra4_left_named", _win_close(infra4=1), {},
          lambda r: r[0] == FAIL and r[1]["window"] == "infra4_left"),
+        # s4e5 F1: each fence reason reads as itself; no instances is n/a
+        ("dns_fence_missing_set_named", _facts(["dns_fence", "status"], "missing_set"), {},
+         lambda r: r[0] == FAIL and r[1]["dns_fence"] == "missing_set"),
+        ("dns_fence_no_instances_na", _facts(["dns_fence"], {"instances": 0, "status": "n/a"}), {},
+         lambda r: r[0] == PASS and r[1]["dns_fence"] is None),
         ("window_dns_left_named", _win_close(dns=1), {},
          lambda r: r[0] == FAIL and r[1]["window"] == "dns_left"),
         # s4e4 R5-A (N7): dns_left is graded after ANY close, coarse included
