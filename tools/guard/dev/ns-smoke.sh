@@ -13,7 +13,9 @@
 # the control). One line per arm:  ARM <name> want=<v> got=<v> ok|MISMATCH
 # (An arm named *_exec_caps may legitimately want=MISMATCH: it is the
 # opposite-verdict arm of the bounding-set drop.)
-# Last line:  NS-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
+# Last line:  NS-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n> unbound=system|copy
+# (unbound=copy: SW_NS_SMOKE_UNBOUND=copy ran an unattached unbound copy past a
+# host LSM profile; see the precondition before the fixtures.)
 # Exit status = number of mismatches (capped at 100), 3 = harness could not start.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -103,6 +105,35 @@ listen() { # netns-file addr port
   nsenter --net="$1" socat TCP-LISTEN:"$3",bind="$2",fork,reuseaddr SYSTEM:"echo hit" >/dev/null 2>&1 &
   PIDS+=($!)
 }
+
+# Host LSM precondition (s4e4 triage). Debian/Kali ship an AppArmor profile
+# `unbound`, attached BY PATH to /usr/sbin/unbound, that lets it read only its
+# own trees (/etc/unbound, /var/lib/unbound, ...). Every unbound this harness
+# starts (the fixture resolvers below and sw-ns's two instances) reads its
+# config under $T, so with that profile enforced each one dies at start with
+# "Could not open <conf>: Permission denied" and ~19 DNS arms read none/0:
+# host state, not the code under test, and identical at every commit. Probe it
+# and refuse by name (exit 3) rather than report a wall of mismatches.
+# SW_NS_SMOKE_UNBOUND=copy runs every unbound from an unattached copy of the
+# binary on PATH (the profile does not attach to it) and says so in the last
+# line (unbound=copy); without it the last line says unbound=system.
+UBMODE=system
+ubdenied() { # 1 if unbound cannot open a config file under $T
+  local d=$T/ubprobe; mkdir -p "$d"; printf 'server:\n  do-daemonize: no\n  use-syslog: no\n' > "$d/conf"; chmod 755 "$d"; chmod 644 "$d/conf"
+  timeout 2 unbound -d -c "$d/conf" 2>&1 | grep -c "Could not open $d/conf: Permission denied"
+}
+if [ "$(ubdenied)" != 0 ]; then
+  if [ "${SW_NS_SMOKE_UNBOUND:-}" = copy ]; then
+    mkdir -p "$T/bin"; cp "$(command -v unbound)" "$T/bin/unbound"; chmod 755 "$T/bin" "$T/bin/unbound"
+    export PATH="$T/bin:$PATH"; UBMODE=copy
+    [ "$(ubdenied)" = 0 ] || { echo "NS-SMOKE verdict=FAIL reason=unbound_lsm_confined_copy_also_denied"; exit 3; }
+    echo "   harness: unbound confined by a host LSM profile; running an unattached copy ($T/bin/unbound)"
+  else
+    echo "NS-SMOKE verdict=FAIL reason=unbound_lsm_confined remedy: a host AppArmor profile denies unbound its harness config;" \
+      "rerun with SW_NS_SMOKE_UNBOUND=copy, or (operator) aa-complain the unbound profile"
+    exit 3
+  fi
+fi
 
 # fixtures: an internet side and a competition side, each its own netns
 mkns() { unshare --net sleep infinity >/dev/null 2>&1 & local p=$!; PIDS+=($p); sleep 0.2; touch "$FX/$1"; mount --bind /proc/$p/ns/net "$FX/$1"; }
@@ -635,6 +666,6 @@ arm down.force_links_gone 0 "$(LIVELINKS)"
 ip link del sw-ex0 2>/dev/null; ip link del sw-ag0 2>/dev/null
 
 V=PASS; [ $BAD -eq 0 ] || V=FAIL
-echo "NS-SMOKE verdict=$V arms=$ARMS mismatches=$BAD"
+echo "NS-SMOKE verdict=$V arms=$ARMS mismatches=$BAD unbound=$UBMODE"
 [ $BAD -gt 100 ] && BAD=100
 exit $BAD
