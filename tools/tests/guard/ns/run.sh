@@ -393,6 +393,15 @@ else skip SFIB4 fail "preset SO_MARK" "no fwmark policy rule found in ip rule"; 
 h=$(res "$(hp tcp 127.0.0.1 47000 1)")
 arm SFIB4 pass "host listener live (reachable from the host itself)" "$([ "$h" = connected ] && echo 1 || echo 0)" "host=$h"
 nft -f "$T/rs.keep" >/dev/null 2>&1   # restore: the stack's own reload path is exercised in R9
+# s4e5 (Shielding finding C): the sweep above also deleted the DNS egress
+# fence `inet swarnam_dns`, which rs.keep does not carry. Re-raise it the way
+# the product does (sw-ns dns-egress) so R7's DNS arm and R17 are measured
+# under the fence, then assert the kernel holds it before they run.
+python3 -I "$SW_NS" dns-egress --run "$ST" >"$T/dns-egress-r5.out" 2>&1
+stf=$(ns_status "$ST" 2>&1 | tail -n 1)
+fp=0; nft list table inet swarnam_dns >/dev/null 2>&1 && fp=1
+ok=0; [ "$fp" = 1 ] && [ "$(tok "$stf" dns_fence)" = ok ] && ok=1
+arm R5 pass "DNS fence re-raised after restore: inet swarnam_dns present, status dns_fence=ok" $ok "table=$fp status=$(tok "$stf" dns_fence) $(grep -ao 'verdict=[A-Z]*' "$T/dns-egress-r5.out" | tail -n 1)"
 
 # ---- R7: input chain ----------------------------------------------------
 x=$(res "$(xp tcp "$HOSTADDR" 47000 1)"); a=$(res "$(ap tcp "$HOSTADDR" 47000 1)")
