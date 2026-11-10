@@ -51,6 +51,7 @@ for f in sw-guard sw-guard-gen.py swcommon.py swhost.py swwindow.py sw-ns.py sw-
 done
 [ -n "${SW_GUARD:-}" ] && cp "$SW_GUARD" "$G/sw-guard"        # a mutated copy under test
 [ -n "${SW_WINDOW:-}" ] && cp "$SW_WINDOW" "$G/swwindow.py"
+[ -n "${SW_NS:-}" ] && cp "$SW_NS" "$G/sw-ns.py"                # s4e4 FBA-10 mutants
 cp "$SRC/../roe-lint.py" "$T/roe-lint.py" 2>/dev/null
 ARMS=0; BAD=0
 arm() { ARMS=$((ARMS+1))
@@ -238,6 +239,8 @@ table netdev sw_p_swarnam
 delete table netdev sw_p_swarnam
 table inet sw_guard
 delete table inet sw_guard
+table inet swarnam_dns
+delete table inet swarnam_dns
 table netdev sw_p_swexec {
   set comp4 { type ipv4_addr; flags interval; elements = { 192.0.2.0/24, 198.51.100.0/24 } }
   set allow4 { type ipv4_addr; flags interval; elements = { 192.0.2.10/32, 192.0.2.11/32 } }
@@ -252,6 +255,9 @@ table inet sw_guard {
   set allow4 { type ipv4_addr; flags interval; elements = { 192.0.2.10/32, 192.0.2.11/32 } }
   set infra4_swexec { type ipv4_addr . inet_proto . inet_service; elements = { 192.0.2.30 . tcp . 22 } }
 }
+table inet swarnam_dns {
+  set exec_comp_dns4 { type ipv4_addr; elements = { 192.0.2.53, 198.51.100.53 } }
+}
 table inet someone_else {
   set allow4 { type ipv4_addr; flags interval; elements = { 203.0.113.9/32 } }
   set infra4 { type ipv4_addr . inet_proto . inet_service; elements = { 203.0.113.9 . tcp . 22 } }
@@ -260,7 +266,9 @@ NFT
 }
 # the generator's shape above: sw_p_swexec (competition allow, infra) holds
 # allow4 and infra4; sw_p_swarnam (the agent, competition none) holds neither;
-# sw_guard holds allow4 and infra4_swexec. Anything else is a FL-1 mismatch.
+# sw_guard holds allow4 and infra4_swexec; inet swarnam_dns holds exec's
+# DNS competition-resolver set exec_comp_dns4 (s4e4 FBA-10, as sw-ns loads
+# it). Anything else is a FL-1 mismatch.
 # a request whose shell daemonizes a setsid grandchild that keeps a heartbeat
 spawn_req() { # cgroup marker
   in_cg "$1" setsid bash -c "( setsid bash -c 'while :; do date +%s%N > $2; sleep 0.1; done' & ) ; sleep 1000" >/dev/null 2>&1 &
@@ -277,6 +285,8 @@ sleep 0.8
 arm close.fixture_grandchildren_alive "1 1 1" "$(alive_hb "$T/hbA") $(alive_hb "$T/hbB") $(alive_hb "$T/hbO")"
 # FM1: nothing the close could read is there: no site.yaml, no profile, no gen
 arm close.inputs_absent "0 0 0" "$(ls "$PX/etc/swarnam/site.yaml" 2>/dev/null | wc -l) $(ls "$PX/run/swarnam/gen" 2>/dev/null | wc -l) $(ls "$PX/run/swarnam/gen/profile.yaml" 2>/dev/null | wc -l)"
+# FBA-10: the reading the close must change (exec's DNS set filled before it)
+arm close.dns_fixture_filled 2 "$(nelem inet swarnam_dns exec_comp_dns4)"
 out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer); rc=$?
 echo "  $out"
 arm close.rc_zero_without_inputs 0 "$rc"
@@ -291,6 +301,10 @@ arm close.slice_kill_reaches_setsid_grandchildren "0 0" "$(alive_hb "$T/hbA") $(
 arm close.process_outside_slice_survives 1 "$(alive_hb "$T/hbO")"
 # D1-A capability arm: a CONFIRMED close keeps exec's link up (design 3.4)
 arm close.precise_exec_link_kept_up "1 precise 0 0/0 1" "$(linkup sw-ex0) $(tok "$out" close) $(tok "$out" sets_mismatch) $(tok "$out" veths_down) $(tok "$out" veths_kept)"
+# s4e4 FBA-10: a PRECISE close (exec's link held up) also flushes exec's DNS
+# competition-resolver set, the only other path exec has to comp4 (its
+# unbound runs in the host netns): 2 -> 0, close still precise, sw-ex0 up
+arm close.dns_comp_flushed_precise "0 1 1 0 precise 1" "$(nelem inet swarnam_dns exec_comp_dns4) $(tok "$out" dns_sets) $(tok "$out" dns_flushed) $(tok "$out" dns_left) $(tok "$out" close) $(linkup sw-ex0)"
 arm close.agent_link_untouched 1 "$(linkup sw-ag0)"
 arm close.token_closed_with_rc "CLOSED 0 timer False" "$(python3 -c 'import json,sys;t=json.load(open(sys.argv[1]));print(t["state"],t["close"]["rc"],t["close"]["by"],t["close"]["coarse"])' "$PX/run/swarnam/window.json")"
 # D1-A: a confirmed close HOLDS exec's link up, so one after a coarse close
@@ -321,6 +335,27 @@ nft delete table netdev sw_p_old
 setup_net; nft delete set inet sw_guard infra4_swexec
 out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer); rc=$?
 arm close_mismatch_missing.doubt_downs_exec "1 1 coarse 0" "$(( $(tok "$out" rc) & 1 )) $(tok "$out" sets_mismatch) $(tok "$out" close) $(linkup sw-ex0)"
+# FBA-10 doubt: exec's DNS set missing (the code expects it). Changed from
+# the precise arm: sets_mismatch 0 -> 1, precise -> coarse, sw-ex0 1 -> 0
+setup_net; nft delete set inet swarnam_dns exec_comp_dns4
+out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer); rc=$?
+echo "  $out"
+arm close_dns_missing.doubt_downs_exec "1 1 0 coarse 0" "$(( $(tok "$out" rc) & 1 )) $(tok "$out" sets_mismatch) $(tok "$out" dns_sets) $(tok "$out" close) $(linkup sw-ex0)"
+# FBA-10 mutant: a build whose close skips the DNS flush. The leftover check
+# re-reads the kernel, so the close still SEES it: FAIL, rc bit 1, coarse
+# (sw-ex0 downed). Changed from the precise arm: 0 -> 2 left, precise -> coarse
+setup_net
+python3 - "$G/sw-guard" "$G/sw-guard.nodnsflush" <<'PY3'
+import sys
+s = open(sys.argv[1]).read()
+a = "        if run([\"nft\", \"flush\", \"set\", fam, table, name], check=False).returncode == 0:\n            dflushed += 1\n"
+assert s.count(a) == 1
+open(sys.argv[2], "w").write(s.replace(a, "        if False:\n            dflushed += 1\n"))
+PY3
+arm close_nodnsflush.mutation_applied 1 "$(grep -c '^        if False:$' "$G/sw-guard.nodnsflush")"
+out=$(python3 -I "$G/sw-guard.nodnsflush" window-close "${GO[@]}" --by timer); rc=$?
+echo "  $out"
+arm close_nodnsflush.leftover_seen "2 FAIL 2 1 coarse 0" "$(nelem inet swarnam_dns exec_comp_dns4) $(tok "$out" verdict) $(tok "$out" dns_left) $(( $(tok "$out" rc) & 1 )) $(tok "$out" close) $(linkup sw-ex0)"
 # FM1 failing arm: a test build of window-close that REGENERATES (re-reads
 # site.yaml and the profile, as "just re-run apply with an empty allow set"
 # would) instead of flushing. With the inputs gone it cannot close, and the
@@ -444,6 +479,30 @@ arm("apply.past_end_close_precise_exec_up", "False 1", "%s %d" % (
 subprocess.run(["ip", "link", "set", "sw-ex0", "down"], check=True)
 arm("apply.absent_after_close_exec_link_back", "0 ABSENT 1", "%d %s %d" % (
     int(M.link_up("sw-ex0")), M.window_apply(c, None)[1], int(M.link_up("sw-ex0"))))
+# s4e4 FBA-10: exec's DNS competition-resolver set is refilled by apply (and
+# extend, below) only after an OPEN or ABSENT token is written; sw-ns, run
+# by anything else (sw-ns.service reload's dns-up, zone add, dns-egress),
+# fills it only while swwindow says not expired. REAL sw-ns, real nft.
+stp = os.path.join(c.P.run, "state.json")
+open(stp, "w").write(json.dumps({"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2301},
+    "exec": {"uid": 2302, "gid": 2302}}, "upstreams": ["203.0.113.1"],
+    "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"]}}}))
+def dns_n():
+    return sum(n for _f, _t, _s, n in M.dns_comp_sets())
+def ns_egress():
+    r = subprocess.run([sys.executable, "-I", os.path.join(G, "sw-ns.py"), "dns-egress", "--run", c.P.run],
+                       capture_output=True, text=True)
+    return tok((r.stdout.strip().splitlines() or [""])[-1], "dns_comp_fill")
+M.window_apply(c, (now - 7200, now - 60))                 # expired: closes, the set flushed
+n0 = dns_n()
+line, st_ = M.window_apply(c, (now - 60, now + 3600))      # re-apply OPEN after the close
+arm("fba10.reapply_open_refills", "0 2 2 OPEN", "%d %s %d %s" % (n0, tok(line, "dns_refill"), dns_n(), st_))
+M.window_close(c, "operator")
+arm("fba10.ns_reload_after_close_stays_empty", "closed 0", "%s %d" % (ns_egress(), dns_n()))
+os.unlink(c.P.window_token)                               # a missing token is expired (fail closed)
+arm("fba10.ns_missing_token_not_filled", "closed 0", "%s %d" % (ns_egress(), dns_n()))
+line, st_ = M.window_apply(c, None)                       # ABSENT: no window, competition DNS back
+arm("fba10.absent_refills", "2 2 ABSENT", "%s %d %s" % (tok(line, "dns_refill"), dns_n(), st_))
 # window-extend: one source of truth (site.yaml), operator-typed confirmation
 site = os.path.join(c.P.etc, "site.yaml")
 def write_site(end):
@@ -494,6 +553,13 @@ t = W.read_token(c.P.run)
 arm("extend.token_reopened", "OPEN %s" % new_end, "%s %s" % (t["state"], t["end_wall"]))
 arm("extend.extend_block_for_runner", "operator %s" % new_end, "%s %s" % (t["extend"]["by"], t["extend"]["new_end"]))
 arm("extend.allow4_refilled_links_up", "1 1", "%d %d" % (sum(n for _f, _t, n in M.allow4_sets()), int(M.link_up("sw-ex0"))))
+# FBA-10: extend refills exec's DNS set too (emptied here as a close leaves it)
+subprocess.run(["nft", "flush", "set", "inet", "swarnam_dns", "exec_comp_dns4"], check=True)
+n0 = dns_n()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    ext(new_end)
+arm("fba10.extend_refills", "0 2 2", "%d %s %d" % (n0, tok(buf.getvalue().strip().splitlines()[-1], "dns_refill"), dns_n()))
 # Shielding FBA-1, arm A: a REFUSED apply re-ran the generator and left a
 # WIDER ruleset.nft; extend loads only the copy the last SUCCESSFUL apply
 # recorded, so the kernel holds the applied scope
@@ -720,6 +786,10 @@ arm("verify.facts_split", "0 0 1 1 0", "%d %d %d %d %d" % (wf["allow4_elements"]
 subprocess.run(["nft", "add", "element", "netdev", "sw_p_swexec", "infra4", "{ 192.0.2.30 . tcp . 22 }"], check=True)
 arm("verify.infra4_left_fails", "FAIL infra4_left", graded("infra"))
 subprocess.run(["nft", "flush", "set", "netdev", "sw_p_swexec", "infra4"], check=True)
+# s4e4 FBA-10: a close that left exec's DNS set filled must FAIL (dns_left)
+subprocess.run(["nft", "add", "element", "inet", "swarnam_dns", "exec_comp_dns4", "{ 192.0.2.53 }"], check=True)
+arm("verify.dns_left_fails", "FAIL dns_left", graded("dns"))
+subprocess.run(["nft", "flush", "set", "inet", "swarnam_dns", "exec_comp_dns4"], check=True)
 # capability: a confirmed close whose exec link is down FAILs as exec_link_down
 subprocess.run(["ip", "link", "set", "sw-ex0", "down"], check=True)
 arm("verify.precise_close_exec_down_fails", "FAIL exec_link_down", graded("down"))
@@ -836,7 +906,7 @@ PY
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=139
+PINNED_ARMS=150
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1

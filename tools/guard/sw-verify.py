@@ -138,7 +138,8 @@ ROWS = [
     # expired, the token is not CLOSED: the timer did not fire) | allow4_left
     # (closed, the KERNEL still holds allow4 elements) | infra4_left (closed,
     # the kernel still holds infra4 elements: an infra pivot is still open,
-    # D1-A) | links_up (closed, a competition-reaching link is still up that
+    # D1-A) | dns_left (closed, exec's DNS competition-resolver set still
+    # holds elements: FBA-10) | links_up (closed, a competition-reaching link is still up that
     # this close should have downed: any non-precise link, or exec's after a
     # COARSE close) | exec_link_down (closed PRECISE, i.e. confirmed, yet
     # exec's link is down: the capability D1-A keeps, design 3.4) | leash_<world_writable|
@@ -281,7 +282,7 @@ PINNED_PRESENCE = {
 }
 # The arm counts, likewise pinned (GF-4): a count rendered with no comparand
 # is a number a reader cannot check. Each is rendered as actual/expected.
-PINNED_COUNTS = {"fail_rows": 32, "fail_variants": 86, "degraded_rows": 24, "value_arms": 69}  # s4e4 D1-A: +0 +6 +0 +4; s4e3 window: +2 +6 +2 +6; s4e3 window r2 (FBA-3, FBA-4): +0 +6 +0 +4; s4e3 tracer join: +5 +17 +6 +10; detection-review F2 F3 F5 F6 F7: +2 +7 -1 +4; detection-review F1 F4 F8: +0 +25 +1 +2
+PINNED_COUNTS = {"fail_rows": 32, "fail_variants": 87, "degraded_rows": 24, "value_arms": 70}  # s4e4 FBA-10: +0 +1 +0 +1; s4e4 D1-A: +0 +6 +0 +4; s4e3 window: +2 +6 +2 +6; s4e3 window r2 (FBA-3, FBA-4): +0 +6 +0 +4; s4e3 tracer join: +5 +17 +6 +10; detection-review F2 F3 F5 F6 F7: +2 +7 -1 +4; detection-review F1 F4 F8: +0 +25 +1 +2
 
 
 def check_pinned(fail_rows, variants, drows, varms):
@@ -1705,6 +1706,11 @@ def grade(a):
         # old rule: every competition link down.
         elif wclosed and int(wf.get("infra4_elements") or 0) > 0:
             v["window"] = "infra4_left"
+        # s4e4 FBA-10: exec's DNS competition-resolver set left filled after
+        # a close (exec's unbound is in the host netns, so with exec's link up
+        # it would still query competition resolvers)
+        elif wclosed and int(wf.get("dns_comp_elements") or 0) > 0:
+            v["window"] = "dns_left"
         elif wclosed and "precise_links_up" not in wf and int(wf.get("comp_links_up") or 0) > 0:
             v["window"] = "links_up"
         elif wclosed and "precise_links_up" in wf and (
@@ -2178,7 +2184,7 @@ def build_clean(root, sink):
         # leash files its predicate opened (FBA-3) and PID 1's timer (FBA-4)
         "window": {"token": _win_token(), "state": "OPEN", "expired": False, "arms": [],
                    "disagree": False, "allow4_elements": 4, "comp_links_up": 1,
-                   "infra4_elements": 1, "precise_links": 1, "precise_links_up": 1,
+                   "infra4_elements": 1, "dns_comp_elements": 1, "precise_links": 1, "precise_links_up": 1,
                    "coarse_links_up": 0,
                    "perm": _win_perm(fx), "links_unmapped": 0,
                    "timer": {"source": "systemd", "active": "active",
@@ -2219,7 +2225,7 @@ def _win_token(state="OPEN", close=None):
 
 
 def _win_close(rc=0, allow4=0, links=0, record=True, infra4=0, coarse=False, exec_up=None,
-               discovery=None):
+               discovery=None, dns=0):
     """The window closed: token CLOSED with its close block, the request
     processes gone (the kill worked), and the runner's window_close record.
     D1-A: by default a PRECISE (confirmed) close: allow4 and infra4 empty,
@@ -2233,10 +2239,10 @@ def _win_close(rc=0, allow4=0, links=0, record=True, infra4=0, coarse=False, exe
             discovery = "fallback" if coarse else "code"
         blk = {"id": "c1", "by": "timer", "ts": WIN_END, "rc": rc, "killed": 1,
                "allow4_flushed": 2, "veths_down": 1 if coarse else 0, "boot_ns": WIN_CLOSE_BOOT_NS,
-               "coarse": coarse, "infra4_flushed": 2, "discovery": discovery}
+               "coarse": coarse, "infra4_flushed": 2, "discovery": discovery, "dns_flushed": 1}
         fx.facts["window"].update(token=_win_token("CLOSED", blk), state="CLOSED", expired=True,
                                   arms=["closed", "wall"], allow4_elements=allow4,
-                                  infra4_elements=infra4, comp_links_up=links + up,
+                                  infra4_elements=infra4, dns_comp_elements=dns, comp_links_up=links + up,
                                   precise_links=1, precise_links_up=up, coarse_links_up=links)
         inv = fx.facts["invariant"]
         inv["procs"] = [p for p in inv["procs"]
@@ -2715,6 +2721,8 @@ FAIL_ROW_VARIANTS = {
     "window:links_up": _win_close(links=1),              # closed, a competition link up
     # D1-A: an infra set left filled (an infra pivot open with exec's link up)
     "window:infra4_left": _win_close(infra4=2),
+    # s4e4 FBA-10: exec's DNS competition-resolver set refilled after a close
+    "window:dns_left": _win_close(dns=2),
     # D1-A: a COARSE (doubted) close that left exec's link up
     "window:coarse_close_exec_up": _win_close(coarse=True, exec_up=1),
     # D1-A capability: a PRECISE (confirmed) close that downed exec anyway
@@ -3515,6 +3523,8 @@ def _value_arms(sink):
         # D1-A, named: each failing cause reads as itself
         ("window_infra4_left_named", _win_close(infra4=1), {},
          lambda r: r[0] == FAIL and r[1]["window"] == "infra4_left"),
+        ("window_dns_left_named", _win_close(dns=1), {},
+         lambda r: r[0] == FAIL and r[1]["window"] == "dns_left"),
         ("window_precise_exec_down_named", _win_close(exec_up=0), {},
          lambda r: r[0] == FAIL and r[1]["window"] == "exec_link_down"),
         ("window_coarse_exec_up_named", _win_close(coarse=True, exec_up=1), {},

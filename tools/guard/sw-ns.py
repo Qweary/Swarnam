@@ -1617,39 +1617,75 @@ def _proc_start_time(pid):
 
 
 DNS_EGRESS_TABLE = "swarnam_dns"
+# s4e4 FBA-10: the exec instance's competition-resolver allowance is THIS
+# named set, never an anonymous literal, so `sw-guard window-close` can cut it
+# with a kernel-only flush (FM1: no file input) while exec's link stays up
+# (D1-A precise close), and count what is left. sw-guard expects it by these
+# two names (expected_close_sets): a missing set is doubt, so the close goes
+# coarse.
+DNS_COMP_SET = "exec_comp_dns4"
 
 
-def dns_egress_ruleset(acct, links, upstreams, zones):
+def dns_comp_fill(run):
+    """(fill, why): whether the exec instance's competition-resolver set may
+    hold elements now (s4e4 FBA-10). Filled only while swwindow's ONE
+    predicate says the window is not expired (ABSENT, or OPEN before its
+    end). A missing or unparseable token is expired there (fail closed), and
+    so is a predicate that cannot be evaluated at all: every path that loads
+    this table (dns-up at boot or on sw-ns.service reload, dns-zone-add,
+    dns-egress) therefore leaves the set EMPTY after a close, and only
+    `sw-guard apply` / `window-extend`, after minting an open token, refill it."""
+    try:
+        here = os.path.dirname(os.path.realpath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import swwindow as W
+        ev = W.evaluate(W.read_token(run), run, persist=False)
+    except Exception:  # noqa: BLE001 -- no predicate, no fill (fail closed)
+        return False, "unknown"
+    return (not ev["expired"]), ("open" if not ev["expired"] else "closed")
+
+
+def dns_egress_ruleset(acct, links, upstreams, zones, fill=True):
     """AF12 actuator, structural: a host-netns output chain keyed on each
     instance's OWN uid. Agent instance: only the declared upstreams on port
     53 and its own client link. Exec instance: the same plus the competition
-    zone resolvers. Anything else that uid sends is dropped, so a mutated or
-    compromised config cannot make the agent instance query a competition
-    resolver. Default drop per uid; no name or address deny list."""
+    zone resolvers, which it reaches ONLY through the named set
+    DNS_COMP_SET (FBA-10; filled when `fill`, declared empty otherwise).
+    Anything else that uid sends is dropped, so a mutated or compromised
+    config cannot make the agent instance query a competition resolver.
+    Default drop per uid; no name or address deny list."""
     comp = sorted({x for v in zones.values() for x in v})
     ups = sorted(set(upstreams))
     rules = []
-    for kind, extra in (("agent", []), ("exec", comp)):
+    for kind in ("agent", "exec"):
         uid = acct[kind]["uid"]
-        dst = ", ".join(ups + [x for x in extra if x not in ups])
         link = AGENT["link"] if kind == "agent" else PRINCIPALS["swexec"]["link"]
-        rules += [f"\t\tmeta skuid {uid} ip daddr {{ {dst} }} meta l4proto {{ udp, tcp }} th dport 53 accept",
-                  f"\t\tmeta skuid {uid} ip daddr {link} accept",
+        rules += [f"\t\tmeta skuid {uid} ip daddr {{ {', '.join(ups)} }} meta l4proto {{ udp, tcp }} th dport 53 accept"]
+        if kind == "exec":
+            rules += [f"\t\tmeta skuid {uid} ip daddr @{DNS_COMP_SET} meta l4proto {{ udp, tcp }} th dport 53 accept"]
+        rules += [f"\t\tmeta skuid {uid} ip daddr {link} accept",
                   f"\t\tmeta skuid {uid} oifname \"lo\" accept",
                   f"\t\tmeta skuid {uid} counter drop"]
+    elems = f"\t\telements = {{ {', '.join(comp)} }}\n" if fill and comp else ""
     return (f"table inet {DNS_EGRESS_TABLE}\ndelete table inet {DNS_EGRESS_TABLE}\n"
-            f"table inet {DNS_EGRESS_TABLE} {{\n\tchain out {{\n"
+            f"table inet {DNS_EGRESS_TABLE} {{\n\tset {DNS_COMP_SET} {{\n\t\ttype ipv4_addr\n{elems}\t}}\n"
+            "\tchain out {\n"
             "\t\ttype filter hook output priority 0; policy accept;\n"
             "\t\tmeta nfproto ipv6 meta skuid { " + ", ".join(str(acct[k]["uid"]) for k in ("agent", "exec"))
             + " } drop\n" + "\n".join(rules) + "\n\t}\n}\n")
 
 
-def apply_dns_egress(st):
+def apply_dns_egress(st, run):
+    """Load the egress fence; the competition-resolver set is filled only
+    while the window allows (dns_comp_fill). Returns (elements, why)."""
     d = st["dns"]
-    text = dns_egress_ruleset(d["accounts"], st.get("links", {}), d["upstreams"], d["zones"])
+    fill, why = dns_comp_fill(run)
+    text = dns_egress_ruleset(d["accounts"], st.get("links", {}), d["upstreams"], d["zones"], fill)
     r = subprocess.run(["nft", "-f", "-"], input=text.encode(), capture_output=True)
     if r.returncode != 0:
         raise NsError("dns_egress_load:" + r.stderr.decode()[:160].replace("\n", " "))
+    return (len({x for v in d["zones"].values() for x in v}) if fill else 0), why
 
 
 def dns_accounts(a):
@@ -1738,7 +1774,7 @@ def cmd_dns_up(a):
                  "agent_refuse": agent_refuse}
     pids = st.setdefault("dns_pids", {})
     try:
-        apply_dns_egress(st)          # egress fence first, then the instances
+        ncomp, cfill = apply_dns_egress(st, a.run)   # egress fence first, then the instances
         ag = links["agent"]
         conf = unbound_conf("agent", ag["host_addr"], AGENT["link"], upstreams, {}, dns_dir(a.run, "agent"), None,
                             agent_refuse)
@@ -1759,7 +1795,7 @@ def cmd_dns_up(a):
     print(f"SW-NS dns-up verdict={'PASS' if allowlist else 'DEGRADED'} agent_pid={pids['agent']['pid']} "
           f"exec_pid={pids['exec']['pid']} zones={len(zones)} agent_refused_zones={len(agent_refuse)} agent_competition_resolvers=0 "
           f"dns_qtype_allowlist={'LIVE' if allowlist else 'ABSENT'} dns_uids={acct['agent']['uid']},{acct['exec']['uid']} "
-          f"dns_egress=fenced")
+          f"dns_egress=fenced {DNS_COMP_SET}={ncomp} dns_comp_fill={cfill}")
 
 
 def cmd_dns_zone_add(a):
@@ -1780,7 +1816,8 @@ def cmd_dns_zone_add(a):
         json.dump(sorted(zones), f)
     with open(os.path.join(d, "unbound.conf"), "w") as f:
         f.write(conf)
-    apply_dns_egress(st)
+    st["dns"]["zones"] = zones
+    ncomp, cfill = apply_dns_egress(st, a.run)
     os.chown(os.path.join(d, "unbound.conf"), st["dns"]["accounts"]["exec"]["uid"], st["dns"]["accounts"]["exec"]["gid"])
     os.chown(os.path.join(d, "zones.json"), st["dns"]["accounts"]["exec"]["uid"], st["dns"]["accounts"]["exec"]["gid"])
     ex_inst = st["dns_pids"]["exec"]
@@ -1788,7 +1825,8 @@ def cmd_dns_zone_add(a):
         os.kill(ex_inst["pid"], signal.SIGHUP)
     st["dns"]["zones"] = zones
     save_state(a.run, st)
-    print(f"SW-NS dns-zone-add verdict=PASS zones={len(zones)} reloaded=exec")
+    print(f"SW-NS dns-zone-add verdict=PASS zones={len(zones)} reloaded=exec {DNS_COMP_SET}={ncomp} "
+          f"dns_comp_fill={cfill}")
 
 
 def _alive(inst):
@@ -1845,8 +1883,15 @@ def _dns_stop_all(st, knobs):
 
 def cmd_dns_egress(a):
     st = load_state(a.run)
-    apply_dns_egress(st)
-    print(f"SW-NS dns-egress verdict=PASS table=inet {DNS_EGRESS_TABLE}")
+    if not st.get("dns"):
+        # no DNS instances recorded: nothing to fence or refill (sw-guard's
+        # refill after apply/extend says so; the close then reads the set as
+        # missing, which is doubt: coarse)
+        print(f"SW-NS dns-egress verdict=SKIP reason=dns_not_up table=inet {DNS_EGRESS_TABLE}")
+        return 0
+    ncomp, cfill = apply_dns_egress(st, a.run)
+    print(f"SW-NS dns-egress verdict=PASS table=inet {DNS_EGRESS_TABLE} {DNS_COMP_SET}={ncomp} "
+          f"dns_comp_fill={cfill}")
 
 
 def cmd_dns_down(a):

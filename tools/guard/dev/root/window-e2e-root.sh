@@ -33,9 +33,17 @@
 # removed (rc bit 2: the precise close cannot be confirmed): the close is
 # COARSE, downs exec's link, still empties allow4 and infra4, and the unit
 # fails (rc non-zero), with `close=coarse` in the journal.
+# s4e4 FBA-10, a LIVE query path: the scratch namespace also holds sw-ns's OWN
+# DNS egress fence (dns_egress_ruleset, imported from sw-ns.py, loaded with
+# its competition-resolver set filled) and a veth to a second scratch
+# namespace answering UDP on 192.0.2.53:53 (inside comp4). A probe sent as
+# the fence's exec uid gets an answer before the close and none after a
+# PRECISE close (exec's link still up), because the close flushed
+# exec_comp_dns4; the same probe as the agent uid never gets one (the fence
+# is live). Phase 2 (the close cannot run) still gets an answer.
 #
 # One line per arm, then: SW-WINDOW-E2E verdict=PASS|FAIL arms=<n> mismatches=<n>
-# (PASS: SW-WINDOW-E2E verdict=PASS arms=22)
+# (PASS: SW-WINDOW-E2E verdict=PASS arms=26)
 set -u
 [ "$(id -u)" = 0 ] || { echo "SW-WINDOW-E2E verdict=FAIL reason=not_root (sudo $0)"; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -49,11 +57,13 @@ if [ -e /etc/systemd/system/sw-window.service ] || [ -e /etc/systemd/system/sw-w
    || [ -e /sys/fs/cgroup/system.slice/sw-runner.service ]; then
   echo "SW-WINDOW-E2E verdict=FAIL reason=installed_or_live (sw-window units installed, or a runner cgroup exists)"; exit 1
 fi
-EXPECT_ARMS=22
+EXPECT_ARMS=26
 ARMS=0; BAD=0
 arm() { ARMS=$((ARMS+1))
   if [ "$2" = "$3" ]; then echo "ARM $1 want=$2 got=$3 ok"; else echo "ARM $1 want=$2 got=$3 MISMATCH"; BAD=$((BAD+1)); fi; }
 NS=swwin-e2e-$$
+RNS=swwin-e2e-res-$$          # FBA-10: the scratch competition resolver
+XU=64902; AU=64901            # the DNS fence's exec and agent uids (no account needed)
 W=$(mktemp -d /run/sw-window-e2e.XXXXXX)
 RS=$W/run-swarnam; mkdir -p "$RS"; chmod 755 "$RS"
 U=/run/systemd/system
@@ -70,6 +80,7 @@ cleanup() {
     sleep 0.2; rmdir "$d" 2>/dev/null
   done
   ip netns del "$NS" 2>/dev/null
+  ip netns del "$RNS" 2>/dev/null
   rm -rf "$W"
 }
 trap cleanup EXIT
@@ -126,7 +137,32 @@ table inet sw_guard {
     }
 }
 NFT
+  # FBA-10: sw-ns's own DNS egress fence, competition-resolver set filled
+  python3 -I - "$SRC" "$XU" "$AU" <<'PY' | ip netns exec "$NS" nft -f -
+import sys, importlib.machinery, importlib.util
+ld = importlib.machinery.SourceFileLoader("swns", sys.argv[1] + "/sw-ns.py")
+N = importlib.util.module_from_spec(importlib.util.spec_from_loader("swns", ld)); ld.exec_module(N)
+acct = {"exec": {"uid": int(sys.argv[2])}, "agent": {"uid": int(sys.argv[3])}}
+sys.stdout.write(N.dns_egress_ruleset(acct, {}, ["203.0.113.1"], {"corp.example.": ["192.0.2.53"]}, True))
+PY
 }
+resolver_up() { # once: a second scratch netns answering UDP on 192.0.2.53:53
+  ip netns add "$RNS"
+  ip -n "$NS" link add swdnsa type veth peer name swdnsb netns "$RNS"
+  ip -n "$NS" addr add 192.0.2.254/24 dev swdnsa; ip -n "$NS" link set swdnsa up
+  ip -n "$RNS" addr add 192.0.2.53/24 dev swdnsb; ip -n "$RNS" link set swdnsb up; ip -n "$RNS" link set lo up
+  ip netns exec "$RNS" python3 -I -c 'import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("192.0.2.53", 53))
+while True:
+    d, a = s.recvfrom(512); s.sendto(d, a)' & SLEEPERS+=("$!"); sleep 0.5
+}
+dnsprobe() { # <uid>: 1 when a UDP query to 192.0.2.53:53 sent as that uid is answered
+  ip netns exec "$NS" setpriv --reuid="$1" --regid="$1" --clear-groups python3 -I -c 'import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1.5)
+try:
+    s.sendto(b"probe", ("192.0.2.53", 53)); print(int(s.recv(512) == b"probe"))
+except OSError:
+    print(0)' 2>/dev/null || echo err; }
 nelem() { ip netns exec "$NS" nft -j list set "$1" "$2" "$3" 2>/dev/null | python3 -c 'import json,sys
 d=json.load(sys.stdin)["nftables"]; print(sum(len(x["set"].get("elem",[]) or []) for x in d if "set" in x))' 2>/dev/null || echo err; }
 linkup() { ip -n "$NS" -j link show dev "$1" | python3 -c 'import json,sys; print(int("UP" in json.load(sys.stdin)[0]["flags"]))' 2>/dev/null || echo err; }
@@ -173,7 +209,9 @@ wait_fired() { # <CLOCK_MONOTONIC us taken before arming>: until the unit STARTE
 }
 
 echo "== phase 1: the shipped timer fires the shipped close, end to end"
-setup_ns; sleepers; install_units
+setup_ns; resolver_up; sleepers; install_units
+# FBA-10: the reading the close must change (exec reaches the resolver now)
+arm e2e.dns_probe_before_close_exec_agent "1 1 0" "$(nelem inet swarnam_dns exec_comp_dns4) $(dnsprobe "$XU") $(dnsprobe "$AU")"
 M0=$(mono_us); T0=$(date +%s); END=$((T0 + 6))
 out=$(arm_via_sw_guard "$END"); echo "$out" | sed 's/^/  /'
 arm e2e.timer_armed_by_apply_writer armed "$(sed -n 's/^TIMER //p' <<<"$out")"
@@ -189,6 +227,8 @@ arm e2e.infra4_empty_both_tables "0 0" "$(nelem netdev sw_p_swexec infra4) $(nel
 # D1-A: a confirmed close keeps exec's link up (its internet, design 3.4)
 arm e2e.precise_exec_link_kept_agent_up "1 1 1" "$(linkup sw-ex0) $(linkup sw-ag0) $(grep -c 'close=precise' <<<"$J")"
 arm e2e.request_killed_outside_alive "0 1" "$(alive "$IN") $(alive "$OUTP")"
+# FBA-10: exec's link is still UP (precise), yet its DNS path to comp4 is cut
+arm e2e.dns_comp_flushed_probe_cut "0 0 1" "$(nelem inet swarnam_dns exec_comp_dns4) $(dnsprobe "$XU") $(linkup sw-ex0)"
 arm e2e.token_closed_by_timer_rc0 "CLOSED timer 0 False" "$(python3 -c 'import json,sys;t=json.load(open(sys.argv[1]));print(t["state"],t["close"]["by"],t["close"]["rc"],t["close"]["coarse"])' "$RS/window.json" 2>/dev/null || echo none)"
 arm e2e.host_run_swarnam_untouched 0 "$( [ -e /run/swarnam/window.json ] && [ /run/swarnam/window.json -nt "$W" ] && echo 1 || echo 0)"
 
@@ -206,6 +246,7 @@ arm e2e_fail.no_pass_line 0 "$(grep -c 'SW-GUARD window-close verdict=PASS' <<<"
 arm e2e_fail.allow4_still_full "2 1" "$(nelem netdev sw_p_swexec allow4) $(nelem inet sw_guard allow4)"
 arm e2e_fail.infra4_still_full "1 1" "$(nelem netdev sw_p_swexec infra4) $(nelem inet sw_guard infra4_swexec)"
 arm e2e_fail.exec_link_still_up_request_alive "1 1" "$(linkup sw-ex0) $(alive "$IN")"
+arm e2e_fail.dns_still_open "1 1" "$(nelem inet swarnam_dns exec_comp_dns4) $(dnsprobe "$XU")"
 
 echo "== phase 3 (D1-A doubt): exec's blackhole rule missing, so the close is coarse"
 systemctl stop sw-window.timer sw-window.service >/dev/null 2>&1
@@ -216,6 +257,7 @@ out=$(arm_via_sw_guard "$END3"); echo "$out" | sed 's/^/  /'
 wait_fired "$M2"
 J3=$(journalctl -u sw-window.service --since "@$T2" -o cat 2>/dev/null); echo "$J3" | sed 's/^/  journal: /'
 arm e2e_doubt.close_line_coarse_fail 1 "$(grep -c 'SW-GUARD window-close verdict=FAIL by=timer.* close=coarse' <<<"$J3")"
+arm e2e_doubt.dns_flushed_on_coarse_too 0 "$(nelem inet swarnam_dns exec_comp_dns4)"
 arm e2e_doubt.unit_result exit-code "$(systemctl show sw-window.service -p Result --value)"
 arm e2e_doubt.sets_empty_exec_down_agent_up "0 0 0 1" "$(nelem netdev sw_p_swexec allow4) $(nelem netdev sw_p_swexec infra4) $(linkup sw-ex0) $(linkup sw-ag0)"
 arm e2e_doubt.token_coarse_rc_bit2 "True 2" "$(python3 -c 'import json,sys;t=json.load(open(sys.argv[1]));print(t["close"]["coarse"],t["close"]["rc"]&2)' "$RS/window.json" 2>/dev/null || echo none)"

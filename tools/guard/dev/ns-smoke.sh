@@ -462,6 +462,14 @@ arm af5.reaper_seccomp 2 "$(xrun -- sh -c 'grep -c "^Seccomp:.*2\|^NoNewPrivs:.*
 
 echo "== DNS split (D3-A, F16, AF12, N13)"
 DNSCG=(--agent-dns-uid 2301 --exec-dns-uid 2302); [ $CGOK = 1 ] && { mkdir -p "$CG/dns"; DNSCG+=(--cgroup "$CG/dns"); }
+# s4e4 FBA-10: sw-ns fills exec's competition-resolver set only while
+# swwindow's predicate says the window is not expired (a missing token is
+# expired). This harness runs no sw-guard apply, so it writes the token apply
+# writes for a site.yaml with no window (ABSENT).
+python3 -I - "$(dirname "$(realpath "$G")")" "$RUN" <<'PYTOK'
+import sys, json; sys.path.insert(0, sys.argv[1]); import swwindow as W
+json.dump(W.mint(sys.argv[2], None), open(W.token_path(sys.argv[2]), "w"))
+PYTOK
 DNSUP=$(python3 -I "$G" dns-up --run "$RUN" "${DNSARGS[@]}" "${DNSCG[@]}" 2>/dev/null | tail -1); echo "$DNSUP"
 QT=$(grep -o 'dns_qtype_allowlist=[A-Z]*' <<<"$DNSUP" | cut -d= -f2)
 sleep 1.5

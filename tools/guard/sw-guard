@@ -1462,10 +1462,39 @@ def infra4_left():
     return sum(n for _f, _t, _s, n in infra4_sets(_ours_fresh()))
 
 
+def dns_comp_names():
+    """("inet", table, set) of exec's competition-resolver allowance (s4e4
+    FBA-10), from sw-ns's CODE (DNS_EGRESS_TABLE, DNS_COMP_SET). The literal
+    fallback is for an upgrade caught half-way, which is doubt anyway."""
+    try:
+        ns = H.ns_module()
+        return ("inet", ns.DNS_EGRESS_TABLE, ns.DNS_COMP_SET)
+    except Exception:  # noqa: BLE001
+        return ("inet", "swarnam_dns", "exec_comp_dns4")
+
+
+def dns_comp_sets():
+    """[(family, table, set, n_elements)] for exec's competition-resolver set
+    as the KERNEL holds it (0 or 1 entries). Kernel only: no file input."""
+    fam, table, name = dns_comp_names()
+    _rc, items = _nft_json(["list", "ruleset"])
+    return [(fam, table, name, len(x["set"].get("elem", []) or [])) for x in items
+            if "set" in x and x["set"].get("family") == fam and x["set"].get("table") == table
+            and x["set"].get("name") == name]
+
+
+def dns_left():
+    """Elements left in exec's competition-resolver set, from a FRESH kernel
+    read (FBA-10; verify's `dns_comp_elements`)."""
+    return sum(n for _f, _t, _s, n in dns_comp_sets())
+
+
 def expected_close_sets():
     """What the generator's code says the kernel holds, from gen.PRINCIPALS
     (code, not a file; render_ruleset's own conditions): the "family table"
-    names declaring allow4, and the (family, table, set) infra sets. The
+    names declaring allow4, the (family, table, set) infra sets, and (s4e4
+    FBA-10) exec's DNS competition-resolver set, which sw-ns always loads
+    with its instances (so a missing one is doubt). The
     close compares what it FOUND with this (Shielding FL-1): a mismatch is rc
     bit 1, so a renamed or missing table can no longer read as a clean close,
     and (D1-A) the close falls back to downing exec's link."""
@@ -1478,7 +1507,7 @@ def expected_close_sets():
         if p.get("infra"):
             infra.add(("netdev", "sw_p_%s" % p["name"], "infra4"))
             infra.add(("inet", "sw_guard", "infra4_%s" % p["name"]))
-    return allow, infra
+    return allow, infra, {dns_comp_names()}
 
 
 def allow4_left():
@@ -1515,7 +1544,7 @@ def window_close_actions(c):
     """FM1: NO FILE INPUT. Already-loaded kernel sets, already-installed ip
     rules, the cgroup subtree, two links. No site.yaml, no profile, no
     /run/swarnam/gen, no generator, no state file. Returns (rc, facts).
-    rc bits: 1 an allow4 or infra4 flush failed or left elements, or the sets
+    rc bits: 1 an allow4, infra4 or exec DNS set flush failed or left elements, or the sets
     found differ from the ones the code expects (FL-1); 2 a blackhole rule is
     missing for a link that exists; 4 the request subtree could not be killed;
     8 a link could not be downed; 32 a principal or contract link could not be
@@ -1573,6 +1602,21 @@ def window_close_actions(c):
     if ileft:
         rc |= 1
     f.update(infra4_sets=len(isets), infra4_flushed=iflushed, infra4_left=ileft)
+    # 1d. (s4e4 FBA-10) flush exec's DNS competition-resolver set: exec's
+    #     unbound runs in the HOST netns, so with exec's link held up (a
+    #     precise close) this flush, not the link-down, is what stops its
+    #     forward and PTR queries reaching the competition resolvers
+    dsets = dns_comp_sets()
+    dflushed = 0
+    for fam, table, name, n in dsets:
+        if run(["nft", "flush", "set", fam, table, name], check=False).returncode == 0:
+            dflushed += 1
+        else:
+            rc |= 1
+    dleft = dns_left()
+    if dleft:
+        rc |= 1
+    f.update(dns_sets=len(dsets), dns_flushed=dflushed, dns_left=dleft)
     # 1c. FL-1: what was FOUND must be what the code EXPECTS, both ways; a
     #     difference is rc bit 1 (the close then downs exec's link, D1-A).
     #     No expectation under discovery=fallback, which is doubt already.
@@ -1580,7 +1624,8 @@ def window_close_actions(c):
     if expected is not None:
         found_a = {"%s %s" % (fam, t) for fam, t, _n in sets}
         found_i = {(fam, t, s_) for fam, t, s_, _n in isets}
-        mism = len(found_a ^ expected[0]) + len(found_i ^ expected[1])
+        found_d = {(fam, t, s_) for fam, t, s_, _n in dsets}
+        mism = len(found_a ^ expected[0]) + len(found_i ^ expected[1]) + len(found_d ^ expected[2])
         if mism:
             rc |= 1
     f["sets_mismatch"] = mism
@@ -1727,17 +1772,19 @@ def window_close(c, by, locked=False):
                     "veths_down": f["veths_down"], "boot_ns": W.boottime_ns(),
                     # D1-A: verify grades exec's link by this (precise: up; coarse: down)
                     "coarse": f["close"] != "precise", "discovery": f["discovery"],
-                    "infra4_flushed": f["infra4_flushed"]}
+                    "infra4_flushed": f["infra4_flushed"], "dns_flushed": f["dns_flushed"]}
     if not _write_token(c.P, tok):
         rc |= 16
         tok["close"]["rc"] = rc
     f["digest_recorded"] = _rerecord_digest(c, locked)
     line = ("SW-GUARD window-close verdict=%s by=%s allow4_sets=%d allow4_flushed=%d allow4_left=%d "
-            "infra4_sets=%d infra4_flushed=%d infra4_left=%d sets_mismatch=%d "
+            "infra4_sets=%d infra4_flushed=%d infra4_left=%d dns_sets=%d dns_flushed=%d dns_left=%d "
+            "sets_mismatch=%d "
             "blackhole=%d/%d killed=%d alive_after=%d veths_down=%d/%d veths_kept=%d close=%s "
             "links_unmapped=%d token=CLOSED digest_recorded=%d discovery=%s rc=%d"
             % ("PASS" if rc == 0 else "FAIL", by, f["allow4_sets"], f["allow4_flushed"],
                f["allow4_left"], f["infra4_sets"], f["infra4_flushed"], f["infra4_left"],
+               f["dns_sets"], f["dns_flushed"], f["dns_left"],
                f["sets_mismatch"], f["blackhole"], f["blackhole_want"], f["killed"], f["alive_after"],
                f["veths_down"], f["veths_want"], f["veths_kept"], f["close"], f["links_unmapped"],
                f["digest_recorded"], f["discovery"], rc))
@@ -1794,6 +1841,23 @@ def links_up(c):
     return n
 
 
+def dns_refill(c):
+    """s4e4 FBA-10: re-load sw-ns's DNS egress fence after an OPEN or ABSENT
+    token is written, so a re-apply or extend after a close gives exec its
+    competition resolvers back (sw-ns fills the set only while swwindow's
+    predicate says not expired, so this can never refill a closed window).
+    Returns the line's word: the element count, `skip` (no DNS instances
+    recorded) or `FAILED`."""
+    r = run(PY + [tool("sw-ns.py"), "dns-egress", "--run", c.P.run], check=False)
+    ll = last_line(r)
+    if r.returncode != 0 or " verdict=" not in " " + ll:
+        return "FAILED"
+    if verdict_of(ll) == "SKIP":
+        return "skip"
+    m = re.search(r" %s=(\d+)" % re.escape(dns_comp_names()[2]), " " + ll)
+    return m.group(1) if (m and verdict_of(ll) == "PASS") else "FAILED"
+
+
 def window_apply(c, decl, tok=None):
     """Inside apply's lock, after the ruleset load: mint the token (or take
     the one load_and_window minted), re-raise a link an earlier close downed,
@@ -1813,9 +1877,10 @@ def window_apply(c, decl, tok=None):
         if not _write_token(P, tok):
             raise Fail("window token unwritable at %s" % P.window_token)
         timer = arm_window_timer(c, tok)
-        return ("SW-GUARD apply window=ABSENT now=%s remaining=n/a clock=%s timer=%s "
+        dns = dns_refill(c)
+        return ("SW-GUARD apply window=ABSENT now=%s remaining=n/a clock=%s timer=%s dns_refill=%s "
                 "wall_high_ahead_s=%d bound=none note=no_window_declared_in_site.yaml_verify_cannot_grade_PASS"
-                % (now, clk, timer, ahead)), "ABSENT"
+                % (now, clk, timer, dns, ahead)), "ABSENT"
     if not ev["expired"]:
         links_up(c)                         # a re-apply after a close re-opens what it closed
     if not _write_token(P, tok):
@@ -1825,17 +1890,22 @@ def window_apply(c, decl, tok=None):
     if ev["expired"]:
         crc, _l = window_close(c, "restart_expired")
         close = " close_rc=%d" % crc
+        dns = "closed"
+    else:
+        dns = dns_refill(c)                 # FBA-10: a re-apply after a close re-opens exec's DNS too
     st = "CLOSED" if ev["expired"] else "OPEN"
     return ("SW-GUARD apply window=%s window_start=%s window_end=%s now=%s remaining=%s clock=%s "
-            "timer=%s wall_high_ahead_s=%d%s%s"
+            "timer=%s dns_refill=%s wall_high_ahead_s=%d%s%s"
             % (st, tok["start_wall"], tok["end_wall"], now, W.fmt_remaining(ev["remaining_s"]), clk,
-               timer, ahead, close, " warn=timer_failed" if timer == "FAILED" else "")), st
+               timer, dns, ahead, close,
+               (" warn=" + ",".join(w for w, x in (("timer_failed", timer), ("dns_refill_failed", dns))
+                                    if x == "FAILED")) if "FAILED" in (timer, dns) else "")), st
 
 
 def apply_verdict(wline):
     """FBA-4: Tier A not armed is never PASS. Apply still applied everything
     else (capability first), so it is WARN (rc 2), not FAIL."""
-    return "WARN" if " timer=FAILED" in " " + wline else "PASS"
+    return "WARN" if (" timer=FAILED" in " " + wline or " dns_refill=FAILED" in " " + wline) else "PASS"
 
 
 def allow4_tables_in(text):
@@ -2010,18 +2080,21 @@ def cmd_window_extend(a):
             tok["extend"]["high_rebased_from"] = rebased
         if not _write_token(P, tok):
             raise Fail("window token unwritable at %s" % P.window_token)
+        dns = dns_refill(c)                 # FBA-10: after the OPEN token, never before
         timer = arm_window_timer(c, tok)
     finally:
         fcntl.flock(lockfd, fcntl.LOCK_UN)
         os.close(lockfd)
     now = W.wall_high(P.run)
     allow = allow4_left()
-    v = "WARN" if timer == "FAILED" else "PASS"
+    v = "WARN" if "FAILED" in (timer, dns) else "PASS"
     print(ld)
     print("SW-GUARD window-extend verdict=%s old_end=%s new_end=%s now=%s remaining=%s "
-          "allow4_elements=%d veths_up=%d timer=%s high_rebased_from=%s%s"
+          "allow4_elements=%d veths_up=%d dns_refill=%s timer=%s high_rebased_from=%s%s"
           % (v, old_end or "none", W.fmt_utc(want), W.fmt_utc(now), W.fmt_remaining(want - now),
-             allow, up, timer, rebased or "none", " warn=timer_failed" if v == "WARN" else ""))
+             allow, up, dns, timer, rebased or "none",
+             (" warn=" + ",".join(w for w, x in (("timer_failed", timer), ("dns_refill_failed", dns))
+                                  if x == "FAILED")) if v == "WARN" else ""))
     return 2 if v == "WARN" else 0
 
 
@@ -2057,6 +2130,8 @@ def window_facts(c, acc=None):
             "allow4_elements": allow4_left(),
             # D1-A: the infra sets the close flushes, counted from the kernel
             "infra4_elements": infra4_left(),
+            # FBA-10: exec's DNS competition-resolver set, from the kernel
+            "dns_comp_elements": dns_left(),
             "comp_links_up": sum(1 for l in ls["competition"] if link_up(l)),
             # D1-A: a confirmed (precise) close keeps these up, a coarse one
             # downs them; every other competition link is down after any close
