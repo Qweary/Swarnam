@@ -497,6 +497,38 @@ M.window_apply(c, (now - 7200, now - 60))                 # expired: closes, the
 n0 = dns_n()
 line, st_ = M.window_apply(c, (now - 60, now + 3600))      # re-apply OPEN after the close
 arm("fba10.reapply_open_refills", "0 2 2 OPEN", "%d %s %d %s" % (n0, tok(line, "dns_refill"), dns_n(), st_))
+# s4e4 R4 classes-first (Geiger FINAL D02): a predicate that cannot be
+# evaluated at all fails CLOSED. Unit: dns_comp_fill(None) makes read_token
+# raise inside the try. End to end: sw-ns run with NO swwindow beside it,
+# while the token is OPEN (so only the except path can empty the set).
+ld_ns = importlib.machinery.SourceFileLoader("swns", os.path.join(G, "sw-ns.py"))
+NS = importlib.util.module_from_spec(importlib.util.spec_from_loader("swns", ld_ns)); ld_ns.exec_module(NS)
+arm("fba10.ns_unevaluable_fails_closed", "(False, 'unknown')", str(NS.dns_comp_fill(None)))
+lone = os.path.join("/mnt", "ns-lone"); os.makedirs(lone, exist_ok=True)
+open(os.path.join(lone, "sw-ns.py"), "w").write(open(os.path.join(G, "sw-ns.py")).read())
+r = subprocess.run([sys.executable, "-I", os.path.join(lone, "sw-ns.py"), "dns-egress", "--run", c.P.run],
+                   capture_output=True, text=True)
+arm("fba10.ns_no_predicate_loads_empty", "OPEN unknown 0", "%s %s %d" % (
+    W.read_token(c.P.run)["state"], tok((r.stdout.strip().splitlines() or [""])[-1], "dns_comp_fill"), dns_n()))
+# R4 classes-first: every sw-ns load path (dns-up, zone-add, dns-egress)
+# goes through apply_dns_egress, the one caller of dns_egress_ruleset (whose
+# default is fill=True); a loader that bypassed it would fill unconditionally
+nsrc = open(os.path.join(G, "sw-ns.py")).read()
+arm("fba10.ns_loaders_all_gated", "3 1 1", "%d %d %d" % (nsrc.count("= apply_dns_egress(st, a.run)"),
+    nsrc.count("dns_egress_ruleset(d[\"accounts\"]"), nsrc.count("dns_egress_ruleset(") - 1))
+# R4 classes-first: a refill that FAILED is never silent: the window line
+# says FAILED + warn, apply's verdict is WARN. Two failure shapes: sw-ns
+# exits non-zero, and sw-ns exits 0 with verdict=FAIL.
+real_py = M.PY
+M.PY = ["/bin/false"]
+line, st_ = M.window_apply(c, (now - 60, now + 3600))
+M.PY = ["/bin/sh", "-c", "echo 'SW-NS dns-egress verdict=FAIL exec_comp_dns4=2 dns_comp_fill=open'"]
+line2, _st2 = M.window_apply(c, (now - 60, now + 3600))
+M.PY = real_py
+arm("fba10.refill_failed_warns", "FAILED dns_refill_failed WARN", "%s %s %s" % (
+    tok(line, "dns_refill"), tok(line, "warn"), M.apply_verdict(line)))
+arm("fba10.refill_verdict_fail_warns", "FAILED dns_refill_failed WARN", "%s %s %s" % (
+    tok(line2, "dns_refill"), tok(line2, "warn"), M.apply_verdict(line2)))
 M.window_close(c, "operator")
 arm("fba10.ns_reload_after_close_stays_empty", "closed 0", "%s %d" % (ns_egress(), dns_n()))
 os.unlink(c.P.window_token)                               # a missing token is expired (fail closed)
@@ -560,6 +592,26 @@ buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     ext(new_end)
 arm("fba10.extend_refills", "0 2 2", "%d %s %d" % (n0, tok(buf.getvalue().strip().splitlines()[-1], "dns_refill"), dns_n()))
+# R4 classes-first: extend refills only AFTER its OPEN token is written. From
+# a CLOSED token (a real close), a refill run before the write sees CLOSED
+# and loads 0; after the write it loads 2
+M.window_close(c, "operator")
+n0 = "%s %d" % (W.read_token(c.P.run)["state"], dns_n())
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    ext(new_end)
+arm("fba10.extend_refills_after_close", "CLOSED 0 2 2 OPEN", "%s %s %d %s" % (
+    n0, tok(buf.getvalue().strip().splitlines()[-1], "dns_refill"), dns_n(), W.read_token(c.P.run)["state"]))
+# R4 classes-first: a FAILED refill on extend is WARN (rc 2), never PASS
+real_py = M.PY
+M.PY = ["/bin/false"]
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    xr = ext(new_end, rc=True)
+M.PY = real_py
+xl = buf.getvalue().strip().splitlines()[-1]
+arm("fba10.extend_refill_failed_warns", "PASS 2 WARN FAILED dns_refill_failed", "%s %s %s %s %s" % (
+    xr[0], xr[1], tok(xl, "verdict"), tok(xl, "dns_refill"), tok(xl, "warn")))
 # Shielding FBA-1, arm A: a REFUSED apply re-ran the generator and left a
 # WIDER ruleset.nft; extend loads only the copy the last SUCCESSFUL apply
 # recorded, so the kernel holds the applied scope
@@ -920,6 +972,39 @@ arm close_inarrow.mutation_applied 1 "$(grep -c "isets = \[x for x in infra4_set
 out=$(python3 -I "$G/sw-guard.inarrow" window-close "${GO[@]}" --by timer); rc=$?
 echo "  $out"
 arm close_inarrow.leftover_seen "1 FAIL 2 2 1 coarse 0" "$rc $(tok "$out" verdict) $(tok "$out" infra4_left) $(nelem netdev sw_p_swexec infra4) $(( $(tok "$out" rc) & 1 )) $(tok "$out" close) $(linkup sw-ex0)"
+# s4e4 R4 classes-first (Geiger FINAL D06), the DNS twin of close_inarrow: a
+# build whose DNS flush REPORTS success (rc 0, dns_flushed=1) but flushes
+# nothing (a refill race). Only the fresh dns_left read, and its own rc bit,
+# can make this close coarse. Changed from the precise arm: dns_left 0 -> 2,
+# precise -> coarse, sw-ex0 1 -> 0 (dns_flushed stays 1: the flush lied)
+setup_net
+python3 - "$G/sw-guard" "$G/sw-guard.dnsrace" <<'PY2'
+import sys
+s = open(sys.argv[1]).read()
+a = "        if run([\"nft\", \"flush\", \"set\", fam, table, name], check=False).returncode == 0:\n            dflushed += 1\n"
+assert s.count(a) == 1
+open(sys.argv[2], "w").write(s.replace(a, "        if run([\"true\"], check=False).returncode == 0:\n            dflushed += 1\n"))
+PY2
+arm close_dnsrace.mutation_applied 1 "$(grep -c '^        if run(\["true"\], check=False).returncode == 0:$' "$G/sw-guard.dnsrace")"
+out=$(python3 -I "$G/sw-guard.dnsrace" window-close "${GO[@]}" --by timer); rc=$?
+echo "  $out"
+arm close_dnsrace.leftover_seen "2 FAIL 2 1 coarse 0 1" "$(nelem inet swarnam_dns exec_comp_dns4) $(tok "$out" verdict) $(tok "$out" dns_left) $(( $(tok "$out" rc) & 1 )) $(tok "$out" close) $(linkup sw-ex0) $(tok "$out" dns_flushed)"
+# R4 classes-first: the converse, a DNS flush that EMPTIES the set but exits
+# non-zero. Nothing is left, so only the flush's own rc bit makes the close
+# coarse (doubt: the close cannot confirm what it did). Changed from the
+# precise arm: dns_flushed 1 -> 0, precise -> coarse, sw-ex0 1 -> 0
+setup_net
+python3 - "$G/sw-guard" "$G/sw-guard.dnsflushfail" <<'PY2'
+import sys
+s = open(sys.argv[1]).read()
+a = "        if run([\"nft\", \"flush\", \"set\", fam, table, name], check=False).returncode == 0:\n            dflushed += 1\n"
+assert s.count(a) == 1
+open(sys.argv[2], "w").write(s.replace(a, "        if run([\"sh\", \"-c\", 'nft flush set \"$0\" \"$1\" \"$2\"; exit 1', fam, table, name], check=False).returncode == 0:\n            dflushed += 1\n"))
+PY2
+arm close_dnsflushfail.mutation_applied 1 "$(grep -c "exit 1', fam, table, name\], check=False" "$G/sw-guard.dnsflushfail")"
+out=$(python3 -I "$G/sw-guard.dnsflushfail" window-close "${GO[@]}" --by timer); rc=$?
+echo "  $out"
+arm close_dnsflushfail.doubt_downs_exec "0 0 0 1 coarse 0" "$(nelem inet swarnam_dns exec_comp_dns4) $(tok "$out" dns_flushed) $(tok "$out" dns_left) $(( $(tok "$out" rc) & 1 )) $(tok "$out" close) $(linkup sw-ex0)"
 # Geiger D-MUT-A R2 (N18, N15, N05): a contract with a `none`-with-infra
 # front (sw-fr0: no competition reach, infra only) and, second, an unmapped
 # contract link (sw-lo0). Both REAL veths with blackhole rules; the front's
@@ -1011,7 +1096,7 @@ arm timer.unit_no_contrary_lines "0" "$(grep -cE '^(Persistent|WakeSystem|Accura
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=161
+PINNED_ARMS=172
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1
