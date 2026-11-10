@@ -33,6 +33,7 @@
 #      and the agent's instance (never reaches a competition resolver).
 #   I  FBA-10 INVARIANT (s4e4 R6-A): dev/dns-invariant.py over EVERY rule of
 #      `nft -j list table inet swarnam_dns` as sw-ns loads it; fails closed.
+#      s4e4 R7: one live-kernel go-red per checker clause, exact reason.
 #
 # Every control shows both verdicts. One line per arm:
 #   ARM <name> want=<v> got=<v> ok|MISMATCH
@@ -1249,32 +1250,91 @@ echo "== I FBA-10 INVARIANT: every rule of the rendered fence, parsed from nft -
 # fails CLOSED on any rule shape it does not model). Fixture config: zone
 # resolvers in every competition prefix, real-shaped ones included
 # (10.0.0.0/8, 172.16.0.0/12), loaded by the real `sw-ns.py dns-egress`.
-# Reading: verdict rules chains violations reason.
+# Reading: verdict violations whys, where whys is every VIOL reason in the
+# order the checker emits them (or its fail-closed reason when it emits none).
+# s4e4 R7 (Geiger outsider round 6 C1uid C2final C3v6 C4cover): the rule
+# count is NOT in the PASS reading. A kill must come from the invariant's own
+# verdict; the count is one separate arm (inv.rule_count_pinned), counted from
+# nft -j directly, never from the checker, so a kill that rests on the count
+# alone is visible as exactly that arm.
 CP="192.0.2.0/24 198.51.100.0/24 10.0.0.0/8 172.16.0.0/12 fd00:53::/64"
 cat > "$RUNP/state.json" <<'JSON'
 {"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2301}, "exec": {"uid": 2302, "gid": 2302}},
  "upstreams": ["203.0.113.1"], "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"], "ten.example.": ["10.10.10.53"],
  "seventeen.example.": ["172.16.5.53", "172.31.0.53"]}}}
 JSON
-inv() { nft -j list table inet swarnam_dns 2>/dev/null | python3 -I "$HERE/dns-invariant.py" "$RUNP/state.json" $CP | tail -1 |
-        awk '{for(i=2;i<=NF;i++){split($i,k,"="); v[k[1]]=k[2]} print v["verdict"], v["rules"], v["chains"], v["violations"], v["reason"]}'; }
+inv() { nft -j list table inet swarnam_dns 2>/dev/null | python3 -I "$HERE/dns-invariant.py" "$RUNP/state.json" $CP |
+        awk '/^VIOL /{x=substr($0, index($0, " why=")+5); gsub(/ /, "", x); w=w (w==""?"":",") x}
+             /^DNS-INVARIANT /{r=substr($0, index($0, " reason=")+8); gsub(/ /, "", r)
+               for(i=2;i<=NF;i++){split($i,k,"="); v[k[1]]=k[2]} print v["verdict"], v["violations"], (w==""?r:w)}'; }
+icount() { nft -j list table inet swarnam_dns | python3 -I -c 'import json,sys; d=json.load(sys.stdin)["nftables"]; print(*(sum(k in o for o in d) for k in ("rule", "chain", "set")))'; }
 setup_net; mktok open >/dev/null; fence
-arm inv.open_filled "PASS 10 1 0 none 5" "$(inv) $(nft -j list set inet swarnam_dns exec_comp_dns4 | python3 -I -c 'import json,sys; print(sum(len(o["set"].get("elem",[])) for o in json.load(sys.stdin)["nftables"] if "set" in o))')"
+arm inv.open_filled "PASS 0 none 5" "$(inv) $(nft -j list set inet swarnam_dns exec_comp_dns4 | python3 -I -c 'import json,sys; print(sum(len(o["set"].get("elem",[])) for o in json.load(sys.stdin)["nftables"] if "set" in o))')"
+arm inv.rule_count_pinned "10 1 1" "$(icount)"
 mktok expired_open >/dev/null; fence
-arm inv.closed_empty "PASS 10 1 0 none" "$(inv)"
-# go-red on the live kernel, each changing what the checker reads: an
-# unmodelled expression fails CLOSED, and a literal competition accept fails
-nft insert rule inet swarnam_dns out meta mark 0x1 accept
-arm inv.unknown_shape_fails_closed "FAIL 0 0 1 unknown_match:meta.mark" "$(inv)"
-fence; nft insert rule inet swarnam_dns out meta skuid $AU ip daddr 172.16.0.0/12 udp dport 53 accept
-arm inv.comp_literal_fails "FAIL 11 1 1 comp_v4_destination" "$(inv)"
+arm inv.closed_empty "PASS 0 none" "$(inv)"
+# GO-RED on the live kernel, one per clause the checker can emit on real
+# loader output (s4e4 R7). Each reloads the fence through `sw-ns.py
+# dns-egress`, applies ONE real mutation with nft, and asserts the checker's
+# verdict AND its exact reason list. A mutation nft refused leaves the clean
+# table, which reads "PASS 0 none": a go-red that did not land is a MISMATCH.
+ired() { local n="$1" w="$2"; shift 2; fence; eval "$*" >/dev/null 2>&1; arm "inv.$n" "$w" "$(inv)"; }
+hd() { nft -a list chain inet swarnam_dns out | grep -F "$1" | sed 's/.*# handle //'; }
+R="nft insert rule inet swarnam_dns out"
+# (1) the competition set: only exec's own uid may use it
+ired comp_set_agent_uid "FAIL 1 comp_set_not_exec_uid:[2301]" "$R meta skuid $AU ip daddr @exec_comp_dns4 udp dport 53 accept"
+ired comp_set_any_uid "FAIL 1 comp_set_not_exec_uid:any" "$R ip daddr @exec_comp_dns4 udp dport 53 accept"
+ired comp_set_both_uids "FAIL 1 comp_set_not_exec_uid:[2301,2302]" "$R meta skuid { $AU, $XU } ip daddr @exec_comp_dns4 tcp dport 853 accept"
+ired comp_set_missing "FAIL 1 comp_set_missing" 'nft delete rule inet swarnam_dns out handle $(hd "@exec_comp_dns4"); nft delete set inet swarnam_dns exec_comp_dns4'
+# (1) a competition destination by literal, whole prefix, inside one, wider
+#     than one, by range, anonymous set and named set; and IPv6
+ired comp_literal_fails "FAIL 1 comp_v4_destination" "$R meta skuid $AU ip daddr 172.16.0.0/12 udp dport 53 accept"
+ired comp_v4_literal_in_prefix "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr 172.16.5.53 tcp dport 853 accept"
+ired comp_v4_supernet "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr 172.0.0.0/8 tcp dport 853 accept"
+ired comp_v4_range "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr 172.16.5.50-172.16.5.60 accept"
+ired comp_v4_anon_set "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr { 203.0.113.9, 172.16.5.53 } accept"
+ired comp_v4_named_set "FAIL 1 comp_v4_destination" "nft add set inet swarnam_dns cn '{ type ipv4_addr; flags interval; elements = { 172.16.0.0/12 } ; }'; $R meta skuid $XU ip daddr @cn tcp dport 853 accept"
+ired comp_v6_destination "FAIL 1 comp_v6_destination" "$R meta skuid $XU ip6 daddr fd00:53::53 udp dport 53 accept"
+# (1) an accept with no destination match at all, per family
+ired v4_any_destination "FAIL 1 v4_any_destination" "$R meta skuid $XU meta nfproto ipv4 udp dport 53 accept"
+ired v6_any_destination "FAIL 1 v6_any_destination" "$R meta skuid $XU meta nfproto ipv6 udp dport 53 accept"
+# (2) each DNS uid keeps a catch-all drop; a narrowed drop is not one (these
+#     keep the rule count at 10 or lower, so no count can kill them)
+ired final_drop_agent_missing "FAIL 1 no_final_drop:agent" 'nft delete rule inet swarnam_dns out handle $(hd "skuid 2301 counter")'
+ired final_drop_exec_missing "FAIL 1 no_final_drop:exec" 'nft delete rule inet swarnam_dns out handle $(hd "skuid 2302 counter")'
+ired final_drop_l4_narrowed "FAIL 1 no_final_drop:exec" 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 meta l4proto udp counter drop'
+ired final_drop_v4_narrowed "FAIL 1 no_final_drop:agent" 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2301 counter") meta skuid 2301 meta nfproto ipv4 counter drop'
+ired final_drop_dst_narrowed "FAIL 1 no_final_drop:agent" 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2301 counter") meta skuid 2301 ip daddr 0.0.0.0/0 counter drop'
+ired final_drop_lo_narrowed "FAIL 1 no_final_drop:exec" 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 oifname "lo" counter drop'
+ired empty_table "FAIL 3 no_final_drop:agent,no_final_drop:exec,empty_table" "nft flush chain inet swarnam_dns out"
+# FAIL CLOSED: every unmodelled shape nft can really load
+ired unknown_shape_fails_closed "FAIL 1 unknown_match:meta.mark" "$R meta mark 0x1 accept"
+ired unknown_expr "FAIL 1 unknown_expr:log" "$R meta skuid $XU log accept"
+ired unknown_no_verdict "FAIL 1 unknown_expr:no_verdict" "$R meta skuid $XU counter"
+ired unknown_op_neq "FAIL 1 unknown_op:!=" "$R meta skuid $XU ip daddr != 203.0.113.0/24 accept"
+ired unknown_op_in "FAIL 1 unknown_op:in" "$R meta skuid $XU ct state established accept"
+ired unknown_skuid_range "FAIL 1 unknown_value:skuid" "$R meta skuid 2300-2310 ip daddr 203.0.113.1 accept"
+ired unknown_nfproto_value "FAIL 1 unknown_value:nfproto" "$R meta nfproto 7 drop"
+ired unknown_oifname_set "FAIL 1 unknown_value:oifname" "$R meta skuid $XU oifname { \"lo\", \"sw-rq0\" } accept"
+ired unknown_payload_raw "FAIL 1 unknown_match:payload" "$R meta skuid $XU @nh,16,16 0x1 accept"
+ired unknown_payload_field "FAIL 1 unknown_match:payload.ip.saddr" "$R meta skuid $XU ip saddr 203.0.113.9 accept"
+ired unknown_left "FAIL 1 unknown_match:left" "$R meta skuid $XU ip daddr . tcp dport { 172.16.5.53 . 853 } accept"
+ired unknown_two_daddr "FAIL 1 unknown_match:two_daddr" "$R meta skuid $XU ip daddr 203.0.113.0/24 ip daddr 203.0.113.1 accept"
+ired unknown_daddr_value "FAIL 1 unknown_value:daddr" "nft add set inet swarnam_dns cs '{ type ipv4_addr; counter; elements = { 203.0.113.9 } ; }'; $R meta skuid $XU ip daddr @cs accept"
+ired unknown_set_flags "FAIL 1 unknown_value:set_flags" "nft add set inet swarnam_dns ts '{ type ipv4_addr; flags timeout; }'"
+ired unknown_comp_set_type "FAIL 1 unknown_value:comp_set_type" "nft flush chain inet swarnam_dns out; nft delete set inet swarnam_dns exec_comp_dns4; nft add set inet swarnam_dns exec_comp_dns4 '{ type ipv6_addr; }'"
+ired unknown_object "FAIL 1 unknown_object:counter" "nft add counter inet swarnam_dns c1"
+ired unknown_chain_regular "FAIL 1 unknown_chain:gx" "nft add chain inet swarnam_dns gx"
+ired unknown_chain_nat "FAIL 1 unknown_chain:nx" "nft add chain inet swarnam_dns nx '{ type nat hook output priority -100; }'"
+ired unknown_chain_input "FAIL 1 unknown_chain:ix" "nft add chain inet swarnam_dns ix '{ type filter hook input priority 0; }'"
+ired table_absent "FAIL 1 unknown_input:JSONDecodeError" "nft delete table inet swarnam_dns"
 nft delete table inet swarnam_dns 2>/dev/null; rm -f "$RUNP/state.json"
 ip link del sw-rq0 2>/dev/null; for p in $(cat "$CG/other/cgroup.procs"); do kill -9 "$p" 2>/dev/null; done
 
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=193
+PINNED_ARMS=232
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1
