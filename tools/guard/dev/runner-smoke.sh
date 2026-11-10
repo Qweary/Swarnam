@@ -112,8 +112,20 @@ cat > "$T/runner.json" <<J
  "mode":"DIRECT","hb_s":2,"tasks_max":64,"memory_max":268435456,"reserve_bytes":1048576,"body_quota_bytes":8388608,
  "spool_max_bytes":4194304,"input_quota_bytes":33554432,"sink_timeout_s":1}
 J
+# 1 when the store mount is read-only as the kernel reports it (the observable the
+# refusal arms depend on), else 0. Read from mountinfo, never from mount's exit status.
+store_ro() { findmnt -n -o OPTIONS --mountpoint "$STORE" 2>/dev/null | tr , '\n' | grep -cx ro; }
 ro_store() { # remount the runner store read-only; name any holder of a writable fd if it is busy
-  mount -o remount,ro "$STORE" 2>/dev/null && return 0
+  # A remount races any write the runner has open at that instant (EBUSY), e.g. a
+  # body or state file of a call that already answered. Retry until the kernel
+  # shows the mount read-only (bounded), so an arm never runs on a writable store
+  # it believes is read-only.
+  local i
+  for i in $(seq 100); do
+    mount -o remount,ro "$STORE" 2>/dev/null
+    [ "$(store_ro)" = 1 ] && return 0
+    sleep 0.05
+  done
   echo "   remount ro busy; writable fds on the store:"
   for f in /proc/[0-9]*/fd/*; do t=$(readlink "$f" 2>/dev/null) || continue
     case "$t" in "$STORE"/*) p=${f#/proc/}; p=${p%%/*}; echo "     pid=$p $(tr '\0' ' ' </proc/$p/cmdline | cut -c1-80) -> $t";; esac; done
@@ -613,6 +625,7 @@ echo '{}' | asw call --channel mcp --tool "GET /health" >/dev/null 2>"$T/e"
 arm mcp.agent_direct_channel_refused 1 "$(grep '^sw:' "$T/e" | grep -c 'channel_not_permitted')"
 st0=$(mq GET /stats)
 stop_sink; ro_store
+arm mcp.refused_precondition_store_ro 1 "$(store_ro)"   # the refusal arms below mean nothing on a writable store
 o=$(mq POST /api/command '{"command":"touch refused-by-mcp"}')
 arm mcp.refused_503 1 "$(grep -c '^503 SW-LOG-REFUSED' <<<"$o")"
 mount -o remount,rw "$STORE"; start_sink
@@ -840,7 +853,7 @@ arm final.verify_degraded_not_pass "2 DEGRADED none" "$vrc $(vtok verdict "$v") 
 # Geiger F1: the arm total is PINNED (a block that dies part-way, or an arm
 # skipped or deleted, is a FAIL on its own; adding an arm means raising the
 # pin, which is the point).
-PINNED_ARMS=244
+PINNED_ARMS=245
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "RUNNER-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1
