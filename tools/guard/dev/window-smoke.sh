@@ -27,7 +27,12 @@
 #   H  FBA-10 REACH (s4e4 R5-A): real DNS packets from exec's fence uid to
 #      fixture resolvers inside the competition prefixes, judged by the
 #      answer, never by the set: open, then precise / coarse / fallback
-#      closes and an sw-ns reload under an OPEN-but-expired token.
+#      closes and an sw-ns reload under an OPEN-but-expired token. s4e4
+#      R6-A: exec 2302, agent 2301 and the loader 0 are distinct uids
+#      (newuidmap); UDP and TCP/53, IPv4 and IPv6, a 10.0.0.0/8 resolver,
+#      and the agent's instance (never reaches a competition resolver).
+#   I  FBA-10 INVARIANT (s4e4 R6-A): dev/dns-invariant.py over EVERY rule of
+#      `nft -j list table inet swarnam_dns` as sw-ns loads it; fails closed.
 #
 # Every control shows both verdicts. One line per arm:
 #   ARM <name> want=<v> got=<v> ok|MISMATCH
@@ -43,7 +48,19 @@ if [ "${SW_WINDOW_INNER:-}" != 1 ]; then
   if command -v systemd-run >/dev/null && systemd-run --user --scope -q true 2>/dev/null; then
     wrap=(systemd-run --user --scope -q -p Delegate=yes --)
   fi
-  SW_WINDOW_INNER=1 exec "${wrap[@]}" unshare --user --map-root-user --net --mount -- "$0" "$@"
+  # s4e4 R6-A (Geiger outsider round 5 M1uid M5agent): part H needs exec,
+  # the agent and the loader on DISTINCT uids. The setuid newuidmap /
+  # newgidmap helpers map the operator's own /etc/subuid + /etc/subgid range
+  # (no root): 0 = the operator, 1.. = the subordinate range. Without one the
+  # harness falls back to the single map and part H's distinct-uid arms read
+  # SW_MULTIUID=0 and MISMATCH (they never pass on the shared uid).
+  me=$(id -un); mu=0; maps=(--map-root-user)
+  su=$(awk -F: -v u="$me" -v i="$(id -u)" '($1==u||$1==i)&&$3>=4096{print $2":"$3; exit}' /etc/subuid 2>/dev/null)
+  sg=$(awk -F: -v u="$me" -v i="$(id -g)" '($1==u||$1==i)&&$3>=4096{print $2":"$3; exit}' /etc/subgid 2>/dev/null)
+  if [ -n "$su" ] && [ -n "$sg" ] && command -v newuidmap >/dev/null && command -v newgidmap >/dev/null; then
+    maps=(--map-users="0:$(id -u):1" --map-users="1:$su" --map-groups="0:$(id -g):1" --map-groups="1:$sg"); mu=1
+  fi
+  SW_MULTIUID=$mu SW_WINDOW_INNER=1 exec "${wrap[@]}" unshare --user "${maps[@]}" --net --mount -- "$0" "$@"
 fi
 
 mount --make-rprivate /
@@ -1097,49 +1114,75 @@ tl() { grep -cxF "$1" "$G/units/sw-window.timer"; }
 arm timer.unit_resume_wake_exact "1 1 1 1" "$(tl Persistent=true) $(tl WakeSystem=true) $(tl AccuracySec=1s) $(tl Unit=sw-window.service)"
 arm timer.unit_no_contrary_lines "0" "$(grep -cE '^(Persistent|WakeSystem|AccuracySec)=' "$G/units/sw-window.timer" | awk '{print $1-3}')"
 
-echo "== H FBA-10 REACH: real DNS packets from exec's uid through sw-ns's own fence"
+echo "== H FBA-10 REACH: real DNS packets from each DNS uid through sw-ns's own fence"
 # s4e4 R5-A (declared reframe, Geiger outsider round 4 N1 N2 N4 N5 N6): every
 # FBA-10 arm above reads the STATE of exec_comp_dns4. These arms read REACH:
-# a real UDP DNS query (dev/dnsq.py) leaves this netns from the uid the fence
-# keys exec's instance on, through `inet swarnam_dns` exactly as `sw-ns.py
+# a real DNS query (dev/dnsq.py) leaves this netns from the uid the fence
+# keys an instance on, through `inet swarnam_dns` exactly as `sw-ns.py
 # dns-egress` renders and loads it, to a fixture resolver in a second netns
 # behind a real veth (sw-rq0). The resolver is a python fixture (dev
-# unbound is AppArmor-confined on the host; no unbound is used here) that
-# answers on 192.0.2.53 and 198.51.100.53 (inside the competition prefixes,
-# the zone's resolvers) and on 203.0.113.1 (the declared internet upstream),
-# each with its own address as the A record. Exec's uid in the fence is 0:
-# the one uid this user namespace maps (the harness itself) stands in for
-# swdns-exec. A reading is what came back: the answering address, or DROPPED
-# (no answer; the fence refuses the send at output). No arm reads the set.
+# unbound is AppArmor-confined on the host; no unbound is used here).
+# s4e4 R6-A (second declared reframe, Geiger outsider round 5 M1uid M2tcp
+# M3v6 M4pfx M5agent): the matrix varies every dimension R5-A held constant.
+#   uid      exec 2302, agent 2301, the loader (this harness) 0: three
+#            distinct uids, mapped by newuidmap (SW_MULTIUID=1)
+#   proto    UDP and TCP/53
+#   family   IPv4 and IPv6 (fd00:53::/64, a fixture ULA competition prefix)
+#   prefix   TEST-NET 192.0.2.53 / 198.51.100.53 and 10.10.10.53 (10.0.0.0/8)
+#   sender   exec's instance AND the agent's (the agent never reaches a
+#            competition resolver, open or shut)
+# The resolver answers A = its own IPv4 address (TCP too); on the IPv6
+# socket A = 0.0.0.6. A reading is what came back, or DROPPED. Reading order:
+#   exec: u4 192.0.2.53, u4 198.51.100.53, u4 10.10.10.53, t4 192.0.2.53,
+#         u6 fd00:53::53, u4 203.0.113.1 (upstream) / agent: u4 192.0.2.53,
+#         u4 10.10.10.53, u4 203.0.113.1 (upstream)
 cat > "$T/fixres.py" <<'PY'
 import socket, struct, sys, select
+def answer(q, a):
+    i = 12
+    while q[i] != 0:
+        i += q[i] + 1
+    return (q[:2] + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0) + q[12:i + 5] + b"\xc0\x0c"
+            + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton(a))
 socks = {}
 for a in sys.argv[1:]:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((a, 53)); socks[s] = a
+    fam = socket.AF_INET6 if ":" in a else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_DGRAM); s.bind((a, 53)); socks[s] = ("u", "0.0.0.6" if ":" in a else a)
+    if fam == socket.AF_INET:
+        t = socket.socket(); t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); t.bind((a, 53)); t.listen(8)
+        socks[t] = ("t", a)
 while True:
     for s in select.select(list(socks), [], [])[0]:
-        q, peer = s.recvfrom(4096)
-        i = 12
-        while q[i] != 0:
-            i += q[i] + 1
-        s.sendto(q[:2] + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0) + q[12:i + 5] + b"\xc0\x0c"
-                 + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton(socks[s]), peer)
+        kind, a = socks[s]
+        if kind == "u":
+            q, peer = s.recvfrom(4096); s.sendto(answer(q, a), peer)
+        else:
+            c, _ = s.accept(); c.settimeout(2)
+            try:
+                b = c.recv(4096); r = answer(b[2:], a); c.sendall(struct.pack(">H", len(r)) + r)
+            except OSError:
+                pass
+            c.close()
 PY
-RUNP="$PX/run/swarnam"
+cp "$HERE/dnsq.py" "$T/dnsq.py"; chmod 644 "$T/dnsq.py"     # readable by the DNS uids
+RUNP="$PX/run/swarnam"; XU=2302; AU=2301
 nft delete table netdev sw_p_swfront 2>/dev/null     # part G's front table: not this contract's
 in_cg "$CG/other" unshare --net -- sleep 1000 & RHP=$!; sleep 0.3
 ip link set lo up; ip link del sw-rq0 2>/dev/null
 ip link add sw-rq0 type veth peer name sw-rq0p; ip link set sw-rq0p netns "$RHP"
-ip link set sw-rq0 up; ip addr add 203.0.113.254/24 dev sw-rq0
+ip link set sw-rq0 up; ip addr add 203.0.113.254/24 dev sw-rq0; ip -6 addr add fd00:53::fe/64 dev sw-rq0 nodad
 nsenter -t "$RHP" -n sh -c 'ip link set lo up; ip link set sw-rq0p up; ip addr add 203.0.113.1/24 dev sw-rq0p
-  ip addr add 192.0.2.53/32 dev sw-rq0p; ip addr add 198.51.100.53/32 dev sw-rq0p'
-ip route add 192.0.2.53/32 via 203.0.113.1 dev sw-rq0; ip route add 198.51.100.53/32 via 203.0.113.1 dev sw-rq0
-in_cg "$CG/other" nsenter -t "$RHP" -n python3 -I "$T/fixres.py" 192.0.2.53 198.51.100.53 203.0.113.1 & sleep 0.5
-q1() { local r; r=$(timeout -k 2 8 python3 -I "$HERE/dnsq.py" "$1" host.corp.example 1); [ "$(tok "$r" rcode)" = 0 ] && tok "$r" a || echo DROPPED; }
-reach() { echo "$(q1 192.0.2.53) $(q1 198.51.100.53) $(q1 203.0.113.1)"; }
+  ip addr add 192.0.2.53/32 dev sw-rq0p; ip addr add 198.51.100.53/32 dev sw-rq0p; ip addr add 10.10.10.53/32 dev sw-rq0p
+  ip -6 addr add fd00:53::53/64 dev sw-rq0p nodad'
+for r in 192.0.2.53 198.51.100.53 10.10.10.53; do ip route add $r/32 via 203.0.113.1 dev sw-rq0; done
+in_cg "$CG/other" nsenter -t "$RHP" -n python3 -I "$T/fixres.py" 192.0.2.53 198.51.100.53 10.10.10.53 203.0.113.1 fd00:53::53 & sleep 0.5
+q1() { local r; r=$(timeout -k 2 6 setpriv --reuid="$1" --regid="$1" --clear-groups python3 -I "$T/dnsq.py" "$2" host.corp.example 1 "${3:-udp}" 1.5 2>/dev/null)
+       [ "$(tok "$r" rcode)" = 0 ] && tok "$r" a || echo DROPPED; }
+reach() { echo "$(q1 $XU 192.0.2.53) $(q1 $XU 198.51.100.53) $(q1 $XU 10.10.10.53) $(q1 $XU 192.0.2.53 tcp)" \
+               "$(q1 $XU fd00:53::53) $(q1 $XU 203.0.113.1) / $(q1 $AU 192.0.2.53) $(q1 $AU 10.10.10.53) $(q1 $AU 203.0.113.1)"; }
 cat > "$RUNP/state.json" <<'JSON'
-{"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2301}, "exec": {"uid": 0, "gid": 0}},
- "upstreams": ["203.0.113.1"], "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"]}}}
+{"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2301}, "exec": {"uid": 2302, "gid": 2302}},
+ "upstreams": ["203.0.113.1"], "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"], "ten.example.": ["10.10.10.53"]}}}
 JSON
 mktok() { python3 -I - "$G" "$RUNP" "$1" <<'PY'
 import sys, os, json
@@ -1154,10 +1197,14 @@ print("%s %s" % (W.read_token(run)["state"], ev["expired"]))
 PY
 }
 fence() { python3 -I "$G/sw-ns.py" dns-egress --run "$RUNP" >/dev/null 2>&1; }
-OPEN3="192.0.2.53 198.51.100.53 203.0.113.1"; SHUT3="DROPPED DROPPED 203.0.113.1"
-arm reach.fixture_path_unfenced "$OPEN3" "$(nft delete table inet swarnam_dns 2>/dev/null; reach)"
+# the three uids are distinct and the probe really sends as exec's uid
+arm reach.distinct_uids "1 2302 2301 0" "${SW_MULTIUID:-0} $(setpriv --reuid=$XU --regid=$XU --clear-groups id -u 2>/dev/null || echo none) $(setpriv --reuid=$AU --regid=$AU --clear-groups id -u 2>/dev/null || echo none) $(id -u)"
+OPEN3="192.0.2.53 198.51.100.53 10.10.10.53 192.0.2.53 DROPPED 203.0.113.1 / DROPPED DROPPED 203.0.113.1"
+SHUT3="DROPPED DROPPED DROPPED DROPPED DROPPED 203.0.113.1 / DROPPED DROPPED 203.0.113.1"
+# capability control: unfenced, EVERY probe answers (each DROPPED below is the fence, not the fixture)
+arm reach.fixture_path_unfenced "192.0.2.53 198.51.100.53 10.10.10.53 192.0.2.53 0.0.0.6 203.0.113.1 / 192.0.2.53 10.10.10.53 203.0.113.1" "$(nft delete table inet swarnam_dns 2>/dev/null; reach)"
 # (a) PRECISE close (exec's link held up). D1-A capability: the internet
-#     resolver stays reachable while both competition resolvers are cut
+#     resolver stays reachable while every competition resolver is cut
 setup_net; mktok open >/dev/null; fence
 arm reach_precise.open_answered "$OPEN3" "$(reach)"
 out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer)
@@ -1195,13 +1242,39 @@ arm reach_expired_open.open_answered "$OPEN3" "$(reach)"
 arm reach_expired_open.token_open_but_expired "OPEN True" "$(mktok expired_open)"
 fence
 arm reach_expired_open.after_reload "$SHUT3" "$(reach)"
+
+echo "== I FBA-10 INVARIANT: every rule of the rendered fence, parsed from nft -j"
+# s4e4 R6-A: the reach matrix above samples points; this arm is COMPLETE over
+# the table sw-ns loads (dev/dns-invariant.py, which states the invariant and
+# fails CLOSED on any rule shape it does not model). Fixture config: zone
+# resolvers in every competition prefix, real-shaped ones included
+# (10.0.0.0/8, 172.16.0.0/12), loaded by the real `sw-ns.py dns-egress`.
+# Reading: verdict rules chains violations reason.
+CP="192.0.2.0/24 198.51.100.0/24 10.0.0.0/8 172.16.0.0/12 fd00:53::/64"
+cat > "$RUNP/state.json" <<'JSON'
+{"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2301}, "exec": {"uid": 2302, "gid": 2302}},
+ "upstreams": ["203.0.113.1"], "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"], "ten.example.": ["10.10.10.53"],
+ "seventeen.example.": ["172.16.5.53", "172.31.0.53"]}}}
+JSON
+inv() { nft -j list table inet swarnam_dns 2>/dev/null | python3 -I "$HERE/dns-invariant.py" "$RUNP/state.json" $CP | tail -1 |
+        awk '{for(i=2;i<=NF;i++){split($i,k,"="); v[k[1]]=k[2]} print v["verdict"], v["rules"], v["chains"], v["violations"], v["reason"]}'; }
+setup_net; mktok open >/dev/null; fence
+arm inv.open_filled "PASS 10 1 0 none 5" "$(inv) $(nft -j list set inet swarnam_dns exec_comp_dns4 | python3 -I -c 'import json,sys; print(sum(len(o["set"].get("elem",[])) for o in json.load(sys.stdin)["nftables"] if "set" in o))')"
+mktok expired_open >/dev/null; fence
+arm inv.closed_empty "PASS 10 1 0 none" "$(inv)"
+# go-red on the live kernel, each changing what the checker reads: an
+# unmodelled expression fails CLOSED, and a literal competition accept fails
+nft insert rule inet swarnam_dns out meta mark 0x1 accept
+arm inv.unknown_shape_fails_closed "FAIL 0 0 1 unknown_match:meta.mark" "$(inv)"
+fence; nft insert rule inet swarnam_dns out meta skuid $AU ip daddr 172.16.0.0/12 udp dport 53 accept
+arm inv.comp_literal_fails "FAIL 11 1 1 comp_v4_destination" "$(inv)"
 nft delete table inet swarnam_dns 2>/dev/null; rm -f "$RUNP/state.json"
 ip link del sw-rq0 2>/dev/null; for p in $(cat "$CG/other/cgroup.procs"); do kill -9 "$p" 2>/dev/null; done
 
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=188
+PINNED_ARMS=193
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1

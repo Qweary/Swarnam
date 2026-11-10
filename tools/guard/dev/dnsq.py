@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""dnsq: one raw DNS query over UDP, for dev/ns-smoke.sh.
+"""dnsq: one raw DNS query, for dev/ns-smoke.sh and dev/window-smoke.sh.
 
-usage: dnsq.py SERVER NAME QTYPE_NUMBER
+usage: dnsq.py SERVER NAME QTYPE_NUMBER [udp|tcp] [TIMEOUT_S]
+(default udp, 3 s; an IPv6 SERVER is queried over IPv6)
 prints: DNSQ rcode=<n> answers=<n> a=<first A record or none>   (rcode -1 = timeout)
 """
 import random
@@ -17,11 +18,24 @@ def main():
     for label in name.rstrip(".").split("."):
         q += bytes([len(label)]) + label.encode()
     q += b"\x00" + struct.pack(">HH", qtype, 1)
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(3)
+    tcp = len(sys.argv) > 4 and sys.argv[4] == "tcp"
+    fam = socket.AF_INET6 if ":" in server else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM)
+    s.settimeout(float(sys.argv[5]) if len(sys.argv) > 5 else 3)
     try:
-        s.sendto(q, (server, 53))
-        r, _ = s.recvfrom(4096)
+        if tcp:
+            s.connect((server, 53))
+            s.sendall(struct.pack(">H", len(q)) + q)
+            r = b""
+            while len(r) < 2 or len(r) < 2 + struct.unpack(">H", r[:2])[0]:
+                c = s.recv(4096)
+                if not c:
+                    raise OSError("short")
+                r += c
+            r = r[2:]
+        else:
+            s.sendto(q, (server, 53))
+            r, _ = s.recvfrom(4096)
     except OSError:
         print("DNSQ rcode=-1 answers=0 a=none")
         return
