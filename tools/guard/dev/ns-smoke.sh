@@ -124,7 +124,8 @@ ubdenied() { # 1 if unbound cannot open a config file under $T
 }
 if [ "$(ubdenied)" != 0 ]; then
   if [ "${SW_NS_SMOKE_UNBOUND:-}" = copy ]; then
-    mkdir -p "$T/bin"; cp "$(command -v unbound)" "$T/bin/unbound"; chmod 755 "$T/bin" "$T/bin/unbound"
+    UBSYS=$(command -v unbound)   # the confined binary (the D2-A arm reruns it on purpose)
+    mkdir -p "$T/bin"; cp "$UBSYS" "$T/bin/unbound"; chmod 755 "$T/bin" "$T/bin/unbound"
     export PATH="$T/bin:$PATH"; UBMODE=copy
     [ "$(ubdenied)" = 0 ] || { echo "NS-SMOKE verdict=FAIL reason=unbound_lsm_confined_copy_also_denied"; exit 3; }
     echo "   harness: unbound confined by a host LSM profile; running an unattached copy ($T/bin/unbound)"
@@ -135,6 +136,9 @@ if [ "$(ubdenied)" != 0 ]; then
   fi
 fi
 
+# The harness root netns plays the host's, and a host's loopback is up: sw-ns
+# dns-up's allowlist probe (D3-B) runs unbound on 127.0.0.1.
+ip link set lo up
 # fixtures: an internet side and a competition side, each its own netns
 mkns() { unshare --net sleep infinity >/dev/null 2>&1 & local p=$!; PIDS+=($p); sleep 0.2; touch "$FX/$1"; mount --bind /proc/$p/ns/net "$FX/$1"; }
 mkns inet; mkns comp
@@ -501,7 +505,33 @@ python3 -I - "$(dirname "$(realpath "$G")")" "$RUN" <<'PYTOK'
 import sys, json; sys.path.insert(0, sys.argv[1]); import swwindow as W
 json.dump(W.mint(sys.argv[2], None), open(W.token_path(sys.argv[2]), "w"))
 PYTOK
+echo "-- D2-A: dns-up verifies its instances; a dead or non-serving one is FAIL with a named reason, never DEGRADED with pids"
+# Stand-in unbound binaries, first on PATH for one dns-up each: one that dies
+# at start the way a confined unbound does, one that lives but never binds.
+FUB=$T/fakeub; mkdir -p "$FUB/dead" "$FUB/mute"
+printf '#!/bin/sh\necho "error: Could not open $3: Permission denied (stand-in)" >&2\nexit 1\n' >"$FUB/dead/unbound"
+printf '#!/bin/sh\nexec sleep 30\n' >"$FUB/mute/unbound"
+chmod 755 "$FUB" "$FUB/dead" "$FUB/mute" "$FUB/dead/unbound" "$FUB/mute/unbound"
+d2a() { PATH="$1:$PATH" python3 -I "$G" dns-up --run "$RUN" "${DNSARGS[@]}" "${DNSCG[@]}" 2>/dev/null | tail -1; }
+DNSN() { python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1])).get("dns_pids") or {}))' "$RUN/state.json"; }
+out=$(d2a "$FUB/dead"); echo "$out"
+arm dnsverify.dead_instance_verdict FAIL "$(grep -o 'verdict=[A-Z]*' <<<"$out" | cut -d= -f2)"
+arm dnsverify.dead_instance_reason dns_instance_dead "$(grep -o 'reason=[a-z_]*' <<<"$out" | cut -d= -f2)"
+arm dnsverify.dead_instance_no_pids_reported 0 "$(grep -c '_pid=' <<<"$out")"
+arm dnsverify.dead_instance_torn_down 0 "$(DNSN)"
+out=$(d2a "$FUB/mute"); echo "$out"
+arm dnsverify.mute_instance_verdict FAIL "$(grep -o 'verdict=[A-Z]*' <<<"$out" | cut -d= -f2)"
+arm dnsverify.mute_instance_reason dns_instance_not_serving "$(grep -o 'reason=[a-z_]*' <<<"$out" | cut -d= -f2)"
+arm dnsverify.mute_instance_torn_down 0 "$(DNSN)"
+if [ "$UBMODE" = copy ]; then
+  # U1 itself: the host's own LSM-confined unbound, first on PATH again
+  out=$(d2a "$(dirname "$UBSYS")"); echo "$out"
+  arm dnsverify.lsm_confined_unbound_verdict FAIL "$(grep -o 'verdict=[A-Z]*' <<<"$out" | cut -d= -f2)"
+  arm dnsverify.lsm_confined_unbound_reason dns_instance_dead "$(grep -o 'reason=[a-z_]*' <<<"$out" | cut -d= -f2)"
+fi
 DNSUP=$(python3 -I "$G" dns-up --run "$RUN" "${DNSARGS[@]}" "${DNSCG[@]}" 2>/dev/null | tail -1); echo "$DNSUP"
+arm dnsverify.healthy_instances_serving 2 "$(grep -o 'instances_serving=[0-9]*' <<<"$DNSUP" | cut -d= -f2)"
+arm dnsverify.healthy_verdict_not_fail 0 "$(grep -c 'verdict=FAIL' <<<"$DNSUP")"
 QT=$(grep -o 'dns_qtype_allowlist=[A-Z]*' <<<"$DNSUP" | cut -d= -f2)
 sleep 1.5
 arm dns.exec_competition_name 192.0.2.10 "$(xrun -- python3 $TOOLS/dnsq.py 169.254.73.1 dc.corp.example 1 | grep -o 'a=[^ ]*' | cut -d= -f2)"
@@ -517,7 +547,7 @@ if [ "$QT" = LIVE ]; then
   arm dns.refused_types_never_left 0 "$(( $(compq) - c0 ))"
   arm dns.exec_allowed_type_ok 0 "$(xrun -- python3 $TOOLS/dnsq.py 169.254.73.1 dc.corp.example 16 | grep -o 'rcode=[-0-9]*' | cut -d= -f2)"
 else
-  echo "   dns_qtype_allowlist=ABSENT (python3-unbound not installed): 4 allowlist arms NOT RUN, not counted"
+  echo "   dns_qtype_allowlist=ABSENT ($(grep -o 'dns_qtype_probe=[^ ]*' <<<"$DNSUP")): 4 allowlist arms NOT RUN, not counted"
   c0=$(compq)
   echo "   measured without allowlist: AXFR rcode=$(xrun -- python3 $TOOLS/dnsq.py 169.254.73.1 corp.example 252 | grep -o 'rcode=[-0-9]*' | cut -d= -f2)" \
        "type99 rcode=$(xrun -- python3 $TOOLS/dnsq.py 169.254.73.1 dc.corp.example 99 | grep -o 'rcode=[-0-9]*' | cut -d= -f2)" \

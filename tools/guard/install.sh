@@ -44,6 +44,24 @@
 # enabled prints a WARN here and makes `sw-guard verify` grade the stack
 # DEGRADED (GEIGER GF-2); it is never a refusal.
 # Never touches ssh, sudoers, passwords or any jumpbox. Value-free.
+#
+# Event-host checklist (operator, days before; nothing here does these):
+#   [ ] confirm unbound AppArmor profile on the event host. Debian/Kali ship a
+#       profile `unbound` attached by path to /usr/sbin/unbound that lets it
+#       read only its own trees; enforced, sw-ns's two DNS instances (config
+#       under /run/swarnam) die at start, and `sw-guard ns-up` then FAILs with
+#       `sw-ns dns-up verdict=FAIL reason=dns_instance_dead instance=<kind>
+#       log=...Permission_denied` (s4e5 D2-A; before it this misreported
+#       DEGRADED with pids). Check: `sudo aa-status | grep -c unbound`
+#       (0: no profile loaded) and whether it is listed under enforce mode.
+#       Enforced: `sudo aa-complain unbound`, or a local profile override
+#       that lets unbound read /run/swarnam; then `sudo sw-guard ns-up` must
+#       print dns-up verdict=PASS (or DEGRADED with dns_qtype_allowlist=ABSENT
+#       and its probe= reason, the allowlist alone missing).
+#   [ ] the query-type allowlist: unbound built with its python module
+#       (`unbound -V` lists python under Linked modules) and python3-unbound
+#       installed; dns-up reads dns_qtype_allowlist=LIVE only when its probe
+#       saw the module refuse a non-allowlisted type (s4e5 D3-B).
 set -u
 umask 022
 HERE=$(cd "$(dirname "$0")" && pwd -P)

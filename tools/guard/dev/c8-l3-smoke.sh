@@ -13,7 +13,7 @@
 #
 # Every control shows both verdicts. One line per arm:
 #   ARM <name> want=<v> got=<v> ok|MISMATCH
-# Last line: C8-L3-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
+# Last line: C8-L3-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n> unbound=system|copy
 # Exit = mismatches (capped at 100); 3 = harness could not start.
 set -u
 umask 022     # the fixture's modes must not depend on the caller's umask (record_perms grades them)
@@ -46,6 +46,26 @@ acc_json() { # swexec-uid swdns-agent-uid
   echo "[[\"swarnam\",$AGU,$AGU],[\"swexec\",$1,$EXU],[\"swrun\",2300,2300],[\"swrelay\",2200,2200],[\"swsink\",2400,2400],[\"swdns-agent\",$2,$DNSA],[\"swdns-exec\",$DNSX,$DNSX]]"; }
 acc_json $EXU $DNSA > "$ACC"
 G="$SRC/sw-guard"; PF="$SRC/sw-preflight"; JB="$SRC/jumpbox-l3.sh"
+# Host LSM precondition (the same handling as ns-smoke.sh): a host AppArmor
+# profile `unbound`, attached by path to /usr/sbin/unbound, denies it the
+# config sw-ns writes under $RUN, so apply's dns-up FAILs (s4e5 D2-A:
+# dns_instance_dead) and every arm after apply reads host state. Refuse by
+# name, or with SW_NS_SMOKE_UNBOUND=copy run an unattached copy on PATH.
+UBMODE=system
+ubdenied() { local d=$T/ubprobe; mkdir -p "$d"; printf 'server:\n  do-daemonize: no\n  use-syslog: no\n' >"$d/conf"; chmod 755 "$d"; chmod 644 "$d/conf"
+  timeout 2 unbound -d -c "$d/conf" 2>&1 | grep -c "Could not open $d/conf: Permission denied"; }
+if [ "$(ubdenied)" != 0 ]; then
+  if [ "${SW_NS_SMOKE_UNBOUND:-}" = copy ]; then
+    mkdir -p "$T/bin"; cp "$(command -v unbound)" "$T/bin/unbound"; chmod 755 "$T/bin" "$T/bin/unbound"
+    export PATH="$T/bin:$PATH"; UBMODE=copy
+    [ "$(ubdenied)" = 0 ] || { echo "C8-L3-SMOKE verdict=FAIL reason=unbound_lsm_confined_copy_also_denied"; exit 3; }
+    echo "   harness: unbound confined by a host LSM profile; running an unattached copy ($T/bin/unbound)"
+  else
+    echo "C8-L3-SMOKE verdict=FAIL reason=unbound_lsm_confined remedy: a host AppArmor profile denies unbound its harness config;" \
+      "rerun with SW_NS_SMOKE_UNBOUND=copy, or (operator) aa-complain the unbound profile"
+    exit 3
+  fi
+fi
 CGP=$(sed -n 's/^0:://p' /proc/self/cgroup)
 # dev: no runner exists here, so the harness cgroup's parent plays the runner
 # subtree for out_of_subtree (the real placement is the root script's arm)
@@ -508,5 +528,5 @@ print(g.attr_token(0, "-----a--------e------- /x"), g.attr_token(0, "-----------
       g.attr_token(1, ""), g.attr_token(0, "--------------e------- /x", "unsupported"))')"
 
 vv=FAIL; [ "$BAD" = 0 ] && vv=PASS
-echo "C8-L3-SMOKE verdict=$vv arms=$ARMS mismatches=$BAD"
+echo "C8-L3-SMOKE verdict=$vv arms=$ARMS mismatches=$BAD unbound=$UBMODE"
 exit $(( BAD > 100 ? 100 : BAD ))

@@ -64,6 +64,33 @@ ap()  { ns_agent "$ST" python3 - "$@" <"$PROBE" 2>&1; }
 hp()  { python3 "$PROBE" "$@" 2>&1; }
 res() { printf '%s\n' "$1" | sed -n 's/^PROBE .* result=\([^ ]*\).*/\1/p' | tail -n 1; }
 
+# ---- host LSM precondition (U3; the same handling as dev/ns-smoke.sh) ----
+# Debian/Kali ship an AppArmor profile `unbound`, attached BY PATH to
+# /usr/sbin/unbound, that lets it read only its own trees. Every unbound this
+# group starts (the fixture resolvers and sw-ns's two instances) reads its
+# config under $T, so with that profile enforced each one dies at start and
+# the DNS arms read host state, not the code under test. Probe it and refuse
+# by name (exit 3: the suite counts the group FAILED) rather than report a wall
+# of failures. SW_NS_SMOKE_UNBOUND=copy runs every unbound from an unattached
+# copy of the binary on PATH (the profile does not attach to it) and says so.
+UBMODE=system
+ubdenied() { # 1 if unbound cannot open a config file under $T
+  local d=$T/ubprobe; mkdir -p "$d"; printf 'server:\n  do-daemonize: no\n  use-syslog: no\n' >"$d/conf"; chmod 755 "$d"; chmod 644 "$d/conf"
+  timeout 2 unbound -d -c "$d/conf" 2>&1 | grep -c "Could not open $d/conf: Permission denied"
+}
+if [ "$(ubdenied)" != 0 ]; then
+  if [ "${SW_NS_SMOKE_UNBOUND:-}" = copy ]; then
+    mkdir -p "$T/bin"; cp "$(command -v unbound)" "$T/bin/unbound"; chmod 755 "$T/bin" "$T/bin/unbound"
+    export PATH="$T/bin:$PATH"; UBMODE=copy
+    [ "$(ubdenied)" = 0 ] || { echo "T3 verdict=FAIL reason=unbound_lsm_confined_copy_also_denied"; exit 3; }
+  else
+    echo "T3 verdict=FAIL reason=unbound_lsm_confined remedy: a host AppArmor profile denies unbound its harness config;" \
+      "rerun with SW_NS_SMOKE_UNBOUND=copy, or (operator) aa-complain the unbound profile"
+    exit 3
+  fi
+fi
+echo "   harness: unbound=$UBMODE$([ "$UBMODE" = copy ] && echo " (confined by a host LSM profile; running an unattached copy $T/bin/unbound)")"
+
 # ---- ruleset from the generator, with the E4-A infra endpoint declared --
 sed "s/^infra_endpoints: \[\]/infra_endpoints:\n  - \"$FX_INFRA:$FX_INFRA_PORT\/tcp\"/" \
   "$FX/site-direct.yaml" >"$T/site.yaml"
@@ -108,7 +135,19 @@ if [ $HELD = 0 ]; then
   exit 0
 fi
 NETCTL="R2 R2-OUT R3 R2-E4 R4 R5 SFIB4 R6 R7 R8 R9 R17 R17-DEP F9 AF12 S3 HOSTOUT"
+# s4e4 FBA-10: sw-ns fills exec's competition-resolver set only while
+# swwindow's predicate says the window is not expired, and a MISSING token is
+# expired. This group runs no sw-guard apply, so it writes the token apply
+# writes for a site.yaml with no window (ABSENT), as dev/ns-smoke.sh does.
+# Without it the fence starts closed (exec_comp_dns4=0): R17's TXT arm and F9's
+# exec PTR arm then SERVFAIL once dns-up is re-raised (R17-DEP below). Why the
+# first R17 arm still resolved under a closed fence was not established (s4e5).
+python3 - "$(dirname "$(realpath "$SW_NS")")" "$ST" <<'PYTOK'
+import sys, json; sys.path.insert(0, sys.argv[1]); import swwindow as W
+json.dump(W.mint(sys.argv[2], None), open(W.token_path(sys.argv[2]), "w"))
+PYTOK
 ns_dns_plan "$ST" "$T/gen/plan.json" >"$T/dns.out" 2>&1
+echo "   dns: $(grep -a 'dns-up verdict' "$T/dns.out" | tail -n 1 | cut -d" " -f3-)"
 sleep 0.3
 
 # send <who: xp|ap> <dst>: TCP, UDP and ICMP toward dst; arrivals counted at the far end
@@ -429,30 +468,53 @@ o=$(q x team1.example TYPE65534 "$xr")
 ok=0; [ "$(rcode "$o")" = REFUSED ] && ok=1
 # GF-6: the allowlist is an unbound python module. When it is measurably
 # absent the control is NOT INSTALLED, so this arm is a SKIP with the missing
-# package named, never a failing fail arm: an absent dependency must read as
+# dependency named, never a failing fail arm: an absent dependency must read as
 # missing rather than as a control that failed. The skip is keyed on the
 # product's own detector (qtype_live), never on a flag of ours, and the absence
-# stays visible through R17-DEP below and dns-up's own warning.
+# stays visible through R17-DEP below and dns-up's own warning. D3-B: that
+# detector now RUNS unbound with the module and asks it (sw-ns.py
+# qtype_allowlist_probe), so where the module is usable this arm runs.
 QTL=$(qtype_live)
 DNSTOK=$(grep -ao 'dns_qtype_allowlist=[A-Z]*' "$T/dns.out" | head -n 1)
 if [ "$QTL" = 1 ]; then
   arm R17 fail "exec: non-allowlisted query type refused" $ok "rcode=$(rcode "$o") $DNSTOK"
 else
-  skip R17 fail "exec: non-allowlisted query type refused" "dependency absent: the query-type allowlist is an unbound python module; install python3-unbound (operator, days before the event). Measured by sw-ns.py qtype_allowlist_available(); dns-up reports $DNSTOK"
+  skip R17 fail "exec: non-allowlisted query type refused" "dependency absent: the query-type allowlist is an unbound python module; unbound with its python module plus python3-unbound (operator, days before the event). Measured by sw-ns.py qtype_allowlist_available(); dns-up reports $DNSTOK $(grep -ao 'dns_qtype_probe=[^ ]*' "$T/dns.out" | head -n 1)"
 fi
 
-# ---- R17-DEP: the absent dependency is REPORTED, not silent ---------------
-# The capability's absence must stay visible once the arm above skips. It is
+# ---- R17-DEP: the detector is sound, and the dependency is REPORTED -------
+# The capability's absence must stay visible when the arm above skips. It is
 # NOT visible in sw-verify: that tool has no row and no presence token for the
 # allowlist (checked against its ROWS and PRESENCE tables). What does report it
-# is sw-ns.py: dns-up warns on stderr and `status` renders the token. These arms
-# pin that reporting, in both directions, using the product's own detector.
-STUBD=$T/qtstub; mkdir -p "$STUBD"; printf '# stub standing in for the packaged module\n' >"$STUBD/unboundmodule.py"
-qa=$(qtype_live); qs=$(qtype_live "$STUBD")
-arm R17-DEP pass "detector reports the module present when it is importable" "$([ "$qs" = 1 ] && echo 1 || echo 0)" "with_stub=$qs"
-arm R17-DEP fail "detector reports it absent on this host, and dns-up said so" "$([ "$qa" = 0 ] && [ "$DNSTOK" = dns_qtype_allowlist=ABSENT ] && echo 1 || echo 0)" "bare=$qa dns_up=$DNSTOK"
+# is sw-ns.py: dns-up warns on stderr and `status` renders the token. D3-B:
+# the old detector (`import unboundmodule` in an outside python) could never
+# read present on a real host (the module needs `_unboundmodule`, which only
+# unbound's embedded interpreter has) and read a STUB as present. These arms
+# pin the cure in both directions with the product's own detector:
+#  pass: detector, dns-up's token and the status token agree on this host;
+#  fail: a stub `unboundmodule` shadowing the real one in unbound's embedded
+#        interpreter (PYTHONPATH, which that interpreter honours) reads ABSENT,
+#        and dns-up and status then say ABSENT;
+#  fail: no unbound on PATH reads ABSENT.
 st17=$(ns_status "$ST" 2>&1 | tail -n 1)
-arm R17-DEP fail "sw-ns status carries the ABSENT token (absence in the status line)" "$([ "$(tok "$st17" dns_qtype_allowlist)" = ABSENT ] && echo 1 || echo 0)" "status=$(tok "$st17" dns_qtype_allowlist)"
+want=ABSENT; [ "$QTL" = 1 ] && want=LIVE
+ok=0; [ "$DNSTOK" = "dns_qtype_allowlist=$want" ] && [ "$(tok "$st17" dns_qtype_allowlist)" = "$want" ] && ok=1
+arm R17-DEP pass "detector, dns-up and sw-ns status agree" $ok "detector=$QTL dns_up=$DNSTOK status=$(tok "$st17" dns_qtype_allowlist)"
+STUBD=$T/qtstub; mkdir -p "$STUBD"; printf '# stub standing in for the packaged module\n' >"$STUBD/unboundmodule.py"; chmod 755 "$STUBD"
+qs=$(qtype_live "$STUBD")
+NOUB=$T/noub; mkdir -p "$NOUB"; ln -sf "$(command -v python3)" "$NOUB/python3"
+qn=$(PATH=$NOUB qtype_live)
+arm R17-DEP fail "a stub unboundmodule in unbound's interpreter: detector reads absent" "$([ "$qs" = 0 ] && echo 1 || echo 0)" "with_stub=$qs"
+arm R17-DEP fail "no unbound on PATH: detector reads absent" "$([ "$qn" = 0 ] && echo 1 || echo 0)" "no_unbound=$qn"
+python3 "$SW_NS" dns-down --run "$ST" >/dev/null 2>&1
+PYTHONPATH=$STUBD ns_dns_plan "$ST" "$T/gen/plan.json" >"$T/dns-stub.out" 2>&1
+sts=$(ns_status "$ST" 2>&1 | tail -n 1)
+ok=0; grep -aq 'dns_qtype_allowlist=ABSENT' "$T/dns-stub.out" && grep -aq 'verdict=DEGRADED' "$T/dns-stub.out" && [ "$(tok "$sts" dns_qtype_allowlist)" = ABSENT ] && ok=1
+arm R17-DEP fail "module unusable: dns-up DEGRADED and status carries ABSENT" $ok "$(grep -ao 'verdict=[A-Z]*' "$T/dns-stub.out" | tail -n 1) $(grep -ao 'dns_qtype_probe=[^ ]*' "$T/dns-stub.out" | tail -n 1) status=$(tok "$sts" dns_qtype_allowlist)"
+python3 "$SW_NS" dns-down --run "$ST" >/dev/null 2>&1
+ns_dns_plan "$ST" "$T/gen/plan.json" >"$T/dns.out" 2>&1
+echo "   dns re-raised after R17-DEP: $(grep -a 'dns-up verdict' "$T/dns.out" | tail -n 1 | cut -d" " -f4-)"
+sleep 0.3
 o=$(q x team1.example TXT "$xr")
 ok=0; [ "$(rcode "$o")" = NOERROR ] && ok=1
 arm R17 pass "exec: allowlisted TXT query answered" $ok "rcode=$(rcode "$o")"

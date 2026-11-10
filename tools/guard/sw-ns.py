@@ -63,7 +63,11 @@ What this file builds (design S4E-DESIGN.md r3 section 3 and 4.2, addendum A1):
                 Exec instance: competition zones to competition resolvers with
                 a query-type ALLOWLIST (unbound python module), everything else
                 to the upstreams. `dns-zone-add` reloads the exec instance only
-                (FI-6).
+                (FI-6). After start each instance is VERIFIED (D2-A): its
+                process alive and a query answered on its own listen address;
+                a dead or non-serving instance is verdict=FAIL with a named
+                reason (dns_instance_dead / dns_instance_not_serving), never
+                DEGRADED with its pids.
   limits        task and memory limits sized from the host, tunable; end-cause
                 classification `oom_kill` / `tasks_max` from cgroup event
                 counters (P4-5), never a low fixed TasksMax.
@@ -88,11 +92,14 @@ import json
 import os
 import platform
 import re
+import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 # ----------------------------------------------------------------------------
@@ -1560,11 +1567,131 @@ def _ip(s):
     return str(ipaddress.ip_address(s))
 
 
+QTYPE_MODULE_SRC = os.path.join(os.path.dirname(os.path.realpath(__file__)), "units", "unbound-qtype-allow.py")
+QTYPE_MODULE_NAME = "unbound-qtype-allow.py"
+_UB_PREFIX = re.compile(r"^\[\d+\] \S+\[[\d:]+\] ")   # "[ts] unbound[pid:tid] "
+
+
+def _dns_ask(addr, port, name, qtype, timeout):
+    """One UDP DNS query; the rcode of a reply carrying our id, else None."""
+    qid = int.from_bytes(os.urandom(2), "big")
+    q = b"".join(bytes([len(x)]) + x.encode() for x in name.rstrip(".").split(".") if x) + b"\0"
+    pkt = struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0) + q + struct.pack("!HH", qtype, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.settimeout(timeout)
+        s.sendto(pkt, (addr, port))
+        t_end = time.time() + timeout
+        while time.time() < t_end:
+            data = s.recv(4096)
+            if len(data) >= 12:
+                rid, flags = struct.unpack("!HH", data[:4])
+                if rid == qid and flags & 0x8000:
+                    return flags & 0xF
+    except OSError:
+        return None
+    finally:
+        s.close()
+    return None
+
+
+def qtype_allowlist_probe(timeout=4.0):
+    """(usable, why). D3-B: the allowlist is usable only if the unbound that
+    sw-ns will exec (first `unbound` on PATH) can load the module AND run it:
+    unbound built with its python module, `unboundmodule` importable by the
+    interpreter unbound EMBEDS (it needs `_unboundmodule`, which exists only
+    inside unbound, so no outside `import` can answer this), and the script
+    itself working. Measured by running that unbound on a throwaway config,
+    127.0.0.1 and a free port, with the real script and a probe zone, and
+    asking it two types for one name in that zone: an allowlisted type (A)
+    must NOT come back REFUSED and a non-allowlisted one (65534) MUST. Only
+    the module discriminates by type, so the pair cannot be satisfied by an
+    access-control refusal or by a module that loads but cannot operate (a
+    stub `unboundmodule` passes init and fails every query). The probe name
+    sits under a made-up TLD that no unbound default local zone covers (as
+    `invalid.` is), so it reaches the module. No egress: the
+    only forwarder is 127.0.0.1, which unbound will not query
+    (do-not-query-localhost default). Anything else is False with a reason."""
+    ub = shutil.which("unbound")
+    if not ub:
+        return False, "unbound_not_found"
+    d = tempfile.mkdtemp(prefix="sw-qtprobe-")
+    p = None
+    try:
+        shutil.copyfile(QTYPE_MODULE_SRC, os.path.join(d, QTYPE_MODULE_NAME))
+        with open(os.path.join(d, "zones.json"), "w") as f:
+            json.dump(["qtprobe.sw-ns-probe."], f)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        except OSError:
+            return False, "probe_no_loopback"
+        finally:
+            s.close()
+        with open(os.path.join(d, "unbound.conf"), "w") as f:
+            f.write("\n".join([
+                "server:", "  interface: 127.0.0.1", f"  port: {port}", "  do-ip6: no", "  do-tcp: no",
+                '  username: ""', '  chroot: ""', f'  directory: "{d}"', f'  pidfile: "{d}/unbound.pid"',
+                "  use-syslog: no", '  logfile: ""', "  do-daemonize: no",
+                '  module-config: "python iterator"',
+                "python:", f'  python-script: "{os.path.join(d, QTYPE_MODULE_NAME)}"',
+                "forward-zone:", '  name: "."', "  forward-addr: 127.0.0.1@9", "  forward-first: no", ""]))
+        env = dict(os.environ, SW_DNS_ZONES_FILE=os.path.join(d, "zones.json"))
+        log = open(os.path.join(d, "probe.log"), "wb")
+        p = subprocess.Popen([ub, "-d", "-c", os.path.join(d, "unbound.conf")], env=env,
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        log.close()
+        t_end = time.time() + timeout
+        while time.time() < t_end:
+            if p.poll() is not None:
+                try:
+                    with open(os.path.join(d, "probe.log"), errors="replace") as f:
+                        lines = [x for x in f.read().splitlines() if x.strip()]
+                    last = ([x for x in lines if " error: " in x] or lines)[:1]
+                except OSError:
+                    last = []
+                tail = re.sub(r"[^A-Za-z0-9_.:-]+", "_", _UB_PREFIX.sub("", last[0]).strip())[:120] if last else ""
+                return False, "probe_unbound_exited" + (":" + tail if tail else "")
+            rc_bad = _dns_ask("127.0.0.1", port, "qtprobe.sw-ns-probe.", 65534, 0.3)
+            if rc_bad is None:
+                time.sleep(0.1)
+                continue
+            rc_ok = _dns_ask("127.0.0.1", port, "qtprobe.sw-ns-probe.", 1, 0.5)
+            if rc_bad == 5 and rc_ok is not None and rc_ok != 5:
+                return True, "module_refused_unlisted_type"
+            return False, f"probe_rcodes_{rc_bad}_{rc_ok}"
+        return False, "probe_no_answer"
+    except OSError as e:
+        return False, "probe_error_" + (errno.errorcode.get(e.errno, "os") if e.errno else "os").lower()
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+            p.wait()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def qtype_allowlist_available():
-    """The exec instance's query-type allowlist is an unbound python module;
-    unbound needs its core `unboundmodule` (package python3-unbound)."""
-    r = subprocess.run([sys.executable, "-c", "import unboundmodule"], capture_output=True)
-    return r.returncode == 0
+    """True only when the exec instance's query-type allowlist module is
+    genuinely usable by the unbound sw-ns runs (qtype_allowlist_probe)."""
+    return qtype_allowlist_probe()[0]
+
+
+def stage_qtype_module(run):
+    """The exec instance reads its python module from its OWN dns directory,
+    a copy staged here, never from the guard tree: the instance runs as
+    swdns-exec, and run from a checkout (dev, the harnesses) the guard tree
+    sits under an operator home that is often mode 0700 (this host's is), so
+    a module read from there kills the instance the moment the allowlist is
+    live. The installed tree (/opt/swarnam/guard, umask 022) is readable, so
+    there this only means the instance reads nothing outside its own
+    directory. Returns the staged path."""
+    d = dns_dir(run, "exec")
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    dst = os.path.join(d, QTYPE_MODULE_NAME)
+    shutil.copyfile(QTYPE_MODULE_SRC, dst)
+    os.chmod(dst, 0o644)
+    return dst
 
 
 def unbound_conf(kind, listen, peer_net, upstreams, zones, ddir, pymod, agent_refuse=()):
@@ -1720,6 +1847,13 @@ def _start_unbound(run, kind, conf_text, zones, egress=(), cgroup_root=None, acc
     if chk.returncode != 0:
         raise NsError(f"unbound_checkconf_{kind}:{chk.stdout.strip()[:200]}")
     env = dict(os.environ, SW_DNS_ZONES_FILE=os.path.join(d, "zones.json"))
+    # where this start's output begins in the (appended) logs, for D2-A's report
+    log_off = {}
+    for name in ("stderr.log", "unbound.log"):
+        try:
+            log_off[name] = os.path.getsize(os.path.join(d, name))
+        except OSError:
+            log_off[name] = 0
     log = open(os.path.join(d, "stderr.log"), "ab")
     for f in [d] + [os.path.join(d, x) for x in os.listdir(d)]:
         os.chown(f, acct["uid"], acct["gid"])
@@ -1740,7 +1874,7 @@ def _start_unbound(run, kind, conf_text, zones, egress=(), cgroup_root=None, acc
     else:
         pid = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                start_new_session=True).pid
-    return {"pid": pid, "start": _proc_start_time(pid), "cgroup": cg}
+    return {"pid": pid, "start": _proc_start_time(pid), "cgroup": cg, "log_off": log_off}
 
 
 def cmd_dns_up(a):
@@ -1761,19 +1895,21 @@ def cmd_dns_up(a):
             die("dns_bad_agent_refuse_zone")
         agent_refuse.append(z.rstrip(".").lower() + ".")
     agent_refuse = sorted(set(agent_refuse))
-    pymod = os.path.join(os.path.dirname(os.path.realpath(__file__)), "units", "unbound-qtype-allow.py")
-    allowlist = qtype_allowlist_available()
+    allowlist, qwhy = qtype_allowlist_probe()
+    pymod = None
     if not allowlist:
         # Capability first: competition names must still resolve. Run without
         # the allowlist, say so on every status line, never silently.
-        print("SW-NS WARN dns_qtype_allowlist=ABSENT install python3-unbound (operator, days before)",
-              file=sys.stderr, flush=True)
-        pymod = None
+        print(f"SW-NS WARN dns_qtype_allowlist=ABSENT probe={qwhy} remedy: unbound built with its python "
+              "module plus python3-unbound, and unbound not confined away from its run directory "
+              "(operator, days before)", file=sys.stderr, flush=True)
     acct = dns_accounts(a)
     st["dns"] = {"upstreams": upstreams, "zones": zones, "qtype_allowlist": allowlist, "accounts": acct,
                  "agent_refuse": agent_refuse}
     pids = st.setdefault("dns_pids", {})
     try:
+        if allowlist:
+            pymod = stage_qtype_module(a.run)
         ncomp, cfill = apply_dns_egress(st, a.run)   # egress fence first, then the instances
         ag = links["agent"]
         conf = unbound_conf("agent", ag["host_addr"], AGENT["link"], upstreams, {}, dns_dir(a.run, "agent"), None,
@@ -1791,11 +1927,25 @@ def cmd_dns_up(a):
         _dns_stop_all(st, set())
         save_state(a.run, st)
         die(f"dns_up:{e}")
+    # D2-A: a started instance is not a running one (a host LSM profile, a
+    # bind failure or a module that will not load all kill unbound AFTER the
+    # spawn returned a pid). Verify both before any verdict that names pids.
+    bad = verify_dns_instances({"agent": (pids["agent"], ag["host_addr"]), "exec": (pids["exec"], ex["host_addr"])})
+    if bad:
+        kind, why = bad
+        tail = _dns_log_tail(a.run, kind, pids[kind])
+        save_state(a.run, st)
+        _dns_stop_all(st, set())
+        save_state(a.run, st)
+        print(f"SW-NS dns-up verdict=FAIL reason={why} instance={kind}" + (f" log={tail}" if tail else ""),
+              flush=True)
+        sys.exit(1)
     save_state(a.run, st)
-    print(f"SW-NS dns-up verdict={'PASS' if allowlist else 'DEGRADED'} agent_pid={pids['agent']['pid']} "
+    print(f"SW-NS dns-up verdict={'PASS' if allowlist else 'DEGRADED'} instances_serving=2 agent_pid={pids['agent']['pid']} "
           f"exec_pid={pids['exec']['pid']} zones={len(zones)} agent_refused_zones={len(agent_refuse)} agent_competition_resolvers=0 "
           f"dns_qtype_allowlist={'LIVE' if allowlist else 'ABSENT'} dns_uids={acct['agent']['uid']},{acct['exec']['uid']} "
-          f"dns_egress=fenced {DNS_COMP_SET}={ncomp} dns_comp_fill={cfill}")
+          f"dns_egress=fenced {DNS_COMP_SET}={ncomp} dns_comp_fill={cfill}"
+          + ("" if allowlist else f" dns_qtype_probe={qwhy}"))
 
 
 def cmd_dns_zone_add(a):
@@ -1806,9 +1956,7 @@ def cmd_dns_zone_add(a):
     zones = st.get("dns", {}).get("zones", {})
     zones[a.zone.rstrip(".") + "."] = [_ip(x) for x in a.resolver]
     ex = st["links"][a.principal]
-    pymod = os.path.join(os.path.dirname(os.path.realpath(__file__)), "units", "unbound-qtype-allow.py")
-    if not st["dns"].get("qtype_allowlist"):
-        pymod = None
+    pymod = stage_qtype_module(a.run) if st["dns"].get("qtype_allowlist") else None
     d = dns_dir(a.run, "exec")
     conf = unbound_conf("exec", ex["host_addr"], PRINCIPALS[a.principal]["link"], st["dns"]["upstreams"],
                         zones, d, pymod)
@@ -1827,6 +1975,68 @@ def cmd_dns_zone_add(a):
     save_state(a.run, st)
     print(f"SW-NS dns-zone-add verdict=PASS zones={len(zones)} reloaded=exec {DNS_COMP_SET}={ncomp} "
           f"dns_comp_fill={cfill}")
+
+
+DNS_VERIFY_S = 5.0     # D2-A: how long a fresh instance has to answer
+
+
+def _inst_running(inst):
+    """The instance's own process: same start time as recorded and not a
+    zombie (a dead child of this process keeps its /proc entry until reaped)."""
+    try:
+        with open(f"/proc/{inst['pid']}/stat") as f:
+            rest = f.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return False
+    return rest[0] not in ("Z", "X", "x") and rest[19] == inst.get("start")
+
+
+def verify_dns_instances(insts, deadline=DNS_VERIFY_S):
+    """D2-A. insts: {kind: (inst, listen_addr)}. None when every instance is
+    alive AND has answered a query on its own listen address (port 53), else
+    (kind, reason) for the first that is not: dns_instance_dead (its process
+    is gone, or a zombie) or dns_instance_not_serving (alive, no answer
+    within the deadline). Serving is measured, not inferred from a pid: unbound
+    binds and loads its modules before it answers, so an answer of ANY rcode
+    with our id proves the process got through config, bind and module init
+    and is in its event loop. The query is `localhost. A`, which unbound
+    answers from its default local zone, so the check leaves the host for no
+    upstream and does not depend on one being reachable. Sent from the host
+    netns to the instance's address on the host side of its link: the source
+    is that same address (inside the access-control allow), the egress fence
+    passes the reply on `lo`, and the C1 input chain only inspects packets
+    arriving on a veth."""
+    pending = dict(insts)
+    t_end = time.time() + deadline
+    while pending:
+        for kind, (inst, addr) in list(pending.items()):
+            if not _inst_running(inst):
+                return kind, "dns_instance_dead"
+            if _dns_ask(addr, 53, "localhost.", 1, 0.3) is not None:
+                del pending[kind]
+        if pending:
+            if time.time() >= t_end:
+                return sorted(pending)[0], "dns_instance_not_serving"
+            time.sleep(0.1)
+    for kind, (inst, _addr) in insts.items():   # still there after answering
+        if not _inst_running(inst):
+            return kind, "dns_instance_dead"
+    return None
+
+
+def _dns_log_tail(run, kind, inst):
+    """Last line unbound wrote for this instance during THIS start (the logs
+    are appended across starts), sanitised to one token."""
+    for name in ("stderr.log", "unbound.log"):
+        try:
+            with open(os.path.join(dns_dir(run, kind), name), "rb") as f:
+                f.seek((inst.get("log_off") or {}).get(name, 0))
+                lines = [x for x in f.read().decode(errors="replace").splitlines() if x.strip()]
+        except OSError:
+            continue
+        if lines:
+            return re.sub(r"[^A-Za-z0-9_.:/-]+", "_", _UB_PREFIX.sub("", lines[-1]).strip())[:140]
+    return ""
 
 
 def _alive(inst):
