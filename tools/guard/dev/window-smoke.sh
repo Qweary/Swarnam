@@ -903,10 +903,115 @@ finally:
       p.wait()
 PY
 
+echo "== G D1-A close shape: infra leftover, the precise set, non-precise links, the timer unit"
+# Geiger D-MUT-A R2 (N07): a test build whose INFRA flush skips a table must
+# still SEE what it left (infra4_left re-reads the kernel over every infra4
+# set Swarnam could own): rc bit 1, 2 left, coarse, exec's link downed.
+# Changed from the precise arm: infra4_left 0 -> 2, precise -> coarse
+setup_net
+python3 - "$G/sw-guard" "$G/sw-guard.inarrow" <<'PY2'
+import sys
+s = open(sys.argv[1]).read()
+a = "    isets = infra4_sets(ours)\n"
+assert s.count(a) == 1
+open(sys.argv[2], "w").write(s.replace(a, "    isets = [x for x in infra4_sets(ours) if x[1] == 'sw_guard']\n"))
+PY2
+arm close_inarrow.mutation_applied 1 "$(grep -c "isets = \[x for x in infra4_sets(ours) if x\[1\] == 'sw_guard'\]" "$G/sw-guard.inarrow")"
+out=$(python3 -I "$G/sw-guard.inarrow" window-close "${GO[@]}" --by timer); rc=$?
+echo "  $out"
+arm close_inarrow.leftover_seen "1 FAIL 2 2 1 coarse 0" "$rc $(tok "$out" verdict) $(tok "$out" infra4_left) $(nelem netdev sw_p_swexec infra4) $(( $(tok "$out" rc) & 1 )) $(tok "$out" close) $(linkup sw-ex0)"
+# Geiger D-MUT-A R2 (N18, N15, N05): a contract with a `none`-with-infra
+# front (sw-fr0: no competition reach, infra only) and, second, an unmapped
+# contract link (sw-lo0). Both REAL veths with blackhole rules; the front's
+# infra sets are in the kernel, so the close is CONFIRMED (precise). A
+# precise close keeps ONLY exec's link up (N18), counts a non-precise
+# competition link raised after it and verify grades it links_up (N15), and
+# never counts an unmapped link precise (N05).
+setup_net
+for l in sw-fr0 sw-lo0; do ip link add $l type veth peer name ${l}p; ip link set $l up; ip link set ${l}p up; done
+ip rule add pref 6 iif sw-fr0 blackhole; ip rule add pref 7 iif sw-lo0 blackhole
+cat > "$T/front.nft" <<'NFT'
+table netdev sw_p_swfront {
+  set infra4 { type ipv4_addr . inet_proto . inet_service; elements = { 192.0.2.31 . tcp . 22 } }
+}
+table inet sw_guard {
+  set infra4_swfront { type ipv4_addr . inet_proto . inet_service; elements = { 192.0.2.31 . tcp . 22 } }
+}
+NFT
+nft -f "$T/front.nft"
+pyarms partG "$G" "$PX" "${CGP#/}/req" "$T/front.nft" <<'PY'
+import sys, os, types, subprocess, tempfile, importlib.machinery, importlib.util
+G, PX, RCG, FRONT = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+sys.path.insert(0, G)
+def load(name, path):
+    ld = importlib.machinery.SourceFileLoader(name, path)
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, ld)); ld.exec_module(m); return m
+M = load("swguard", os.path.join(G, "sw-guard"))
+V = load("swverify", os.path.join(G, "sw-verify.py"))
+def arm(n, want, got):
+    print("ARM %s want=%s got=%s %s" % (n, want, got, "ok" if str(want) == str(got) else "MISMATCH"))
+def up(l):
+    return int(M.link_up(l))
+a = types.SimpleNamespace(prefix=PX, no_systemd=True, test_build=[], runner_cgroup=RCG, runner_pid=None,
+                          accounts=None, subuid=None, by="operator", until=None)
+c = M.Ctx(a); os.makedirs(c.P.run, exist_ok=True)
+gen0, ns0 = M.H.gen_module(), M.H.ns_module()
+M.H.gen_module, M.H.ns_module = (lambda: gen0), (lambda: ns0)
+gen0.PRINCIPALS = list(gen0.PRINCIPALS) + [{"name": "swfront", "ns": "exec", "contract": ("principals", "swfront"),
+                   "competition": "none", "infra": True, "dnat_target": False}]
+ns0.PRINCIPALS = dict(ns0.PRINCIPALS, swfront={"kind": "exec", "host_if": "sw-fr0", "peer_if": "sw-fr0p"})
+sink = V._load_sink()
+base = tempfile.mkdtemp(dir="/mnt")
+def graded(tag):
+    """as partF: sw-verify's grade() over a clean closed fixture whose window
+    facts are the ones window_facts reads from THIS kernel now"""
+    fx = V.build_clean(os.path.join(base, tag), sink)
+    V._win_close()(fx)
+    real = M.window_facts(c)
+    keep = {k: fx.facts["window"][k] for k in ("perm", "timer")}
+    fx.facts["window"] = dict(real, **keep)
+    verdict, v, pres, deg, fails = V.grade(fx.inputs())
+    return "%s %s" % (verdict, v["window"])
+ls = M.window_link_sets()
+arm("front.precise_is_exec_only", "['sw-ex0'] 1", "%s %d" % (ls["precise"], int("sw-fr0" in ls["competition"])))
+# N18: the confirmed close downs the front and keeps ONLY exec's link up
+crc, line = M.window_close(c, "operator")
+print("   " + line)
+arm("front.precise_close_downs_front", "0 precise 1 0 1", "%d %s %d %d %d" % (
+    crc, M.W.read_token(c.P.run)["close"]["coarse"] is False and "precise" or "coarse",
+    up("sw-ex0"), up("sw-fr0"), up("sw-ag0")))
+arm("front.facts_after_close", "0 1 1 0 PASS ok", "%d %d %d %d %s" % (
+    M.window_facts(c)["allow4_elements"], M.window_facts(c)["precise_links"],
+    M.window_facts(c)["precise_links_up"], M.window_facts(c)["coarse_links_up"], graded("front_ok")))
+# N15: the front raised after a precise close is COUNTED (a non-precise
+# competition link up) and verify grades it links_up. Changed from the arm
+# above: coarse_links_up 0 -> 1, PASS ok -> FAIL links_up
+subprocess.run(["ip", "link", "set", "sw-fr0", "up"], check=True)
+arm("front.raised_counted_links_up", "1 FAIL links_up", "%d %s" % (M.window_facts(c)["coarse_links_up"], graded("front_up")))
+# N05: an unmapped contract link (sw-lo0, no principal maps it) is never
+# precise; a confirmed close downs it and FAILs (rc bit 32), exec kept up
+ns0.PRINCIPALS = dict(ns0.PRINCIPALS, swlone={"kind": "exec", "host_if": "sw-lo0", "peer_if": "sw-lo0p"})
+subprocess.run(["nft", "-f", FRONT], check=True)
+subprocess.run(["nft", "add", "element", "netdev", "sw_p_swexec", "allow4", "{ 192.0.2.10/32 }"], check=True)
+ls = M.window_link_sets()
+arm("unmapped.never_precise", "['sw-ex0'] 1", "%s %d" % (ls["precise"], int("sw-lo0" in ls["unmapped"] or "sw-lo0" in ls["competition"])))
+crc, f = M.window_close_actions(c)
+arm("unmapped.close_downs_it", "precise 0 32 1 0 0", "%s %d %d %d %d %d" % (
+    f["close"], crc & 3, crc & 32, up("sw-ex0"), up("sw-fr0"), up("sw-lo0")))
+PY
+for l in sw-fr0 sw-lo0; do ip link del $l 2>/dev/null; done; ip rule del pref 6 2>/dev/null; ip rule del pref 7 2>/dev/null
+# Geiger D-MUT-A R2 (N19): the dead-man timer's resume/wake/slack properties
+# (design 3.3 tier A) live only in the unit file; a static read of it
+cp "$SRC/units/sw-window.timer" "$G/units/sw-window.timer"
+[ -n "${SW_TIMER:-}" ] && cp "$SW_TIMER" "$G/units/sw-window.timer"   # a mutated copy under test
+tl() { grep -cxF "$1" "$G/units/sw-window.timer"; }
+arm timer.unit_resume_wake_exact "1 1 1 1" "$(tl Persistent=true) $(tl WakeSystem=true) $(tl AccuracySec=1s) $(tl Unit=sw-window.service)"
+arm timer.unit_no_contrary_lines "0" "$(grep -cE '^(Persistent|WakeSystem|AccuracySec)=' "$G/units/sw-window.timer" | awk '{print $1-3}')"
+
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=150
+PINNED_ARMS=161
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1
