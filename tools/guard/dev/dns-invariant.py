@@ -5,7 +5,9 @@ fence (s4e4 R6-A, Geiger outsider round 5 M1uid M2tcp M3v6 M4pfx M5agent).
 usage: nft -j list table inet swarnam_dns | dns-invariant.py STATE_JSON PREFIX...
 
 STATE_JSON is sw-ns's state file (dns.accounts gives each DNS instance's own
-uid); PREFIX... are the competition prefixes, IPv4 and IPv6.
+uid); PREFIX... are the competition prefixes, IPv4 and IPv6. At least one
+of EACH family is required: none at all, or a family with none, is a FAIL
+(reason unknown_input:no_prefix | no_v4_prefix | no_v6_prefix), never a PASS.
 
 The invariant, over EVERY rule in EVERY chain of the table, any uid, any
 l4proto, ip and ip6:
@@ -153,6 +155,14 @@ def check(doc, state, prefixes):
     comp = [ipaddress.ip_network(p, strict=False) for p in prefixes]
     comp4 = [n for n in comp if n.version == 4]
     comp6 = [n for n in comp if n.version == 6]
+    # s4e5 D1-B: a family with no declared prefix would make every accept of
+    # that family read clean (fail open on the documented CLI): FAIL closed
+    if not comp:
+        raise Unknown("unknown_input:no_prefix")
+    if not comp4:
+        raise Unknown("unknown_input:no_v4_prefix")
+    if not comp6:
+        raise Unknown("unknown_input:no_v6_prefix")
     viol, sets, chains, rules = [], {}, {}, []
     for o in doc.get("nftables", []):
         if not isinstance(o, dict) or len(o) != 1:

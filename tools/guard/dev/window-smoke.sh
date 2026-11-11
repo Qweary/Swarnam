@@ -38,6 +38,11 @@
 #      and its reason= field; the arm set is measured by dev/invariant-mutate.py
 #      (AST mutants of the checker, replayed over this part's live inputs,
 #      plus branch/condition coverage), not by hand-named shapes.
+#      s4e5 D1-B: the INPUT space too (dev/invariant-inputs.py: rule
+#      position, decoration, set kind, destination form per prefix, prefix
+#      class, account shape, judged against an independent oracle on the
+#      real kernel); here, the verdict line must be the checker's last line
+#      (reading ends ` framing=bad` otherwise) and the PREFIX guard is armed.
 #
 # Every control shows both verdicts. One line per arm:
 #   ARM <name> want=<v> got=<v> ok|MISMATCH
@@ -1265,9 +1270,13 @@ echo "== I FBA-10 INVARIANT: every rule of the rendered fence, parsed from nft -
 # alone is visible as exactly that arm.
 # s4e5 D1-A reframe: a SECOND IPv6 prefix, so "first/last v6 prefix only"
 # is a distinct, killable weakening (the per-prefix loop below probes each)
-CP="192.0.2.0/24 198.51.100.0/24 10.0.0.0/8 172.16.0.0/12 fd00:53::/64 fd00:54::/64"
+# s4e5 D1-B (Geiger O06): a NON-private prefix too (100.64.0.0/10, shared
+# address space: is_private False, never internet-routable), so "private
+# prefixes only" is a killable weakening. (Geiger O02): the part-I accounts
+# have gid != uid, so "uid read from gid" is killable.
+CP="192.0.2.0/24 198.51.100.0/24 10.0.0.0/8 172.16.0.0/12 fd00:53::/64 fd00:54::/64 100.64.0.0/10"
 cat > "$RUNP/state.json" <<'JSON'
-{"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2301}, "exec": {"uid": 2302, "gid": 2302}},
+{"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2401}, "exec": {"uid": 2302, "gid": 2402}},
  "upstreams": ["203.0.113.1"], "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"], "ten.example.": ["10.10.10.53"],
  "seventeen.example.": ["172.16.5.53", "172.31.0.53"]}}}
 JSON
@@ -1284,7 +1293,9 @@ inv() { local j o rc rd
         rd="$(printf '%s\n' "$o" | awk '/^VIOL /{x=substr($0, index($0, " why=")+5); gsub(/ /, "", x); if(w=="")fw=x; w=w (w==""?"":",") x}
              /^DNS-INVARIANT /{r=substr($0, index($0, " reason=")+8); gsub(/ /, "", r)
                for(i=2;i<=NF;i++){split($i,k,"="); v[k[1]]=k[2]}
-               print v["verdict"], v["violations"], (w==""?r:w) ((w!="" && r!=fw)?" reason=" r:"")}') rc=$rc"
+               nv++; out=v["verdict"] " " v["violations"] " " (w==""?r:w) ((w!="" && r!=fw)?" reason=" r:"")}
+             {last=$0}
+             END{if(nv) print out ((nv==1 && last ~ /^DNS-INVARIANT /)?"":" framing=bad")}') rc=$rc"
         if [ -n "${SW_INV_SPY:-}" ]; then
           printf '%s\n' "$j" > "$SW_INV_SPY/$INVN.in"; cp "$RUNP/state.json" "$SW_INV_SPY/$INVN.state"
           echo $CP > "$SW_INV_SPY/$INVN.args"; printf '%s\n' "$rd" > "$SW_INV_SPY/$INVN.reading"
@@ -1364,7 +1375,7 @@ ired comp_v6_supernet "FAIL 1 comp_v6_destination" "$R meta skuid $XU ip6 daddr 
 # different family's edge in each order); the reversed list also spells 10/8
 # with host bits, as an operator might type it (the checker reads PREFIX
 # non-strictly)
-CPR="fd00:54::/64 fd00:53::/64 172.16.0.0/12 10.1.2.3/8 198.51.100.0/24 192.0.2.0/24"
+CPR="100.64.0.0/10 fd00:54::/64 fd00:53::/64 172.16.0.0/12 10.1.2.3/8 198.51.100.0/24 192.0.2.0/24"
 pfx_arms() { local tag=$1 i=0 p a; shift
   for p in "$@"; do i=$((i+1))
     a=$(python3 -I -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1], strict=False); print(n.network_address+min(53,n.num_addresses-1))' "$p")
@@ -1373,6 +1384,11 @@ pfx_arms() { local tag=$1 i=0 p a; shift
   done; }
 pfx_arms comp_prefix $CP
 CP="$CPR" pfx_arms comp_prefix_rev $CPR
+# s4e5 D1-B: the PREFIX guard. A family with no declared prefix (or none at
+# all) is a named FAIL, never a PASS, even with a leak of that family loaded
+CP="" ired prefix_none "FAIL 1 unknown_input:no_prefix" "$R meta skuid $XU ip daddr 172.16.5.53 accept"
+CP="fd00:53::/64" ired prefix_v6_only "FAIL 1 unknown_input:no_v4_prefix" "$R meta skuid $XU ip daddr 172.16.5.53 accept"
+CP="172.16.0.0/12" ired prefix_v4_only "FAIL 1 unknown_input:no_v6_prefix" "$R meta skuid $XU ip6 daddr fd00:53::53 accept"
 ired comp_v4_range_low_edge "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr 172.15.255.252-172.16.0.0 accept"
 ired comp_v4_range_high_edge "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr 172.31.255.255-172.32.0.3 accept"
 ired oif_other_accept "FAIL 2 v4_any_destination,v6_any_destination" "$R meta skuid $XU oifname \"sw-rq0\" accept"
@@ -1416,7 +1432,7 @@ ip link del sw-rq0 2>/dev/null; for p in $(cat "$CG/other/cgroup.procs"); do kil
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=280
+PINNED_ARMS=285
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1

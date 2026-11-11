@@ -7,14 +7,22 @@ time. This tool generates the mutants MECHANICALLY from the checker's AST, so
 the arm set is measured against every operator below, not against the shapes
 someone thought of.
 
-usage: python3 -I dev/invariant-mutate.py [--corpus DIR] [--live-confirm N]
-                                         [--jobs N] [--list] [--verbose]
+usage: python3 -I dev/invariant-mutate.py [--corpus DIR] [--inputs DIR]
+                                         [--live-confirm N] [--jobs N] [--list]
+                                         [--verbose]
 
 1. CORPUS. One live `dev/window-smoke.sh` run with SW_INV_SPY=<tmp> captures,
    for every part-I arm, the real `nft -j list table inet swarnam_dns` input
    the checker read, its state file, its prefixes and the arm's reading
    (`verdict violations whys rc=<exit>`). Every inv.* arm of that run must
    read ok. (--corpus DIR reuses a saved capture instead.)
+   s4e5 D1-B: PLUS the generated input space. dev/invariant-inputs.py loads
+   a pairwise-complete covering array and the full destination sub-space
+   into the real kernel, judges the shipped checker against an independent
+   oracle (it must PASS, rc 0), and saves every case as gen.<id>.*; those
+   cases are replayed here exactly like the captured arms, so a mutant is
+   killed by an INPUT axis the hand-made fixture never varied. (--inputs DIR
+   reuses a saved generation.) Kills on them are named gen.<id>.
 2. FIDELITY. The shipped checker, and the shipped checker re-emitted from its
    own AST (ast.unparse, the form every mutant is written in), are replayed
    over the corpus; every replayed reading must equal the live one byte for
@@ -59,7 +67,9 @@ usage: python3 -I dev/invariant-mutate.py [--corpus DIR] [--live-confirm N]
 6. LIVE CONFIRM. Every SURVIVED mutant, and N killed ones (spread over the
    list), are run through the FULL live window-smoke with SW_INVARIANT=<the
    mutant copy>; its set of MISMATCHing inv.* arms must equal the replay's
-   prediction (default N=3).
+   prediction (default N=3), AND dev/invariant-inputs.py --checker <the
+   mutant> --compare <the generation> must report exactly the predicted
+   gen.* kills on the real kernel.
 7. COVERAGE. The shipped checker, instrumented by AST (every if / elif /
    conditional-expression test, every and/or operand, every comprehension
    filter, every any()/all() element, every for loop entered-or-empty, every
@@ -91,6 +101,7 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHECKER = os.path.join(HERE, "dns-invariant.py")
 SMOKE = os.path.join(HERE, "window-smoke.sh")
+INPUTS = os.path.join(HERE, "invariant-inputs.py")
 
 # ---------------------------------------------------------------------------
 # EQUIVALENT mutants. Key: (function, operator, original source, mutated
@@ -117,20 +128,18 @@ EQUIV_REASONS = {
     'NFNAME': 'UNREACHABLE: nft names only nfproto 2 ("ipv4") and 10 ("ipv6"); 0,1,3,4,5,7,12,255 all list as integers (probed), so no string outside m reaches the check',
     'MAIN': "SEMANTICALLY IDENTICAL: the checker is only ever run as a script, where __name__ is '__main__'",
     'METAINFO': 'SEMANTICALLY IDENTICAL on real output: nft -j always emits the metainfo object first, and the loop skips metainfo',
-    'EXC': 'UNREACHABLE: no KeyError/TypeError/AttributeError found reachable from nft-loaded JSON (Geiger N48 probes; every value shape nft emits is caught by an Unknown raise first: skuid/nfproto sets with ranges hit the type checks before hashing). An uncaught one prints no verdict line and exits 1, so it still fails closed',
+    'EXC': "UNREACHABLE for TypeError and AttributeError only: no path found from nft output (Geiger N48 and S4E5 probes; every value shape nft emits is caught by an Unknown raise first: skuid/nfproto sets with ranges hit the type checks before hashing). KeyError IS reachable and is NOT claimed: nft accepts a JSON rule with \"expr\": [] and lists it with no expr key (gen.x.M087_rule_without_expr kills the dropped-KeyError mutant). An uncaught TypeError/AttributeError prints no verdict line and exits 1, so it still fails closed",
     'MVAL': 'SEMANTICALLY IDENTICAL: the values of the fams() map are never read (it is used only for membership)',
-    'XVER': 'SEMANTICALLY IDENTICAL: ipaddress overlaps() between networks of different IP versions is False, so a v6 prefix in the v4 list (or the reverse) can never match',
     'FALLTHRU': 'SEMANTICALLY IDENTICAL on stdout and exit status: the fail-closed line is already printed; falling through reaches the unbound `nr`, and the uncaught UnboundLocalError exits 1 (traceback on stderr only)',
     'HANDLE': "SEMANTICALLY IDENTICAL for the verdict: changes only the diagnostic handle= field of a VIOL line, which no consumer reads (window-smoke's reading takes why= only; handles differ per load)",
     'REDUNDANT': "SEMANTICALLY IDENTICAL: every daddr match sets r['fam'] (line 138), so `r['fam'] is None` already implies d4 and d6 are None; the dropped conjunct is redundant",
     'NCZERO': "SEMANTICALLY IDENTICAL: nc == 0 with nr > 0 cannot reach this line (every rule's chain must be listed, or unknown_chain raises first), so `nr == 0 or nc == 0` equals `nr == 0`",
     'STRICT': 'UNREACHABLE: nft emits a single address as a plain string (no /len) and a prefix with host bits cleared (`ip daddr 172.16.5.53/12` lists as 172.16.0.0/12), so strict parsing never differs',
-    'L138': "UNREACHABLE: the `else` branch of line 138 needs a family set BEFORE a daddr match. nft drops a redundant `meta nfproto ipv4` before `ip daddr` (lists without it), refuses a conflicting one, even through a set ('conflicting network layer protocols specified: ip6 vs. ip' for `meta nfproto ipv6|{ ipv6 }|{ ipv4, ipv6 } ip daddr ...`), and refuses ip+ip6 daddr in one rule",
+    'L138': "SEMANTICALLY IDENTICAL on real output (S4E5 D1-B, corrected): the `else` of the daddr family update IS reached, because nft KEEPS a `meta nfproto` before `ip daddr` when a statement sits between them (`meta nfproto ipv4 counter ip daddr ...`; gen.x.M906_nfproto_counter_daddr and every nfproto_kept generated case). But only a CONSISTENT family gets there: nft refuses a conflicting one on both paths, through a counter and through a set ('conflicting network layer protocols specified': gen.x.refuse_nfproto6_counter_ipdaddr, gen.x.refuse_nfprotoset_counter_ipdaddr), so r['fam'] there already equals {fam}, and `&`, `|` and replacing it by frozenset([fam]) all give {fam}. (The earlier ground, that nft drops every nfproto before a daddr, was false: Geiger S4E5 M906.)",
 }
 EQUIV = {
     ('<module>', 'if', "if __name__ == '__main__': ...", 'test->True'): EQUIV_REASONS['MAIN'],  # M004
     ('check', 'slice', "doc.get('nftables', [])", "list(doc.get('nftables', []))[1:]"): EQUIV_REASONS['METAINFO'],  # M063
-    ('main', 'exc', 'try: ...', 'drop KeyError from `except (ValueError, KeyError, TypeError, AttributeError)`'): EQUIV_REASONS['EXC'],  # M087
     ('main', 'exc', 'try: ...', 'drop TypeError from `except (ValueError, KeyError, TypeError, AttributeError)`'): EQUIV_REASONS['EXC'],  # M088
     ('main', 'exc', 'try: ...', 'drop AttributeError from `except (ValueError, KeyError, TypeError, AttributeError)`'): EQUIV_REASONS['EXC'],  # M089
     ('<module>', 'const', "'index'", "'index_MUT'"): EQUIV_REASONS['E6'],  # M110
@@ -169,8 +178,6 @@ EQUIV = {
     ('parse_rule', 'bool', "set(body) != {'op', 'left', 'right'} or body['op'] != '=='", "body['op'] != '=='"): EQUIV_REASONS['MATCHKEYS'],  # M313
     ('parse_rule', 'bool', "isinstance(L, dict) and set(L) == {'meta'} and (set(L['meta']) == {'key'})", "set(L) == {'meta'} and set(L['meta']) == {'key'}"): EQUIV_REASONS['LEFT'],  # M317
     ('parse_rule', 'bool', "isinstance(L, dict) and set(L) == {'meta'} and (set(L['meta']) == {'key'})", "isinstance(L, dict) and set(L) == {'meta'}"): EQUIV_REASONS['LEFT'],  # M319
-    ('check', 'if', ' for n in comp if n.version == 4', ' for n in comp if True'): EQUIV_REASONS['XVER'],  # M344
-    ('check', 'if', ' for n in comp if n.version == 6', ' for n in comp if True'): EQUIV_REASONS['XVER'],  # M350
     ('check', 'bool', 'not isinstance(o, dict) or len(o) != 1', 'not isinstance(o, dict) and len(o) != 1'): EQUIV_REASONS['SHAPE_OBJ'],  # M353
     ('check', 'bool', 'not isinstance(o, dict) or len(o) != 1', 'len(o) != 1'): EQUIV_REASONS['SHAPE_OBJ'],  # M354
     ('check', 'bool', 'not isinstance(o, dict) or len(o) != 1', 'not isinstance(o, dict)'): EQUIV_REASONS['SHAPE_OBJ'],  # M355
@@ -212,13 +219,11 @@ EQUIV = {
     ('check', 'empty', 'set(b)', 'set()'): EQUIV_REASONS['E6'],  # M857
     ('check', 'const', "'chain'", "'chain_MUT' #3"): EQUIV_REASONS['RULE_CHAIN'],  # M859
     ('parse_rule', 'const', "'unknown_value:daddr_family'", "'unknown_value:daddr_family_MUT'"): EQUIV_REASONS['E3'],  # M902
-    ('parse_rule', 'empty', '{fam}', 'set()'): EQUIV_REASONS['L138'],  # M906
     ('check', 'binop', "'unknown_rule_key:' + ','.join(sorted(set(b) - RULE_KEYS))", "'unknown_rule_key:'"): EQUIV_REASONS['E6'],  # M913
     ('parse_rule', 'slice', 'l', 'list(l)[:1]'): EQUIV_REASONS['E3'],  # M942
     ('parse_rule', 'slice', 'l', 'list(l)[-1:]'): EQUIV_REASONS['E3'],  # M943
     ('parse_rule', 'slice', 'l', 'list(l)[1:]'): EQUIV_REASONS['E3'],  # M944
     ('parse_rule', 'slice', 'l', 'list(l)[:-1]'): EQUIV_REASONS['E3'],  # M945
-    ('parse_rule', 'const', "'fam'", "'fam_MUT' #7"): EQUIV_REASONS['L138'],  # M947
     ('check', 'const', "'unknown_rule_key:'", "'unknown_rule_key:_MUT'"): EQUIV_REASONS['E6'],  # M954
     ('check', 'const', "','", "',_MUT'"): EQUIV_REASONS['E6'],  # M987
     ('check', 'binop', 'set(b) - RULE_KEYS', 'set(b) & RULE_KEYS #2'): EQUIV_REASONS['E6'],  # M988
@@ -252,11 +257,8 @@ UNREACH = {
     ('parse_rule', "x.version != (4 if proto == 'ip' else 6)", 'T'): 'E3: nft refuses a value of the other IP version under ip/ip6 daddr',
     ('parse_rule', "any((x.version != (4 if proto == 'ip' else 6) for x in l))", 'T'): 'E3, as above',
     ('parse_rule', "l is not None and any((x.version != (4 if proto == 'ip' else 6) for x in l))", 'T'): 'E3, as above',
-    ('parse_rule', "r['fam'] is None", 'F'): 'line 138: nft drops a redundant nfproto before a daddr and refuses a conflicting one (and ip+ip6 daddr together)',
-    ('parse_rule', 'nonempty(expr)', 'F'): 'every loaded rule has at least one expression (`add rule ... out` with none is a syntax error)',
+    ('parse_rule', 'nonempty(expr)', 'F'): 'a rule nft lists has a non-empty expr list or NO expr key at all: JSON `"expr": []` is accepted and listed without the key, so b["expr"] raises KeyError before parse_rule is called (gen.x.M087_rule_without_expr; S4E5 corrected reason: the text CLI refusing an empty rule was not the ground)',
     ('check', "nonempty(('agent', 'exec'))", 'F'): 'a constant two-element tuple',
-    ('check', 'nonempty(prefixes)', 'F'): 'PREFIX is argv, not loader output; window-smoke always passes its competition prefixes',
-    ('check', 'nonempty(comp)', 'F'): 'PREFIX is argv; window-smoke always passes both IPv4 and IPv6 prefixes',
     ('check', 'not isinstance(o, dict)', 'T'): 'nft emits every top-level object as an object',
     ('check', 'len(o) != 1', 'T'): 'nft emits every top-level object with one key',
     ('check', 'not isinstance(o, dict) or len(o) != 1', 'T'): 'nft emits every top-level object as a one-key object',
@@ -269,8 +271,8 @@ UNREACH = {
     ('check', "r['d6'] is None", 'F'): "evaluated only when r['fam'] is None, which implies d6 is None",
     ('check', 'nonempty(dns_uids.items())', 'F'): 'a constant two-key dict',
     ('check', "frozenset(['ipv4', 'ipv6'])", 'F'): 'a constant non-empty frozenset',
-    ('check', 'nonempty(comp4)', 'F'): 'PREFIX is argv; window-smoke always passes IPv4 prefixes',
-    ('check', 'nonempty(comp6)', 'F'): 'PREFIX is argv; window-smoke always passes IPv6 prefixes',
+    ('check', 'nonempty(comp4)', 'F'): 'S4E5 D1-B: an empty comp4 raises the PREFIX guard (unknown_input:no_v4_prefix, inv.prefix_v6_only) before any rule is checked, so the per-rule overlap iteration never sees it empty',
+    ('check', 'nonempty(comp6)', 'F'): 'S4E5 D1-B: an empty comp6 raises the PREFIX guard (unknown_input:no_v6_prefix, inv.prefix_v4_only) before any rule is checked',
     ('check', 'nonempty(final.items())', 'F'): 'a constant two-key dict',
     ('main', 'nc == 0', 'T'): 'evaluated only when nr != 0, and a listed rule implies a listed chain (else unknown_chain raised first)',
     ('<module>', "__name__ == '__main__'", 'F'): 'the checker is only run as a script',
@@ -284,8 +286,11 @@ def sha(path):
 
 # --------------------------- reading (window-smoke inv()) ------------------
 def reading(stdout, rc):
-    """window-smoke's awk over the checker's stdout, then ` rc=<exit>`"""
-    out, w, fw, v = [], "", "", {}
+    """window-smoke's awk over the checker's stdout, then ` rc=<exit>`. s4e5
+    D1-B: the verdict line must be the LAST stdout line and the only one
+    (the docstring contract "VIOL lines, then the verdict line"); otherwise
+    the reading ends ` framing=bad` (Geiger O09/O10)."""
+    out, w, fw, v, nv, last = "", "", "", {}, 0, ""
     for line in stdout.split("\n"):
         if line.startswith("VIOL "):
             i = line.find(" why=")
@@ -295,6 +300,7 @@ def reading(stdout, rc):
                 fw = x
             w = w + ("" if w == "" else ",") + x
         if line.startswith("DNS-INVARIANT "):
+            nv += 1
             i = line.find(" reason=")
             r = line[i + 8:] if i >= 0 else line[7:]
             r = r.replace(" ", "")
@@ -302,8 +308,11 @@ def reading(stdout, rc):
                 p = f.split("=")
                 v[p[0]] = p[1] if len(p) > 1 else ""
             extra = " reason=" + r if w != "" and r != fw else ""
-            out.append("%s %s %s%s" % (v.get("verdict", ""), v.get("violations", ""), r if w == "" else w, extra))
-    return "\n".join(out).rstrip("\n") + " rc=%d" % rc
+            out = "%s %s %s%s" % (v.get("verdict", ""), v.get("violations", ""), r if w == "" else w, extra)
+        last = line
+    if nv:
+        out += "" if nv == 1 and last.startswith("DNS-INVARIANT ") else " framing=bad"
+    return out + " rc=%d" % rc
 
 
 def load_corpus(d):
@@ -697,6 +706,14 @@ def coverage(src, arms):
 
 
 # --------------------------- live confirmation ------------------------------
+def live_gen(mpath, gdir):
+    p = subprocess.run([sys.executable, "-I", INPUTS, "--checker", mpath, "--compare", gdir,
+                        "--log", os.path.join(os.path.dirname(mpath), os.path.basename(mpath) + ".gen.log")],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800)
+    m = re.search(r"^GEN-COMPARE mismatches=(\d+) ?(\S*)$", p.stdout.decode("utf-8", "replace"), re.M)
+    return sorted(x for x in (m.group(2).split(",") if m else ["<no-compare-line>"]) if x)
+
+
 def live(mpath):
     env = dict(os.environ, SW_INVARIANT=mpath)
     env.pop("SW_INV_SPY", None)
@@ -720,6 +737,7 @@ def capture(d):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--corpus")
+    ap.add_argument("--inputs", help="reuse a saved dev/invariant-inputs.py --out generation")
     ap.add_argument("--live-confirm", type=int, default=3)
     ap.add_argument("--jobs", type=int, default=max(1, min(8, os.cpu_count() or 1)))
     ap.add_argument("--list", action="store_true")
@@ -749,8 +767,21 @@ def main():
         if n_inv == 0 or n_bad:
             print("INVARIANT-MUTATE generated=%d killed=0 survived=0 equivalent=0 fidelity=FAIL reason=corpus_not_clean rc=3" % len(muts))
             return 3
-    arms = load_corpus(corpus)
-    print("CORPUS arms=%d dir=%s" % (len(arms), corpus))
+    smoke_arms = load_corpus(corpus)
+    gdir = a.inputs
+    if not gdir:
+        gdir = os.path.join(work, "gen")
+        p = subprocess.run([sys.executable, "-I", INPUTS, "--out", gdir, "--jobs", str(a.jobs)],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3600)
+        gv = ([l for l in p.stdout.decode("utf-8", "replace").splitlines() if l.startswith("INVARIANT-INPUTS ")]
+              or ["INVARIANT-INPUTS <none>"])[-1]
+        print("INPUTS %s" % gv)
+        if p.returncode != 0:
+            print("INVARIANT-MUTATE generated=%d killed=0 survived=0 equivalent=0 fidelity=FAIL reason=inputs_not_clean rc=3" % len(muts))
+            return 3
+    gen_arms = load_corpus(gdir)
+    arms = smoke_arms + gen_arms
+    print("CORPUS arms=%d smoke=%d gen=%d dir=%s inputs=%s" % (len(arms), len(smoke_arms), len(gen_arms), corpus, gdir))
 
     # FIDELITY: the shipped checker and its ast.unparse form reproduce every live reading
     bpath = os.path.join(work, "base.py")
@@ -775,7 +806,7 @@ def main():
             f.write(m["code"])
         got = replay_inproc(p, arms, work)
         m["path"] = p
-        m["kills"] = sorted("inv." + n for n in got if got[n] != want[n])
+        m["kills"] = sorted((n if n.startswith("gen.") else "inv." + n) for n in got if got[n] != want[n])
         return m
 
     with ThreadPoolExecutor(a.jobs) as ex:
@@ -819,16 +850,19 @@ def main():
     agree = 0
     for m in conf:
         mism, v, rc = live(m["path"])
+        gmism = live_gen(m["path"], gdir)
         if sha(CHECKER) != orig_sha:
             with open(CHECKER, "wb") as f:
                 f.write(orig_bytes)
             restored[0] = True
-        ok = mism == m["kills"]
+        pi = [k for k in m["kills"] if k.startswith("inv.")]
+        pg = [k for k in m["kills"] if k.startswith("gen.")]
+        ok = mism == pi and gmism == pg
         agree += ok
-        diff = sorted(set(mism) ^ set(m["kills"]))
-        print("LIVE %s predicted_inv_mismatches=%d live_inv_mismatches=%d %s%s | %s rc=%d checker_sha=%s" % (
-            m["id"], len(m["kills"]), len(mism), "agree" if ok else "DISAGREE",
-            "" if ok else " differ=" + ",".join(diff), v, rc, "ok" if sha(CHECKER) == orig_sha else "BAD"))
+        diff = sorted((set(mism) ^ set(pi)) | (set(gmism) ^ set(pg)))
+        print("LIVE %s predicted_inv_mismatches=%d live_inv_mismatches=%d predicted_gen=%d live_gen=%d %s%s | %s rc=%d checker_sha=%s" % (
+            m["id"], len(pi), len(mism), len(pg), len(gmism), "agree" if ok else "DISAGREE",
+            "" if ok else " differ=" + ",".join(diff[:20]), v, rc, "ok" if sha(CHECKER) == orig_sha else "BAD"))
 
     # COVERAGE
     conds, cov_bad = coverage(src, arms)
