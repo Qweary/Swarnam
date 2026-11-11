@@ -24,6 +24,9 @@ FAIL CLOSED: an object, chain, expression, match key, operator or value shape
 this checker does not model is a FAIL (reason unknown_*), never a skip. An
 `oifname "lo"` match is the one destination-free confinement it accepts (a
 packet out of lo is delivered on this host, never to an off-host resolver).
+The one ct match it models is `ct state established` (s4e5 S2, the shipped
+lo shape); it confines no destination. What lo then reaches on this host
+(a local relay) is outside this checker's premise: the reach arms own it.
 
 prints one VIOL line per violation, then
   DNS-INVARIANT verdict=PASS|FAIL rules=<n> chains=<n> violations=<n> reason=<first|none>
@@ -101,9 +104,24 @@ def parse_rule(expr, sets):
             continue
         if k != "match":
             raise Unknown("unknown_expr:" + k)
-        if set(body) != {"op", "left", "right"} or body["op"] != "==":
+        if set(body) != {"op", "left", "right"}:
             raise Unknown("unknown_op:%s" % body.get("op"))
         L, R = body["left"], body["right"]
+        if isinstance(L, dict) and set(L) == {"ct"}:
+            # s4e5 S2: the ONE ct match modelled is the shipped lo shape's
+            # `ct state established` (op in, that single value). It confines
+            # no destination and narrows a drop, so it counts as `other`;
+            # any other ct key, operator or state value fails closed.
+            if L["ct"] != {"key": "state"}:
+                raise Unknown("unknown_match:ct")
+            if body["op"] != "in":
+                raise Unknown("unknown_op:ct:%s" % body["op"])
+            if R != "established":
+                raise Unknown("unknown_value:ct_state")
+            r["other"] = True
+            continue
+        if body["op"] != "==":
+            raise Unknown("unknown_op:%s" % body.get("op"))
         if isinstance(L, dict) and set(L) == {"meta"} and set(L["meta"]) == {"key"}:
             key = L["meta"]["key"]
             if key == "skuid":

@@ -1898,9 +1898,19 @@ def dns_egress_ruleset(acct, links, upstreams, zones, fill=True):
     53 and its own client link. Exec instance: the same plus the competition
     zone resolvers, which it reaches ONLY through the named set
     DNS_COMP_SET (FBA-10; filled when `fill`, declared empty otherwise).
-    Anything else that uid sends is dropped, so a mutated or compromised
-    config cannot make the agent instance query a competition resolver.
-    Default drop per uid; no name or address deny list."""
+    On `lo` each uid may only send packets of a connection someone else
+    opened (`ct state established`): an instance answers a local querier
+    (D2-A's health check, root's tools), but the `lo` accept never lets it
+    OPEN a connection to a host listener, so it cannot relay through an
+    unfenced loopback forwarder (a host stub resolver whose uplink is a
+    competition resolver; s4e5 S2). Anything else that uid sends is dropped.
+    So neither a mutated config nor an instance running attacker code can
+    make that uid's packets reach a resolver outside its list, directly or
+    through a loopback relay. Default drop per uid; no name or address deny
+    list. Out of this chain's reach: a socket opened before the uid drop (no
+    production path does); a host listener on that uid's own link addresses,
+    bound there or to the wildcard (the link accept is not narrowed; open
+    item); and the set's contents after load (root only)."""
     comp = sorted({x for v in zones.values() for x in v})
     ups = sorted(set(upstreams))
     rules = []
@@ -1911,7 +1921,7 @@ def dns_egress_ruleset(acct, links, upstreams, zones, fill=True):
         if kind == "exec":
             rules += [f"\t\tmeta skuid {uid} ip daddr @{DNS_COMP_SET} meta l4proto {{ udp, tcp }} th dport 53 accept"]
         rules += [f"\t\tmeta skuid {uid} ip daddr {link} accept",
-                  f"\t\tmeta skuid {uid} oifname \"lo\" accept",
+                  f"\t\tmeta skuid {uid} oifname \"lo\" ct state established accept",
                   f"\t\tmeta skuid {uid} counter drop"]
     elems = f"\t\telements = {{ {', '.join(comp)} }}\n" if fill and comp else ""
     return (f"table inet {DNS_EGRESS_TABLE}\ndelete table inet {DNS_EGRESS_TABLE}\n"

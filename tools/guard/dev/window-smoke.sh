@@ -38,6 +38,8 @@
 #      and its reason= field; the arm set is measured by dev/invariant-mutate.py
 #      (AST mutants of the checker, replayed over this part's live inputs,
 #      plus branch/condition coverage), not by hand-named shapes.
+#      s4e5 S2: H(e) lo REACH: each DNS uid's NEW connection to an unfenced
+#      host-lo listener is DROPPED; each instance still answers local queriers.
 #      s4e5 D1-B: the INPUT space too (dev/invariant-inputs.py: rule
 #      position, decoration, set kind, destination form per prefix, prefix
 #      class, account shape, judged against an independent oracle on the
@@ -1252,6 +1254,41 @@ arm reach_expired_open.open_answered "$OPEN3" "$(reach)"
 arm reach_expired_open.token_open_but_expired "OPEN True" "$(mktok expired_open)"
 fence
 arm reach_expired_open.after_reload "$SHUT3" "$(reach)"
+# (e) s4e5 S2: the lo accepts pass REPLIES only (ct state established). An
+#     unfenced listener on host lo (the harness, uid 0, on 127.0.0.53: a host
+#     stub resolver's shape) answers both DNS uids unfenced; fenced, open or
+#     shut, each uid's NEW connection to it (UDP and TCP) is DROPPED. Each
+#     instance (the fixture responder running AS that uid) still answers a
+#     local querier: D2-A's shape (`localhost. A` on its link host address)
+#     and a loopback-only address only the lo accept can pass (UDP and TCP).
+#     Capability control: with both lo accepts deleted, the loopback replies
+#     are DROPPED, so they ride that rule and that uid, not an unfenced path.
+#     Reading: exec u t / agent u t, and exec link lo-u lo-t / agent likewise
+chmod 644 "$T/fixres.py"
+ip addr add 169.254.73.1/30 dev sw-ex0; ip addr add 169.254.73.5/30 dev sw-ag0
+BS=(--inh-caps=+net_bind_service --ambient-caps=+net_bind_service)
+in_cg "$CG/other" python3 -I "$T/fixres.py" 127.0.0.53 & LP0=$!
+in_cg "$CG/other" setpriv --reuid=$XU --regid=$XU --clear-groups "${BS[@]}" python3 -I "$T/fixres.py" 169.254.73.1 127.0.0.2 & LPX=$!
+in_cg "$CG/other" setpriv --reuid=$AU --regid=$AU --clear-groups "${BS[@]}" python3 -I "$T/fixres.py" 169.254.73.5 127.0.0.3 & LPA=$!
+sleep 0.6
+la() { local r; r=$(timeout -k 2 6 python3 -I "$T/dnsq.py" "$1" "$2" 1 "${3:-udp}" 1.5 2>/dev/null)
+       [ "$(tok "$r" rcode)" = 0 ] && tok "$r" a || echo DROPPED; }
+lostub() { echo "$(q1 $XU 127.0.0.53) $(q1 $XU 127.0.0.53 tcp) / $(q1 $AU 127.0.0.53) $(q1 $AU 127.0.0.53 tcp)"; }
+lolocal() { echo "$(la 169.254.73.1 localhost.) $(la 127.0.0.2 host.corp.example) $(la 127.0.0.2 host.corp.example tcp)" \
+                 "/ $(la 169.254.73.5 localhost.) $(la 127.0.0.3 host.corp.example) $(la 127.0.0.3 host.corp.example tcp)"; }
+LOSTUB_DROP="DROPPED DROPPED / DROPPED DROPPED"
+LOLOCAL_OK="169.254.73.1 127.0.0.2 127.0.0.2 / 169.254.73.5 127.0.0.3 127.0.0.3"
+arm reach_lo.unfenced_control "127.0.0.53 127.0.0.53 / 127.0.0.53 127.0.0.53" "$(nft delete table inet swarnam_dns 2>/dev/null; lostub)"
+mktok open >/dev/null; fence
+arm reach_lo.open_new_dropped "$LOSTUB_DROP" "$(lostub)"
+arm reach_lo.open_instance_answers "$LOLOCAL_OK" "$(lolocal)"
+mktok expired_open >/dev/null; fence
+arm reach_lo.shut_new_dropped "$LOSTUB_DROP" "$(lostub)"
+arm reach_lo.shut_instance_answers "$LOLOCAL_OK" "$(lolocal)"
+for h in $(nft -a list chain inet swarnam_dns out | grep -F 'oifname "lo"' | sed 's/.*# handle //'); do nft delete rule inet swarnam_dns out handle "$h"; done
+arm reach_lo.no_lo_accept_control "169.254.73.1 DROPPED DROPPED / 169.254.73.5 DROPPED DROPPED" "$(lolocal)"
+kill $LP0 $LPX $LPA 2>/dev/null; wait $LP0 $LPX $LPA 2>/dev/null
+ip addr del 169.254.73.1/30 dev sw-ex0 2>/dev/null; ip addr del 169.254.73.5/30 dev sw-ag0 2>/dev/null
 
 echo "== I FBA-10 INVARIANT: every rule of the rendered fence, parsed from nft -j"
 # s4e4 R6-A: the reach matrix above samples points; this arm is COMPLETE over
@@ -1305,6 +1342,8 @@ icount() { nft -j list table inet swarnam_dns | python3 -I -c 'import json,sys; 
 setup_net; mktok open >/dev/null; fence
 INVN=open_filled; arm inv.open_filled "PASS 0 none rc=0 5" "$(inv) $(nft -j list set inet swarnam_dns exec_comp_dns4 | python3 -I -c 'import json,sys; print(sum(len(o["set"].get("elem",[])) for o in json.load(sys.stdin)["nftables"] if "set" in o))')"
 arm inv.rule_count_pinned "10 1 1" "$(icount)"
+# s4e5 S2: the shipped lo accepts are replies-only, both uids, none plain
+arm inv.lo_accepts_replies_only "2 0" "$(nft list chain inet swarnam_dns out | grep -c 'oifname "lo" ct state established accept$') $(nft list chain inet swarnam_dns out | grep -c 'oifname "lo" accept$')"
 mktok expired_open >/dev/null; fence
 INVN=closed_empty; arm inv.closed_empty "PASS 0 none rc=0" "$(inv)"
 # GO-RED on the live kernel, one per clause the checker can emit on real
@@ -1349,7 +1388,17 @@ ired unknown_shape_fails_closed "FAIL 1 unknown_match:meta.mark" "$R meta mark 0
 ired unknown_expr "FAIL 1 unknown_expr:log" "$R meta skuid $XU log accept"
 ired unknown_no_verdict "FAIL 1 unknown_expr:no_verdict" "$R meta skuid $XU counter"
 ired unknown_op_neq "FAIL 1 unknown_op:!=" "$R meta skuid $XU ip daddr != 203.0.113.0/24 accept"
-ired unknown_op_in "FAIL 1 unknown_op:in" "$R meta skuid $XU ct state established accept"
+ired unknown_op_in "FAIL 1 unknown_op:in" "$R meta skuid $XU tcp flags syn accept"
+# s4e5 S2: the one ct match modelled is `ct state established`; it confines
+# no destination and narrows a drop. Every other ct key, op or state fails closed
+ired ct_est_accept_any_destination "FAIL 2 v4_any_destination,v6_any_destination" "$R meta skuid $XU ct state established accept"
+ired ct_est_final_drop_narrowed "FAIL 1 no_final_drop:exec" 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 ct state established counter drop'
+ired unknown_ct_state_related "FAIL 1 unknown_value:ct_state" "$R meta skuid $XU oifname \"lo\" ct state established,related accept"
+ired unknown_ct_state_new "FAIL 1 unknown_value:ct_state" "$R meta skuid $XU oifname \"lo\" ct state new accept"
+ired unknown_ct_op_neq "FAIL 1 unknown_op:ct:!=" "$R meta skuid $XU oifname \"lo\" ct state != established accept"
+ired unknown_ct_op_eq "FAIL 1 unknown_op:ct:==" "$R meta skuid $XU oifname \"lo\" ct state == established accept"
+ired unknown_ct_key "FAIL 1 unknown_match:ct" "$R meta skuid $XU oifname \"lo\" ct mark 0x1 accept"
+ired unknown_ct_dir_key "FAIL 1 unknown_match:ct" "$R meta skuid $XU ct original ip saddr 203.0.113.9 accept"
 ired unknown_skuid_range "FAIL 1 unknown_value:skuid" "$R meta skuid 2300-2310 ip daddr 203.0.113.1 accept"
 ired unknown_nfproto_value "FAIL 1 unknown_value:nfproto" "$R meta nfproto 7 drop"
 ired unknown_oifname_set "FAIL 1 unknown_value:oifname" "$R meta skuid $XU oifname { \"lo\", \"sw-rq0\" } accept"
@@ -1432,7 +1481,7 @@ ip link del sw-rq0 2>/dev/null; for p in $(cat "$CG/other/cgroup.procs"); do kil
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=285
+PINNED_ARMS=300
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1
