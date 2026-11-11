@@ -19,7 +19,11 @@ SupplementaryGroups=swlog
 Delegate=pids memory
 DelegateSubgroup=rn
 ExecStartPre=+/usr/bin/python3 -I @GUARD@/sw-guard cgroup-prep
-ExecStart=/usr/bin/python3 -I @GUARD@/sw-runner.py --config /run/swarnam/runner.json
+# PROTOCOL 4b (R-TR-1 cure): the fence runs first. It forks the spawner, which
+# keeps SETUID/SETGID and enforces the principal set from runner.json, then
+# drops every capability, sets no_new_privs, installs the setuid-family
+# seccomp fence and only then execs the runner (which holds nothing).
+ExecStart=/usr/bin/python3 -I @GUARD@/sw-runner-fence.py --config /run/swarnam/runner.json -- @GUARD@/sw-runner.py --config /run/swarnam/runner.json
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID
 AmbientCapabilities=CAP_SETUID CAP_SETGID
 NoNewPrivileges=yes

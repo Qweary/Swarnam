@@ -25,6 +25,14 @@ v() { grep -o 'verdict=[A-Z]*' <<<"$1" | tail -1 | cut -d= -f2; }
 reason() { grep -o 'reason=[a-z_]*' <<<"$1" | head -1 | cut -d= -f2; }
 tok_acc() { grep -o 'accounts=[0-9]*' <<<"$1" | tail -1 | cut -d= -f2; }
 tokv() { grep -o "$2=[^ ]*" <<<"$1" | tail -1 | cut -d= -f2; }
+# cnt0 OUT DONE_RE GREP_ARGS...: a count for an arm that wants 0. A producer
+# that crashed prints nothing to match, so a bare `grep -c` of its output reads
+# 0 and the arm would say ok on a crash. Here the count is given only when OUT
+# also carries DONE_RE, the producer's own completion line; otherwise the arm
+# reads `incomplete` and goes MISMATCH. Every other helper above already reads
+# empty on a crash, and an empty got= is a MISMATCH against every want here.
+cnt0() { local o="$1" d="$2"; shift 2
+  if [ "$(grep -c -- "$d" <<<"$o")" -ge 1 ]; then grep -c "$@" <<<"$o"; else echo incomplete; fi; }
 
 W=$(mktemp -d "$HOME/.sw-c9-smoke.XXXXXX"); chmod 700 "$W"
 trap 'chmod -R u+w "$W" 2>/dev/null; rm -rf "$W"' EXIT
@@ -176,12 +184,12 @@ arm launch.mount_ns_entered 1 "$(grep -c -- "nsenter --mount=$PX/run/swarnam/ns/
 # nsenter forms (--wd, --wdns) and systemd's own --working-directory chdir as
 # root: at the installed home mode 0700 the launch fails, and --wd also leaves
 # the cwd in the host tree. The cure is env --chdir after the drop.
-arm launch.no_nsenter_working_dir 0 "$(grep -coE -- '--wd(ns)?[= ]' <<<"$out")"
-arm launch.no_unit_working_directory 0 "$(grep -c -- '--working-directory' <<<"$out")"
+arm launch.no_nsenter_working_dir 0 "$(cnt0 "$out" 'ns=agent user=swarnam' -oE -- '--wd(ns)?[= ]')"
+arm launch.no_unit_working_directory 0 "$(cnt0 "$out" 'ns=agent user=swarnam' -- '--working-directory')"
 arm launch.drop_to_agent_empty_bounding 1 "$(grep -c -- 'setpriv --reuid=2100 --regid=2100 --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- ' <<<"$out")"
 arm launch.chdir_is_last_and_after_drop 1 "$(grep -c -- "--no-new-privs -- /[^ ]*env --chdir=$PX/var/lib/swarnam/agent claude\$" <<<"$out")"
-arm launch.no_unit_level_uid 0 "$(grep -c -- ' --uid ' <<<"$out")"
-arm launch.view_ok_no_warn 0 "$(grep -c 'SW-LAUNCH WARN' <<<"$out")"
+arm launch.no_unit_level_uid 0 "$(cnt0 "$out" 'ns=agent user=swarnam' -- ' --uid ')"
+arm launch.view_ok_no_warn 0 "$(cnt0 "$out" 'ns=agent user=swarnam' 'SW-LAUNCH WARN')"
 echo '{"ok": true, "view": "explicit", "proc": "bind"}' > "$PX/run/swarnam/agent-holder.json"
 out=$("$L" --dry-run --prefix "$PX" --accounts "$ACC")
 arm launch.proc_bind_warned_not_refused "1 0" "$(grep -c 'SW-LAUNCH WARN agent_proc=bind' <<<"$out") $(grep -c 'verdict=FAIL' <<<"$out")"
@@ -205,8 +213,11 @@ echo "== GEIGER G16/G17: the record's own directory and file"
 # claim has two halves:
 #   declaration: what install.sh WRITES into the installed tree, read from its
 #                source, so Geiger's mutant of install.sh fails the arm;
-#   predicate:   the shipped sw-verify check_log_perms run over real trees, so
-#                what GRADES a running stack is exercised, not a transcription.
+#   predicate:   the shipped sw-verify check_record_perms run over real trees,
+#                with its protected set DERIVED by the shipped reader
+#                (read_chain into a swcommon.Reads, PROTOCOL 9a) exactly as a
+#                verify run derives it, so what GRADES a running stack is
+#                exercised, not a transcription and not a hand-listed set.
 # Capability first: group- and world-READ of the record are not graded by the
 # predicate (an operator must be able to read, copy and archive their own log),
 # so 0600, 0640, 0700, 0750 and 0755 all read ok and nothing here tightens
@@ -241,28 +252,50 @@ GD=$(decl "$GM"); echo "  G16/G17 mutant: $GD"
 arm g16.mutant_world_writable_dir_caught 63 "$(writebits "$(tokv "$GD" dir_mode)" 077)"
 arm g17.mutant_0666_chain_caught 22 "$(writebits "$(tokv "$GD" chain_mode)" 027)"
 arm g16.mutant_differs_from_shipped 1 "$([ "$GD" != "$D" ] && echo 1 || echo 0)"
-# the shipped predicate itself, over real trees (sw-verify check_log_perms)
+# the shipped predicate itself, over real trees (sw-verify check_record_perms).
+# r7 replaced check_log_perms(dir, uids) with check_record_perms(reads, uids):
+# the set it grades is no longer a directory argument but every path a reader
+# actually READ a writer's record from (PROTOCOL 9a). So each tree here is
+# first READ by the shipped read_chain into a swcommon.Reads, and only that
+# derived set is graded; nothing in this harness names the paths. If the
+# reader stopped collecting the chain file, the 0700/0666 tree would read ok
+# and predicate_catches_geigers_modes would go MISMATCH.
+# Fail closed: any exception prints predicate=EXC:<type> and no tokens, so
+# every arm below reads an empty got= and goes MISMATCH (never ok).
 PRED='import importlib.machinery, os, stat, sys
-m = importlib.machinery.SourceFileLoader("swv", sys.argv[1]).load_module()
-root = sys.argv[2]; me = os.getuid()
-def tree(dmode, cmode):
-    d = os.path.join(root, "log-%04o-%04o" % (dmode, cmode))
-    os.makedirs(d, exist_ok=True)
-    c = os.path.join(d, "chain.jsonl")
-    open(c, "a").close()
-    os.chmod(c, cmode); os.chmod(d, dmode)
-    return d
-# capability first: every mode an operator may legitimately keep reads ok
-oks = [m.check_log_perms(tree(dm, cm), [(me + 1000, me + 1000)])
-       for dm, cm in ((0o700, 0o600), (0o700, 0o640), (0o750, 0o640), (0o755, 0o644), (0o755, 0o600))]
-bad = [m.check_log_perms(tree(dm, cm), [(me + 1000, me + 1000)])
-       for dm, cm in ((0o777, 0o640), (0o700, 0o666), (0o770, 0o640))]
-own = m.check_log_perms(tree(0o700, 0o640), [(me, me)])
-gone = m.check_log_perms(os.path.join(root, "no-such-log"), [(me, me)])
-print("oks=%s bad=%s owned=%s missing=%s" % (",".join(sorted(set(oks))), ",".join(bad), own, gone))'
+try:
+    m = importlib.machinery.SourceFileLoader("swv", sys.argv[1]).load_module()
+    root = sys.argv[2]; me = os.getuid()
+    def tree(dmode, cmode):
+        d = os.path.join(root, "log-%04o-%04o" % (dmode, cmode))
+        os.makedirs(d, exist_ok=True)
+        c = os.path.join(d, "chain.jsonl")
+        open(c, "a").close()
+        os.chmod(c, cmode); os.chmod(d, dmode)
+        return d
+    def grade(d, uids):
+        reads = m.C.Reads()
+        m.read_chain(d, reads)          # the reader derives the protected set
+        return m.check_record_perms(reads, uids)
+    other = [(me + 1000, me + 1000)]
+    # capability first: every mode an operator may legitimately keep reads ok
+    oks = [grade(tree(dm, cm), other)
+           for dm, cm in ((0o700, 0o600), (0o700, 0o640), (0o750, 0o640), (0o755, 0o644), (0o755, 0o600))]
+    bad = [grade(tree(dm, cm), other)
+           for dm, cm in ((0o777, 0o640), (0o700, 0o666), (0o770, 0o640))]
+    # r7 sticky limb: in a sticky world-writable directory only a file owner may
+    # unlink or rename it, so this is not a defeat (opposite: 0777 in bad above)
+    sticky = grade(tree(0o1777, 0o640), other)
+    own = grade(tree(0o700, 0o640), [(me, me)])
+    gone = grade(os.path.join(root, "no-such-log"), [(me, me)])
+    print("oks=%s bad=%s sticky=%s owned=%s missing=%s"
+          % (",".join(sorted(set(oks))), ",".join(bad), sticky, own, gone))
+except BaseException as e:
+    print("predicate=EXC:%s %s" % (type(e).__name__, str(e).replace(" ", "_").replace("=", ":")[:120]))'
 PR=$(python3 -I -B -c "$PRED" "$SRC/sw-verify.py" "$W" 2>&1 | tail -1); echo "  predicate: $PR"
 arm g17.predicate_ok_for_every_operator_mode ok "$(tokv "$PR" oks)"
 arm g17.predicate_catches_geigers_modes "world_writable,world_writable,group_writable" "$(tokv "$PR" bad)"
+arm g17.predicate_sticky_world_writable_dir_is_not_a_defeat ok "$(tokv "$PR" sticky)"
 arm g17.predicate_catches_agent_owned_record agent_owned "$(tokv "$PR" owned)"
 arm g17.predicate_unreadable_log_is_not_ok unreadable "$(tokv "$PR" missing)"
 

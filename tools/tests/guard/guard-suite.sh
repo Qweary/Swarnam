@@ -38,8 +38,11 @@ for gname in $GROUPS_RUN; do
   "$s"; grc=$?
   after=$(wc -l <"$GS_TALLY")
   # A group that crashed, or that ran no arm at all, is itself a failure:
-  # its silence would otherwise read as nothing failing.
-  if [ "$grc" != 0 ] || [ "$after" = "$before" ]; then
+  # its silence would otherwise read as nothing failing. Since lib.sh makes a
+  # group exit non-zero on its own failed arms, a non-zero exit is counted
+  # here only when no FAIL arm of the group explains it (no double count).
+  gfail=$(tail -n +"$((before + 1))" "$GS_TALLY" | awk -F'\t' '$1=="FAIL"' | wc -l)
+  if { [ "$grc" != 0 ] && [ "$gfail" = 0 ]; } || [ "$after" = "$before" ]; then
     printf 'FAIL\t%s\tGROUP-%s\tpass\tgroup exited rc=%s with %s arm(s)\n' \
       "$gname" "$gname" "$grc" "$((after-before))" >>"$GS_TALLY"
     echo "  GROUP-$gname ***group script rc=$grc arms=$((after-before))***"

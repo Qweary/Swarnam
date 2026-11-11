@@ -446,7 +446,7 @@ f = {
  "probe": {"holder_ns": {"user": "u1", "mnt": "m1", "net": "n1", "pid": "p1"},
            "child_ns": {"user": "u1", "mnt": "m1", "net": "n1", "pid": "p1"},
            "child_cap_eff": "%x" % ((1 << 12) | (1 << 13) | (1 << 10) | 1 | (1 << 1) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7)),
-           "child_log_path_present": False, "runner_cap_eff": "%x" % ((1 << 6) | (1 << 7))},
+           "child_log_path_present": False, "runner_cap_eff": "0"},   # PROTOCOL 4b (f): the fenced runner holds nothing
 }
 exec(sys.argv[2])
 json.dump(f, open(sys.argv[1], "w"))
@@ -478,7 +478,9 @@ farm2 AF1-FACTS fail "NET_RAW missing from exec CapEff: exec_caps FAIL" "$([ "$(
 arm AF1-FACTS pass "exec caps NET_ADMIN+NET_RAW, no SYS_ADMIN: accepted" "$FBASE"
 fv f5 'f["probe"]["runner_cap_eff"]="%x" % ((1<<6)|(1<<7)|(1<<21))'
 farm2 RCAPS fail "runner holding SYS_ADMIN: runner_caps FAIL" "$([ "$(R f5)" = 1 ] && echo 1 || echo 0)" "rc=$(R f5) runner_caps=$(tok "$(V f5)" runner_caps)"
-arm RCAPS pass "runner caps exactly SETUID+SETGID: accepted" "$FBASE"
+fv f5b 'f["probe"]["runner_cap_eff"]="%x" % ((1<<6)|(1<<7))'
+farm2 RCAPS fail "unfenced runner still holding SETUID+SETGID (R-TR-1's precondition): runner_caps FAIL" "$([ "$(R f5b)" = 1 ] && echo 1 || echo 0)" "rc=$(R f5b) runner_caps=$(tok "$(V f5b)" runner_caps)"
+arm RCAPS pass "fenced runner holds no capability (PROTOCOL 4b f): accepted" "$FBASE"
 
 # ---- RECPERM: the OWNERSHIP limb of record_perms, directory and file apart --
 # `record_perms` (GF-2, widened r7) refuses a record path owned by an agent

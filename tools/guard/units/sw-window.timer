@@ -1,0 +1,20 @@
+# Swarnam engagement window dead-man timer (s4e3 W2; design 3.3 tier A, 7).
+# PID 1 holds it; no Swarnam process is on the path. The END is not here: it
+# is ABSOLUTE and per event, so `sw-guard apply` (and `window-extend`) write
+# it as a runtime drop-in, /run/systemd/system/sw-window.timer.d/50-window.conf
+# ("OnCalendar=<end_wall> UTC"), which a reboot removes together with the
+# token it belongs to. Persistent=true: fires on resume if the end passed while
+# the machine slept or the timer was inactive. WakeSystem=true: systemd arms it
+# on the realtime ALARM clock and can wake a suspended machine to fire on time.
+# AccuracySec=1s: no coalescing slack on the end. Never enabled: started and
+# stopped by `sw-guard apply` / `teardown` only. Without the drop-in this unit
+# has no trigger and does not start, which is the ABSENT window (loud in apply,
+# status and verify; D-E1-A).
+[Unit]
+Description=Swarnam engagement window end (absolute; written by sw-guard apply)
+
+[Timer]
+Persistent=true
+WakeSystem=true
+AccuracySec=1s
+Unit=sw-window.service

@@ -14,7 +14,8 @@
 #
 # Every control shows both verdicts. One line per arm:
 #   ARM <name> want=<v> got=<v> ok|MISMATCH
-# Last line: RUNNER-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
+# Last line: RUNNER-SMOKE verdict=PASS|FAIL arms=<n> pinned=<n> mismatches=<n>
+# (PASS needs mismatches=0 AND arms equal to the pinned total: Geiger F1)
 # Exit status = mismatches (capped at 100); 3 = harness could not start.
 # KEEP=1 prints the runner and sink logs at the end. SW_RUNNER=<mutated copy of
 # sw-runner.py> runs every arm against it (dev/runner-mutants.sh).
@@ -45,7 +46,7 @@ LOG=$T/log; STORE=$T/store
 mkdir -p "$G/dev" "$RUN" "$WS" "$FX" "$SOCKD" "$LOG" "$STORE"
 mount -t tmpfs -o size=48m swlog "$LOG"
 mount -t tmpfs -o size=96m swstore "$STORE"
-for f in sw sw-runner.py swcommon.py sw-ns.py sw-sinkd.py sw-verify.py sw-mcp-relay.py; do cp "$SRC/$f" "$G/"; done
+for f in sw sw-runner.py swcommon.py swwindow.py sw-ns.py sw-sinkd.py sw-verify.py sw-mcp-relay.py; do cp "$SRC/$f" "$G/"; done
 [ -n "${SW_RUNNER:-}" ] && cp "$SW_RUNNER" "$G/sw-runner.py"   # mutated copy: proves the arms bite
 [ -n "${SW_CLIENT:-}" ] && cp "$SW_CLIENT" "$G/sw"               # mutated client copy
 [ -n "${SW_COMMON:-}" ] && cp "$SW_COMMON" "$G/swcommon.py"      # a schema registry under test
@@ -111,8 +112,20 @@ cat > "$T/runner.json" <<J
  "mode":"DIRECT","hb_s":2,"tasks_max":64,"memory_max":268435456,"reserve_bytes":1048576,"body_quota_bytes":8388608,
  "spool_max_bytes":4194304,"input_quota_bytes":33554432,"sink_timeout_s":1}
 J
+# 1 when the store mount is read-only as the kernel reports it (the observable the
+# refusal arms depend on), else 0. Read from mountinfo, never from mount's exit status.
+store_ro() { findmnt -n -o OPTIONS --mountpoint "$STORE" 2>/dev/null | tr , '\n' | grep -cx ro; }
 ro_store() { # remount the runner store read-only; name any holder of a writable fd if it is busy
-  mount -o remount,ro "$STORE" 2>/dev/null && return 0
+  # A remount races any write the runner has open at that instant (EBUSY), e.g. a
+  # body or state file of a call that already answered. Retry until the kernel
+  # shows the mount read-only (bounded), so an arm never runs on a writable store
+  # it believes is read-only.
+  local i
+  for i in $(seq 100); do
+    mount -o remount,ro "$STORE" 2>/dev/null
+    [ "$(store_ro)" = 1 ] && return 0
+    sleep 0.05
+  done
   echo "   remount ro busy; writable fds on the store:"
   for f in /proc/[0-9]*/fd/*; do t=$(readlink "$f" 2>/dev/null) || continue
     case "$t" in "$STORE"/*) p=${f#/proc/}; p=${p%%/*}; echo "     pid=$p $(tr '\0' ' ' </proc/$p/cmdline | cut -c1-80) -> $t";; esac; done
@@ -612,6 +625,7 @@ echo '{}' | asw call --channel mcp --tool "GET /health" >/dev/null 2>"$T/e"
 arm mcp.agent_direct_channel_refused 1 "$(grep '^sw:' "$T/e" | grep -c 'channel_not_permitted')"
 st0=$(mq GET /stats)
 stop_sink; ro_store
+arm mcp.refused_precondition_store_ro 1 "$(store_ro)"   # the refusal arms below mean nothing on a writable store
 o=$(mq POST /api/command '{"command":"touch refused-by-mcp"}')
 arm mcp.refused_503 1 "$(grep -c '^503 SW-LOG-REFUSED' <<<"$o")"
 mount -o remount,rw "$STORE"; start_sink
@@ -699,6 +713,90 @@ arm schema.bound 0 "$(vtok schema_unbound " $(asw status)" | tr , '\n' | grep -v
 kill $RELAY; wait $RELAY 2>/dev/null; RELAY=
 arm mcp.server_not_reachable_from_agent_ns_without_relay 1 "$(mq GET /health 2>&1 | grep -c 'ConnectionRefused\|refused')"
 
+echo "== s4e3 W3: the engagement window (clamp, the one refusal, close) [window lane]"
+[ -n "${SW_WINDOW:-}" ] && cp "$SW_WINDOW" "$G/swwindow.py"; chmod a+r "$G/swwindow.py"
+WT=$T/win/window.json; mkdir -p "$T/win"; chmod 755 "$T/win"
+mkwin() { # <end offset seconds> | absent | closed <close-id>
+  python3 -I - "$G" "$WT" "$@" <<'PY'
+import sys, json, time, os
+sys.path.insert(0, sys.argv[1]); import swwindow as W
+p, a = sys.argv[2], sys.argv[3:]; d = os.path.dirname(p); now = int(time.time())
+if a[0] == "absent":
+    t = W.mint(d, None)
+elif a[0] == "closed":
+    t = json.load(open(p)); t["state"] = "CLOSED"
+    t["close"] = {"id": a[1], "by": "timer", "rc": 0, "killed": 1, "allow4_flushed": 2, "veths_down": 1}
+else:
+    t = W.mint(d, (now - 60, now + int(a[0])))
+open(p + ".tmp", "w").write(json.dumps(t)); os.chmod(p + ".tmp", 0o644); os.replace(p + ".tmp", p)
+PY
+}
+WQ='import json,sys
+recs=[json.loads(l) for l in open(sys.argv[1],"rb").read().split(b"\n") if l]
+def f(r,k): return r["proj"]["f"].get(k, r["rest"].get("f",{}).get(k))
+op=sys.argv[2]
+if op=="sess":
+    xs=[r for r in recs if r["proj"]["kind"]=="start" and f(r,"session")==sys.argv[3]]
+    print(" ".join(str(f(xs[-1],k)) for k in sys.argv[4:]) if xs else "none")
+elif op=="rid":
+    xs=[r for r in recs if r["proj"]["kind"]==sys.argv[4] and r["proj"].get("req_id")==sys.argv[3]]
+    print(" ".join(str(f(xs[-1],k)) for k in sys.argv[5:]) if xs else "none")
+elif op=="kind":
+    xs=[r for r in recs if r["proj"]["kind"]==sys.argv[3]]
+    print(len(xs), " ".join(str(f(xs[-1],k)) for k in sys.argv[4:]) if xs else "")
+elif op=="sessrid":
+    xs=[r for r in recs if r["proj"]["kind"]=="start" and f(r,"session")==sys.argv[3]]
+    print(xs[-1]["proj"]["req_id"] if xs else "none")'
+wq() { python3 -c "$WQ" "$LOG/chain.jsonl" "$@"; }
+stop_runner
+python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); c["window_token"]=sys.argv[2]; json.dump(c,open(sys.argv[1],"w"))' "$T/runner.json" "$WT"
+mkwin 3600; start_runner
+asw sessions start --name wopen -- 'sleep 300' >/dev/null 2>&1
+arm win.session_clamped_to_window_end "True False" "$(wq sess wopen window_clamped window_absent)"
+arm win.start_carries_absolute_end 1 "$(wq sess wopen window_end | grep -c '^20[0-9-]*T[0-9:]*Z$')"
+asw run --timeout 5 -- true 2>"$T/e" >/dev/null; WR=$(rid_of "$(cat "$T/e")")
+arm win.short_run_not_clamped "False False" "$(wq rid "$WR" start window_clamped window_absent)"
+sleep 2.5
+arm win.heartbeat_window_open "OPEN 1" "$(cq last heartbeat window_state) $(cq last heartbeat bound)"
+arm win.heartbeat_names_tier_b_clocks 1 "$(cq last heartbeat window_timer | grep -c '^[a-z_]*+[a-z_]*$')"
+# Geiger O24: a request ended by its CLAMPED deadline carries END cause
+# window-close. Isolated from the open-to-expired edge: the window is
+# re-minted far out (as an operator extend would) before the clamped
+# deadline, so the predicate never says expired and only the deadline path
+# can end the request.
+mkwin 8
+asw sessions start --name wclamp -- 'sleep 300' >/dev/null 2>&1
+WCR=$(wq sessrid wclamp)
+mkwin 3600
+for i in $(seq 75); do [ "$(cq count end "$WCR")" = 1 ] && break; sleep 0.2; done
+arm win.clamped_deadline_end_cause "True window-close OPEN" "$(wq sess wclamp window_clamped) $(cq field "$WCR" end cause) $(cq last heartbeat window_state)"
+WOR=$(wq sessrid wopen)
+mkwin closed cW1                      # what `sw-guard window-close` leaves in the token
+for i in $(seq 30); do [ "$(cq count end "$WOR")" = 1 ] && break; sleep 0.2; done
+arm win.close_ends_live_session window-close "$(cq field "$WOR" end cause)"
+arm win.close_record_written_once "1 timer 0" "$(wq kind window_close closed_by rc)"
+out=$(asw sessions start --name wlate -- 'sleep 5' 2>"$T/e"); rc=$?
+arm win.closed_session_refused_exit 75 "$rc"
+arm win.closed_session_refused_line 1 "$(grep -c 'SW-LOG-REFUSED .*why=window_closed' "$T/e")"
+WLR=$(wq sessrid wlate)
+arm win.refusal_start_recorded_first 1 "$(cq count start "$WLR")"
+arm win.refusal_end_signal refused-window-closed "$(cq field "$WLR" end signal)"
+arm win.refusal_record why=window_closed "why=$(wq rid "$WLR" refused why)"
+asw run -- 'echo unbounded' >/dev/null 2>"$T/e"; rc=$?
+arm win.closed_unbounded_run_refused 75 "$rc"
+out=$(asw run --timeout 5 -- 'echo oneshot' 2>"$T/e"); rc=$?; WOS=$(rid_of "$(cat "$T/e")")
+arm win.closed_bounded_oneshot_runs "0 oneshot" "$rc $out"
+arm win.oneshot_after_close_unclamped "False" "$(wq rid "$WOS" start window_clamped)"
+stop_runner; start_runner
+arm win.close_not_rerecorded_after_restart 1 "$(wq kind window_close | cut -d' ' -f1)"
+rm -f "$WT"                           # a missing token is expired: fail closed
+out=$(asw run --timeout 5 -- 'echo still' 2>/dev/null); rc=$?
+arm win.missing_token_oneshot_still_runs "0 still" "$rc $out"
+asw sessions start --name wmiss -- 'sleep 5' >/dev/null 2>&1; rc=$?
+arm win.missing_token_session_refused 75 "$rc"
+mkwin absent
+asw sessions start --name wabs -- 'sleep 1' >/dev/null 2>&1; rc=$?
+arm win.absent_window_runs_loud "0 None False True" "$rc $(wq sess wabs window_end window_clamped window_absent)"
 for i in $(seq 60); do [ "$(spooln)" = 0 ] && break; sleep 0.2; done
 python3 - "$LOG/chain.jsonl" <<'PY'
 import json, sys
@@ -712,10 +810,52 @@ for e, m in by.items():
     print("   runner epoch=%s rseq_max=%d missing=%s neighbours=%s" % (
         e[:8], max(m), miss, [(m.get(i - 1), m.get(i + 1)) for i in miss]))
 PY
+# PROTOCOL 4b F1: every opening record this runner wrote REBUILDS, through
+# swcommon's one constructor over the runner's own config (normalised by its
+# own load_config), to the spawn_digest it recorded: the input verify's join
+# derives from is the argv the runner handed to spawn. And each put carries
+# the mode and replace flag that rebuild needs.
+f1=$(python3 -I - "$G" "$T/runner.json" "$LOG/chain.jsonl" <<'PY'
+import importlib.util, json, sys
+sys.path.insert(0, sys.argv[1])
+import swcommon as C
+spec = importlib.util.spec_from_file_location("r", sys.argv[1] + "/sw-runner.py")
+R = importlib.util.module_from_spec(spec); spec.loader.exec_module(R)
+cfg = R.load_config(sys.argv[2])
+n = bad = puts = put_ok = 0
+for raw in open(sys.argv[3], "rb").read().split(b"\n"):
+    if not raw.strip():
+        continue
+    rec = json.loads(raw)
+    p, r = rec["proj"], rec["rest"]
+    f = dict(r.get("f") or {}, **(p.get("f") or {}))
+    k = p.get("kind")
+    if p.get("writer") != "runner" or not (k in ("start", "call", "fetch") or (k == "input" and f.get("src") == "put")):
+        continue
+    if f.get("spawn_digest") is None:
+        continue
+    n += 1
+    if k == "input":
+        puts += 1
+        put_ok += "mode" in f and "replace" in f
+    try:
+        bad += C.argv_area_digest(C.placement_argv(cfg, k, f)) != f["spawn_digest"]
+    except C.PlacementUnderivable:
+        bad += 1
+print("%s %s" % ("ok" if n and not bad and puts and puts == put_ok else "bad:%d/%d:puts=%d/%d" % (bad, n, put_ok, puts),
+                 "kinds_seen" if n >= 3 else "few:%d" % n))
+PY
+)
+arm f1.every_opener_rebuilds_to_its_spawn_digest "ok kinds_seen" "$f1"
 v=$("${VERIFY[@]}"); vrc=$?; echo "   final: $(cut -c1-300 <<<"$v")"
 arm final.verify_degraded_not_pass "2 DEGRADED none" "$vrc $(vtok verdict "$v") $(vtok failed_by "$v")"
 
-V=PASS; [ $BAD -eq 0 ] || V=FAIL
-echo "RUNNER-SMOKE verdict=$V arms=$ARMS mismatches=$BAD"
+# Geiger F1: the arm total is PINNED (a block that dies part-way, or an arm
+# skipped or deleted, is a FAIL on its own; adding an arm means raising the
+# pin, which is the point).
+PINNED_ARMS=245
+V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
+echo "RUNNER-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
+[ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1
 [ $BAD -gt 100 ] && BAD=100
 exit $BAD
