@@ -1895,22 +1895,24 @@ def dns_comp_fill(run):
 def dns_egress_ruleset(acct, links, upstreams, zones, fill=True):
     """AF12 actuator, structural: a host-netns output chain keyed on each
     instance's OWN uid. Agent instance: only the declared upstreams on port
-    53 and its own client link. Exec instance: the same plus the competition
-    zone resolvers, which it reaches ONLY through the named set
-    DNS_COMP_SET (FBA-10; filled when `fill`, declared empty otherwise).
-    On `lo` each uid may only send packets of a connection someone else
-    opened (`ct state established`): an instance answers a local querier
-    (D2-A's health check, root's tools), but the `lo` accept never lets it
-    OPEN a connection to a host listener, so it cannot relay through an
-    unfenced loopback forwarder (a host stub resolver whose uplink is a
-    competition resolver; s4e5 S2). Anything else that uid sends is dropped.
-    So neither a mutated config nor an instance running attacker code can
-    make that uid's packets reach a resolver outside its list, directly or
-    through a loopback relay. Default drop per uid; no name or address deny
-    list. Out of this chain's reach: a socket opened before the uid drop (no
-    production path does); a host listener on that uid's own link addresses,
-    bound there or to the wildcard (the link accept is not narrowed; open
-    item); and the set's contents after load (root only)."""
+    53. Exec instance: the same plus the competition zone resolvers, which it
+    reaches ONLY through the named set DNS_COMP_SET (FBA-10; filled when
+    `fill`, declared empty otherwise). Those explicit upstream/competition
+    rules are the ONLY way either uid initiates a connection. Everywhere else
+    it may only REPLY: on `lo` and on its own client link each uid may only
+    send packets of a connection someone else opened (`ct state
+    established`). So an instance answers its namespace clients and a local
+    querier (D2-A's health check, root's tools), but it never OPENS a
+    connection to a host listener, whether through a loopback address, its
+    own link host address, or the link broadcast address, and so cannot
+    relay through an unfenced host forwarder (a stub resolver whose uplink is
+    a competition resolver, a wildcard proxy; s4e5 S2), nor initiate to its
+    netns peer. Anything else that uid sends is dropped. So neither a
+    mutated config nor an instance running attacker code can make that
+    uid's packets reach a resolver outside its list, directly or through a
+    host relay. Default drop per uid; no name or address deny list. Out of
+    this chain's reach: a socket opened before the uid drop (no production
+    path does), and the set's contents after load (root only)."""
     comp = sorted({x for v in zones.values() for x in v})
     ups = sorted(set(upstreams))
     rules = []
@@ -1920,7 +1922,7 @@ def dns_egress_ruleset(acct, links, upstreams, zones, fill=True):
         rules += [f"\t\tmeta skuid {uid} ip daddr {{ {', '.join(ups)} }} meta l4proto {{ udp, tcp }} th dport 53 accept"]
         if kind == "exec":
             rules += [f"\t\tmeta skuid {uid} ip daddr @{DNS_COMP_SET} meta l4proto {{ udp, tcp }} th dport 53 accept"]
-        rules += [f"\t\tmeta skuid {uid} ip daddr {link} accept",
+        rules += [f"\t\tmeta skuid {uid} ip daddr {link} ct state established accept",
                   f"\t\tmeta skuid {uid} oifname \"lo\" ct state established accept",
                   f"\t\tmeta skuid {uid} counter drop"]
     elems = f"\t\telements = {{ {', '.join(comp)} }}\n" if fill and comp else ""
@@ -2170,8 +2172,9 @@ def verify_dns_instances(insts, deadline=DNS_VERIFY_S):
     upstream and does not depend on one being reachable. Sent from the host
     netns to the instance's address on the host side of its link: the source
     is that same address (inside the access-control allow), the egress fence
-    passes the reply on `lo`, and the C1 input chain only inspects packets
-    arriving on a veth."""
+    passes the reply by its replies-only LINK accept (daddr is the link host
+    address, which that rule matches before the `lo` one), and the C1 input
+    chain only inspects packets arriving on a veth."""
     pending = dict(insts)
     t_end = time.time() + deadline
     while pending:

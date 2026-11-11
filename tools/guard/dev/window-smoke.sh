@@ -40,6 +40,8 @@
 #      plus branch/condition coverage), not by hand-named shapes.
 #      s4e5 S2: H(e) lo REACH: each DNS uid's NEW connection to an unfenced
 #      host-lo listener is DROPPED; each instance still answers local queriers.
+#      H(f) LINK REACH: likewise via its own link host address and the link
+#      broadcast to a wildcard host listener; namespace clients still answered.
 #      s4e5 D1-B: the INPUT space too (dev/invariant-inputs.py: rule
 #      position, decoration, set kind, destination form per prefix, prefix
 #      class, account shape, judged against an independent oracle on the
@@ -1167,7 +1169,11 @@ while True:
     for s in select.select(list(socks), [], [])[0]:
         kind, a = socks[s]
         if kind == "u":
-            q, peer = s.recvfrom(4096); s.sendto(answer(q, a), peer)
+            q, peer = s.recvfrom(4096)
+            try:    # a reply the fence refuses (EPERM) must not kill the responder
+                s.sendto(answer(q, a), peer)
+            except OSError:
+                pass
         else:
             c, _ = s.accept(); c.settimeout(2)
             try:
@@ -1287,6 +1293,69 @@ arm reach_lo.shut_new_dropped "$LOSTUB_DROP" "$(lostub)"
 arm reach_lo.shut_instance_answers "$LOLOCAL_OK" "$(lolocal)"
 for h in $(nft -a list chain inet swarnam_dns out | grep -F 'oifname "lo"' | sed 's/.*# handle //'); do nft delete rule inet swarnam_dns out handle "$h"; done
 arm reach_lo.no_lo_accept_control "169.254.73.1 DROPPED DROPPED / 169.254.73.5 DROPPED DROPPED" "$(lolocal)"
+# (f) s4e5 S2 (Shielding re-check): the LINK accepts pass REPLIES only too.
+#     The link route is a loopback route: through its own link host address
+#     (.1 exec, .5 agent) a DNS uid reaches any host listener bound there or
+#     to the wildcard, and through the link broadcast (.3, .7) any wildcard
+#     UDP listener. An unfenced uid-0 listener on 0.0.0.0:2222 (a pivot or
+#     SOCKS server's shape) answers both uids unfenced, the capability
+#     control; fenced, open or shut, each uid's NEW UDP and TCP to it via its
+#     link host address, and its UDP via its link broadcast, is DROPPED. A
+#     client in a netns behind each link (.2, .6: the namespace peer's shape)
+#     still gets its instance's answer, UDP and TCP. With both link accepts
+#     deleted the client's answer is DROPPED, so it rides that rule.
+#     Reading: exec u t bcast / agent u t bcast; client: exec u t / agent u t
+cat > "$T/wild.py" <<'PY'
+import socket, threading
+def udp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 2222))
+    while True:
+        d, a = s.recvfrom(512); s.sendto(b"WILD", a)
+t = socket.socket(); t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); t.bind(("0.0.0.0", 2222)); t.listen(8)
+threading.Thread(target=udp, daemon=True).start()
+while True:
+    c, _ = t.accept(); c.sendall(b"WILD"); c.close()
+PY
+cat > "$T/ask.py" <<'PY'
+import socket, sys
+proto, addr = sys.argv[1], sys.argv[2]
+try:
+    if proto == "tcp":
+        s = socket.create_connection((addr, 2222), timeout=1.2); r = s.recv(64)
+    else:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1.2)
+        if proto == "bcast":
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.sendto(b"q", (addr, 2222)); r = s.recvfrom(64)[0]
+    print(r.decode() or "EMPTY")
+except OSError:
+    print("DROPPED")
+PY
+chmod 644 "$T/wild.py" "$T/ask.py"
+in_cg "$CG/other" python3 -I "$T/wild.py" & LPW=$!
+in_cg "$CG/other" unshare --net -- sleep 1000 & CLP=$!; sleep 0.3
+ip link set sw-ex0p netns "$CLP"; ip link set sw-ag0p netns "$CLP"
+nsenter -t "$CLP" -n sh -c 'ip link set lo up; ip link set sw-ex0p up; ip link set sw-ag0p up
+  ip addr add 169.254.73.2/30 dev sw-ex0p; ip addr add 169.254.73.6/30 dev sw-ag0p'
+sleep 0.6
+ask() { timeout -k 2 6 setpriv --reuid="$1" --regid="$1" --clear-groups python3 -I "$T/ask.py" "$2" "$3" 2>/dev/null || echo DROPPED; }
+linknew() { echo "$(ask $XU udp 169.254.73.1) $(ask $XU tcp 169.254.73.1) $(ask $XU bcast 169.254.73.3)" \
+                 "/ $(ask $AU udp 169.254.73.5) $(ask $AU tcp 169.254.73.5) $(ask $AU bcast 169.254.73.7)"; }
+lc() { local r; r=$(timeout -k 2 6 nsenter -t "$CLP" -n python3 -I "$T/dnsq.py" "$1" host.corp.example 1 "$2" 1.5 2>/dev/null)
+       [ "$(tok "$r" rcode)" = 0 ] && tok "$r" a || echo DROPPED; }
+linkclient() { echo "$(lc 169.254.73.1 udp) $(lc 169.254.73.1 tcp) / $(lc 169.254.73.5 udp) $(lc 169.254.73.5 tcp)"; }
+LINKNEW_DROP="DROPPED DROPPED DROPPED / DROPPED DROPPED DROPPED"
+LINKCLIENT_OK="169.254.73.1 169.254.73.1 / 169.254.73.5 169.254.73.5"
+arm reach_link.unfenced_control "WILD WILD WILD / WILD WILD WILD" "$(nft delete table inet swarnam_dns 2>/dev/null; linknew)"
+mktok open >/dev/null; fence
+arm reach_link.open_new_dropped "$LINKNEW_DROP" "$(linknew)"
+arm reach_link.open_client_answers "$LINKCLIENT_OK" "$(linkclient)"
+mktok expired_open >/dev/null; fence
+arm reach_link.shut_new_dropped "$LINKNEW_DROP" "$(linknew)"
+arm reach_link.shut_client_answers "$LINKCLIENT_OK" "$(linkclient)"
+for h in $(nft -a list chain inet swarnam_dns out | grep -E 'ip daddr 169\.254\.73\.[04]/30' | sed 's/.*# handle //'); do nft delete rule inet swarnam_dns out handle "$h"; done
+arm reach_link.no_link_accept_control "DROPPED DROPPED / DROPPED DROPPED" "$(linkclient)"
+kill $LPW $CLP 2>/dev/null; wait $LPW $CLP 2>/dev/null
 kill $LP0 $LPX $LPA 2>/dev/null; wait $LP0 $LPX $LPA 2>/dev/null
 ip addr del 169.254.73.1/30 dev sw-ex0 2>/dev/null; ip addr del 169.254.73.5/30 dev sw-ag0 2>/dev/null
 
@@ -1342,8 +1411,9 @@ icount() { nft -j list table inet swarnam_dns | python3 -I -c 'import json,sys; 
 setup_net; mktok open >/dev/null; fence
 INVN=open_filled; arm inv.open_filled "PASS 0 none rc=0 5" "$(inv) $(nft -j list set inet swarnam_dns exec_comp_dns4 | python3 -I -c 'import json,sys; print(sum(len(o["set"].get("elem",[])) for o in json.load(sys.stdin)["nftables"] if "set" in o))')"
 arm inv.rule_count_pinned "10 1 1" "$(icount)"
-# s4e5 S2: the shipped lo accepts are replies-only, both uids, none plain
-arm inv.lo_accepts_replies_only "2 0" "$(nft list chain inet swarnam_dns out | grep -c 'oifname "lo" ct state established accept$') $(nft list chain inet swarnam_dns out | grep -c 'oifname "lo" accept$')"
+# s4e5 S2: the shipped lo AND link accepts are replies-only, both uids
+# (2 lo + 2 link), none plain
+arm inv.accepts_replies_only "4 0" "$(nft list chain inet swarnam_dns out | grep -cE '(oifname "lo"|ip daddr 169\.254\.73\.[04]/30) ct state established accept$') $(nft list chain inet swarnam_dns out | grep -cE '(oifname "lo"|ip daddr 169\.254\.73\.[04]/30) accept$')"
 mktok expired_open >/dev/null; fence
 INVN=closed_empty; arm inv.closed_empty "PASS 0 none rc=0" "$(inv)"
 # GO-RED on the live kernel, one per clause the checker can emit on real
@@ -1481,7 +1551,7 @@ ip link del sw-rq0 2>/dev/null; for p in $(cat "$CG/other/cgroup.procs"); do kil
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=300
+PINNED_ARMS=306
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1
