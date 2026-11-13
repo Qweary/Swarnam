@@ -1,282 +1,397 @@
 #!/usr/bin/env python3
-"""invariant-mutate: AUTOMATED mutation + branch/condition coverage of
-dev/dns-invariant.py under window-smoke part I (s4e5 D1-A reframe).
+"""invariant-mutate: the mutation gate on dev/dns-invariant.py, the EQUALITY
+checker (is the live `inet swarnam_dns` the table sw-ns renders?).
 
-Hand-named mutant shapes found the go-red set incomplete on a new axis each
-time. This tool generates the mutants MECHANICALLY from the checker's AST, so
-the arm set is measured against every operator below, not against the shapes
-someone thought of.
+usage: python3 -I dev/invariant-mutate.py [--jobs N] [--out DIR] [--verbose]
+                                         [--list] [--only ID,...]
+                                         [--drop-case REGEX]
 
-usage: python3 -I dev/invariant-mutate.py [--corpus DIR] [--inputs DIR]
-                                         [--live-confirm N] [--jobs N] [--list]
-                                         [--verbose]
+Rootless: re-executes itself under `unshare --user --map-root-user --net`.
+Every nft load below is a real load into a real (scratch) kernel table.
 
-1. CORPUS. One live `dev/window-smoke.sh` run with SW_INV_SPY=<tmp> captures,
-   for every part-I arm, the real `nft -j list table inet swarnam_dns` input
-   the checker read, its state file, its prefixes and the arm's reading
-   (`verdict violations whys rc=<exit>`). Every inv.* arm of that run must
-   read ok. (--corpus DIR reuses a saved capture instead.)
-   s4e5 D1-B: PLUS the generated input space. dev/invariant-inputs.py loads
-   a pairwise-complete covering array and the full destination sub-space
-   into the real kernel, judges the shipped checker against an independent
-   oracle (it must PASS, rc 0), and saves every case as gen.<id>.*; those
-   cases are replayed here exactly like the captured arms, so a mutant is
-   killed by an INPUT axis the hand-made fixture never varied. (--inputs DIR
-   reuses a saved generation.) Kills on them are named gen.<id>.
-2. FIDELITY. The shipped checker, and the shipped checker re-emitted from its
-   own AST (ast.unparse, the form every mutant is written in), are replayed
-   over the corpus; every replayed reading must equal the live one byte for
-   byte, or nothing below is trusted (rc 3).
-3. MUTANTS, one change each, from the AST of the checker:
-     cmp      == != < <= > >= in/not in, is/is not flipped
-     bool     and<->or; each operand of an and/or dropped
-     not      a `not` removed
-     net      overlaps / subnet_of / supernet_of swapped
-     anyall   any <-> all
-     binop    & <-> |, set - -> &, str + -> left operand only
-     aug      `x += y` -> `x = y`
-     const    int n -> n+1, n-1, 0, 1; bool flipped; str -> str+"_MUT"
-     empty    a set/list/tuple/dict literal, or frozenset()/set()/list() of
-              something, emptied
-     slice    every for/comprehension iterable and every list(...) result
-              sliced [:1] [-1:] [1:] [:-1] (first/last element only, first/
-              last element dropped)
-     if       each if: body -> pass, test forced True, test forced False,
-              else/elif branch -> pass; each conditional expression forced
-              both ways and its arms swapped; comprehension filters forced
-     del      every statement deleted (raise, continue, return, every
-              viol.append, every assignment)
-     ret      every `return <value>` -> `return None`
-     exit     sys.exit(<x>) -> sys.exit(0)
-     exc      each except handler deleted; each type in a handler's tuple
-              dropped
-   A mutant whose emitted source equals the original's, or another mutant's,
-   is not counted twice (identical code cannot be told apart by any test).
-4. KILL. Each mutant is written to its own temp file (the shipped checker is
-   never written) and replayed over the corpus exactly as window-smoke's
-   inv() runs it (`python3 -I <checker> STATE PREFIX...` on stdin, the same
-   awk reading, ` rc=<exit>` appended). KILLED = some arm's reading differs
-   from the live one, i.e. that window-smoke arm would read MISMATCH; the
-   killing arms are listed. After every mutant the shipped checker's sha256
-   is re-verified (restored from the saved bytes and flagged if it changed).
-5. EQUIVALENT is never inferred: only a mutant in the EQUIV table below, each
-   entry with its stated reason (unreachable from real `nft -j` output, with
-   what nft refused, or semantically identical), is EQUIVALENT. Every other
-   surviving mutant is SURVIVED and fails the run. A table entry no generated
-   mutant matches is STALE and fails the run too.
-6. LIVE CONFIRM. Every SURVIVED mutant, and N killed ones (spread over the
-   list), are run through the FULL live window-smoke with SW_INVARIANT=<the
-   mutant copy>; its set of MISMATCHing inv.* arms must equal the replay's
-   prediction (default N=3), AND dev/invariant-inputs.py --checker <the
-   mutant> --compare <the generation> must report exactly the predicted
-   gen.* kills on the real kernel.
-7. COVERAGE. The shipped checker, instrumented by AST (every if / elif /
-   conditional-expression test, every and/or operand, every comprehension
-   filter, every any()/all() element, every for loop entered-or-empty, every
-   except handler entered-or-not), is replayed over the corpus. Every
-   condition must be seen True AND False, unless the direction is in the
-   UNREACH table with its reason.
+The checker judges no leak, so there is no leak oracle here and no semantic
+input generator (dev/invariant-inputs.py is retired with the model it fed).
+What is measured instead is the one thing the checker claims: any change to a
+non-erasable field reads FAIL, an erasable one reads PASS, and no weakening of
+the canonicalizer or comparator passes every case.
 
-Output: one MUT line per mutant, one COV line per condition, then
-  INVARIANT-MUTATE generated=N killed=K survived=S equivalent=E stale_equiv=n
-    fidelity=ok|FAIL live_confirm=a/b cov_conditions=c cov_both=d
-    cov_unreachable=u cov_uncovered=x unreach_stale=y checker_sha=ok|RESTORED rc=R
-rc 0 only when survived=0, stale_equiv=0, fidelity=ok, every live confirm
-agreed, cov_uncovered=0, unreach_stale=0 and the checker hash held (and
-never with --no-live); 1 otherwise; 3 when the
-corpus or the fidelity check could not be established. Stdlib only.
+CASES. Four classes. Each has an expectation DECLARED here (never taken from
+the checker), and the shipped checker must meet every one (FIDELITY, rc 3).
+  live   real mutations of the real table: `sw-ns.py dns-egress` loads the
+         fence, nft applies ONE change, and the listing is captured. The
+         change must have LANDED (the stateless text listing moved, read
+         independently of the checker) or the run fails. The checker reads
+         each one twice: on the live table itself (live=read) and from the
+         capture (live=stdin, the form mutants are replayed over).
+  json   every field of two real listings (set filled, set empty), one
+         change each: key deleted, value changed (and re-typed: a number is
+         not a string), key inserted, list element deleted, duplicated,
+         swapped. `erasable()` below states DNS-LEAK-CONTRACT.md section 4's
+         closed erasure list a second time, by path; a change it names must
+         PASS and every other must FAIL.
+  pair   the SAME change on both sides (reference and live). Hand cases with
+         a declared verdict (an unknown key or kind on both sides is still
+         FAIL), hand pairs that differ, plus every json change of the filled
+         listing applied to both, pinned to the shipped
+         reading only (kill power, not an independent judgement: stated).
+  cli    the whole program on a real table in its own netns: both fill
+         states, the old pipe form, no table, no nft, no unshare, an unshare
+         that fails, a reference nft refuses, a changed state file, and the
+         window predicate FLIPPING between the render and the end of the live
+         read (a stub swwindow beside a copy of sw-ns.py; the checker has no
+         test hook). A flip is FAIL, never a retry that reads PASS.
+
+MUTANTS, one change each.
+  ast    generated from the checker's AST: comparison and boolean flips,
+         dropped and/or operands, `not` removed, constants (int n+-1/0/1,
+         bool, str), emptied literals, EACH element of a tuple/list/set
+         literal dropped (elt), sorted() -> list() (unsort), iterables
+         sliced, every `if` forced both ways or emptied, every statement
+         deleted, return values, exit codes, except handlers dropped.
+  hand   named weakenings of the canonicalizer and comparator that the
+         operators above do not spell: recursive key strip, an erased key the
+         contract forbids erasing, sorted rule and statement order, deduped
+         objects and elements, number/string collapse, retry on a flip and on
+         a mismatch, an exception or a Fail read as PASS, the reference taken
+         from the live side, rules-only and objects-only comparison, an nft
+         exit status ignored, a forced fill bit. Each is a text patch that
+         must apply exactly once, or the run fails (a stale patch tests
+         nothing).
+KILLED = some case's reading (whole stdout and exit status; for json/pair
+the return value, Fail reason, rule count and DIFF lines) differs from the
+shipped checker's. EQUIVALENT is never inferred: only a mutant listed in
+EQUIV with its reason, and a stale entry fails the run. Anything else that
+survives is SURVIVED and fails the run.
+
+--drop-case REGEX removes the matching cases (to show the gate going red:
+a mutant only they kill must then be reported SURVIVED). A run with any case
+dropped is never green: `dropped=<n>` and rc 1 whatever else it reads.
+
+  INVARIANT-MUTATE verdict=PASS|FAIL generated=<n> killed=<n> survived=<n> equivalent=<n> stale_equiv=<n> ast=<killed>/<n> hand=<killed>/<n> stale_hand=<n> cases=<n> json=<n> pair=<n> live=<n> cli=<n> landed=<n>/<n> fidelity=ok|bad dropped=<n> checker_sha=ok|CHANGED rc=<n>
+rc 0 only with survived=0, stale_equiv=0, stale_hand=0, fidelity=ok, every
+live case landed, nothing dropped and the shipped checker's bytes unchanged.
 """
 import argparse
 import ast
 import copy
 import hashlib
-import io
+import json
+import multiprocessing
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+GUARD = os.path.dirname(HERE)
 CHECKER = os.path.join(HERE, "dns-invariant.py")
-SMOKE = os.path.join(HERE, "window-smoke.sh")
-INPUTS = os.path.join(HERE, "invariant-inputs.py")
+SWNS = os.path.join(GUARD, "sw-ns.py")
 
-# ---------------------------------------------------------------------------
-# EQUIVALENT mutants. Key: (function, operator, original source, mutated
-# source) as this tool prints them on the MUT line. Each needs a reason that
-# a reader can re-check. "nft refused" claims were probed on both nft input
-# paths (text CLI and `nft -j -f`) in a rootless user+net namespace.
-# ---------------------------------------------------------------------------
-EQUIV_REASONS = {
-    'E1': "UNREACHABLE: a statement after the verdict. nft refuses it on both input paths (text `accept counter`, `drop accept`; JSON [skuid, accept, counter]): 'Statement after terminal statement has no effect'",
-    'SHAPE_EXPR': 'UNREACHABLE: nft -j emits every rule expression as a one-key object; a malformed one would also crash the unpack below, which prints no verdict line (fails closed)',
-    'SHAPE_OBJ': 'UNREACHABLE: nft -j emits every top-level object as a one-key object; a malformed one would also crash the unpack below (no verdict line)',
-    'RULE_CHAIN': 'UNREACHABLE: a rule can only be listed in a chain nft also lists, and every chain other than a filter/output base chain already raises at its own chain object',
-    'E5': 'UNREACHABLE: nft refuses `ip daddr @nosuch` (set does not exist) and lists every named set in the table',
-    'E2': "UNREACHABLE: nft refuses a set reference inside a set on both paths: 'Set reference cannot be part of another set'",
-    'VBODY': 'UNREACHABLE: nft emits a verdict as `"accept": null` / `"drop": null`, even for JSON input `{"accept":{"x":1}}` (probed)',
-    'MATCHKEYS': 'UNREACHABLE: nft -j emits a match as exactly {op, left, right}',
-    'LEFT': 'UNREACHABLE: nft -j emits a match\'s left side as an object, and a meta left side as exactly {"key"}',
-    'E4': 'UNREACHABLE: nft refuses a JSON base chain with policy other than accept/drop ("policy":"continue" refused) and emits "policy": "accept" for a base chain given none',
-    'E3': 'UNREACHABLE: nft refuses an IPv6 value under `ip daddr` and an IPv4 value under `ip6 daddr` (address/datatype mismatch: `ip daddr ::1`, `ip daddr @s6` with an ipv6_addr set, JSON `ip daddr "fd00:53::53"`), so no element ever has the other version',
-    'E6': 'UNREACHABLE: across every captured input nft -j emits rule keys only from {family, table, chain, handle, expr, comment} (comment pinned by inv.rule_comment); JSON input `userdata`/`index` are not emitted back',
-    'VALSHAPE': 'UNREACHABLE: nft emits every daddr value, anonymous-set element and named-set element as a string or an object (`ip daddr 5` lists as "0.0.0.5"), so the dropped isinstance(v, dict) guard never sees a non-dict',
-    'SKUIDBOOL': 'UNREACHABLE: nft emits skuid as a JSON integer (a name such as `root` lists as 0), never true/false, so the bool exclusion never fires',
-    'SKUIDSHAPE': 'UNREACHABLE: a skuid value that is neither an integer nor an object is never emitted, so the dropped isinstance(v, dict) guard never sees a non-dict',
-    'NFNAME': 'UNREACHABLE: nft names only nfproto 2 ("ipv4") and 10 ("ipv6"); 0,1,3,4,5,7,12,255 all list as integers (probed), so no string outside m reaches the check',
-    'MAIN': "SEMANTICALLY IDENTICAL: the checker is only ever run as a script, where __name__ is '__main__'",
-    'METAINFO': 'SEMANTICALLY IDENTICAL on real output: nft -j always emits the metainfo object first, and the loop skips metainfo',
-    'EXC': "UNREACHABLE for TypeError and AttributeError only: no path found from nft output (Geiger N48 and S4E5 probes; every value shape nft emits is caught by an Unknown raise first: skuid/nfproto sets with ranges hit the type checks before hashing). KeyError IS reachable and is NOT claimed: nft accepts a JSON rule with \"expr\": [] and lists it with no expr key (gen.x.M087_rule_without_expr kills the dropped-KeyError mutant). An uncaught TypeError/AttributeError prints no verdict line and exits 1, so it still fails closed",
-    'MVAL': 'SEMANTICALLY IDENTICAL: the values of the fams() map are never read (it is used only for membership)',
-    'FALLTHRU': 'SEMANTICALLY IDENTICAL on stdout and exit status: the fail-closed line is already printed; falling through reaches the unbound `nr`, and the uncaught UnboundLocalError exits 1 (traceback on stderr only)',
-    'HANDLE': "SEMANTICALLY IDENTICAL for the verdict: changes only the diagnostic handle= field of a VIOL line, which no consumer reads (window-smoke's reading takes why= only; handles differ per load)",
-    'REDUNDANT': "SEMANTICALLY IDENTICAL: every daddr match sets r['fam'] (line 138), so `r['fam'] is None` already implies d4 and d6 are None; the dropped conjunct is redundant",
-    'NCZERO': "SEMANTICALLY IDENTICAL: nc == 0 with nr > 0 cannot reach this line (every rule's chain must be listed, or unknown_chain raises first), so `nr == 0 or nc == 0` equals `nr == 0`",
-    'STRICT': 'UNREACHABLE: nft emits a single address as a plain string (no /len) and a prefix with host bits cleared (`ip daddr 172.16.5.53/12` lists as 172.16.0.0/12), so strict parsing never differs',
-    'L138': "SEMANTICALLY IDENTICAL on real output (S4E5 D1-B, corrected): the `else` of the daddr family update IS reached, because nft KEEPS a `meta nfproto` before `ip daddr` when a statement sits between them (`meta nfproto ipv4 counter ip daddr ...`; gen.x.M906_nfproto_counter_daddr and every nfproto_kept generated case). But only a CONSISTENT family gets there: nft refuses a conflicting one on both paths, through a counter and through a set ('conflicting network layer protocols specified': gen.x.refuse_nfproto6_counter_ipdaddr, gen.x.refuse_nfprotoset_counter_ipdaddr), so r['fam'] there already equals {fam}, and `&`, `|` and replacing it by frozenset([fam]) all give {fam}. (The earlier ground, that nft drops every nfproto before a daddr, was false: Geiger S4E5 M906.)",
-}
+STATE = {"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2401}, "exec": {"uid": 2302, "gid": 2402}},
+                 "upstreams": ["203.0.113.1"],
+                 "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"], "ten.example.": ["10.10.10.53"],
+                           "seventeen.example.": ["172.16.5.53", "172.31.0.53"]}}}
+
+# EQUIVALENT mutants: (function, op, before, after) -> reason. Never inferred.
 EQUIV = {
-    ('<module>', 'if', "if __name__ == '__main__': ...", 'test->True'): EQUIV_REASONS['MAIN'],  # M004
-    ('check', 'slice', "doc.get('nftables', [])", "list(doc.get('nftables', []))[1:]"): EQUIV_REASONS['METAINFO'],  # M063
-    ('main', 'exc', 'try: ...', 'drop TypeError from `except (ValueError, KeyError, TypeError, AttributeError)`'): EQUIV_REASONS['EXC'],  # M088
-    ('main', 'exc', 'try: ...', 'drop AttributeError from `except (ValueError, KeyError, TypeError, AttributeError)`'): EQUIV_REASONS['EXC'],  # M089
-    ('<module>', 'const', "'index'", "'index_MUT'"): EQUIV_REASONS['E6'],  # M110
-    ('nets', 'bool', "isinstance(v, dict) and set(v) == {'prefix'}", "set(v) == {'prefix'}"): EQUIV_REASONS['VALSHAPE'],  # M118
-    ('nets', 'bool', "isinstance(v, dict) and set(v) == {'range'}", "set(v) == {'range'}"): EQUIV_REASONS['VALSHAPE'],  # M124
-    ('nets', 'bool', "isinstance(v, dict) and set(v) == {'set'}", "set(v) == {'set'}"): EQUIV_REASONS['VALSHAPE'],  # M130
-    ('uids', 'bool', 'isinstance(v, int) and (not isinstance(v, bool))', 'isinstance(v, int)'): EQUIV_REASONS['SKUIDBOOL'],  # M142
-    ('uids', 'bool', "isinstance(v, dict) and set(v) == {'set'} and all((isinstance(x, int) and (not isinstance(x, bool)) for x in v['set']))", "set(v) == {'set'} and all((isinstance(x, int) and (not isinstance(x, bool)) for x in v['set']))"): EQUIV_REASONS['SKUIDSHAPE'],  # M145
-    ('parse_rule', 'if', "if r['verdict'] is not None: ...", 'body->pass'): EQUIV_REASONS['E1'],  # M156
-    ('parse_rule', 'if', "if r['verdict'] is not None: ...", 'test->False'): EQUIV_REASONS['E1'],  # M158
-    ('parse_rule', 'del', "if r['verdict'] is not None: ...", '<deleted>'): EQUIV_REASONS['E1'],  # M159
-    ('parse_rule', 'if', 'if not isinstance(e, dict) or len(e) != 1: ...', 'body->pass'): EQUIV_REASONS['SHAPE_EXPR'],  # M160
-    ('parse_rule', 'if', 'if not isinstance(e, dict) or len(e) != 1: ...', 'test->False'): EQUIV_REASONS['SHAPE_EXPR'],  # M162
-    ('parse_rule', 'del', 'if not isinstance(e, dict) or len(e) != 1: ...', '<deleted>'): EQUIV_REASONS['SHAPE_EXPR'],  # M163
-    ('check', 'if', 'if not isinstance(o, dict) or len(o) != 1: ...', 'body->pass'): EQUIV_REASONS['SHAPE_OBJ'],  # M189
-    ('check', 'if', 'if not isinstance(o, dict) or len(o) != 1: ...', 'test->False'): EQUIV_REASONS['SHAPE_OBJ'],  # M191
-    ('check', 'del', 'if not isinstance(o, dict) or len(o) != 1: ...', '<deleted>'): EQUIV_REASONS['SHAPE_OBJ'],  # M192
-    ('check', 'if', "if b.get('chain') not in chains: ...", 'body->pass'): EQUIV_REASONS['RULE_CHAIN'],  # M204
-    ('check', 'if', "if b.get('chain') not in chains: ...", 'test->False'): EQUIV_REASONS['RULE_CHAIN'],  # M206
-    ('check', 'del', "if b.get('chain') not in chains: ...", '<deleted>'): EQUIV_REASONS['RULE_CHAIN'],  # M207
-    ('main', 'bool', 'nr == 0 or nc == 0', 'nr == 0'): EQUIV_REASONS['NCZERO'],  # M244
-    ('nets', 'if', 'if name not in sets: ...', 'body->pass'): EQUIV_REASONS['E5'],  # M256
-    ('nets', 'if', 'if name not in sets: ...', 'test->False'): EQUIV_REASONS['E5'],  # M258
-    ('nets', 'del', 'if name not in sets: ...', '<deleted>'): EQUIV_REASONS['E5'],  # M259
-    ('nets', 'if', 'if n is not None: ...', 'body->pass'): EQUIV_REASONS['E2'],  # M269
-    ('nets', 'if', 'if n is not None: ...', 'test->False'): EQUIV_REASONS['E2'],  # M271
-    ('nets', 'del', 'if n is not None: ...', '<deleted>'): EQUIV_REASONS['E2'],  # M272
-    ('fams', 'const', "'ipv4'", "'ipv4_MUT' #2"): EQUIV_REASONS['MVAL'],  # M284
-    ('fams', 'const', "'ipv6'", "'ipv6_MUT' #2"): EQUIV_REASONS['MVAL'],  # M285
-    ('parse_rule', 'bool', 'not isinstance(e, dict) or len(e) != 1', 'not isinstance(e, dict) and len(e) != 1'): EQUIV_REASONS['SHAPE_EXPR'],  # M300
-    ('parse_rule', 'bool', 'not isinstance(e, dict) or len(e) != 1', 'len(e) != 1'): EQUIV_REASONS['SHAPE_EXPR'],  # M301
-    ('parse_rule', 'bool', 'not isinstance(e, dict) or len(e) != 1', 'not isinstance(e, dict)'): EQUIV_REASONS['SHAPE_EXPR'],  # M302
-    ('parse_rule', 'if', 'if body is not None: ...', 'body->pass'): EQUIV_REASONS['VBODY'],  # M304
-    ('parse_rule', 'if', 'if body is not None: ...', 'test->False'): EQUIV_REASONS['VBODY'],  # M306
-    ('parse_rule', 'del', 'if body is not None: ...', '<deleted>'): EQUIV_REASONS['VBODY'],  # M307
-    ('parse_rule', 'bool', "set(body) != {'op', 'left', 'right'} or body['op'] != '=='", "body['op'] != '=='"): EQUIV_REASONS['MATCHKEYS'],  # M313
-    ('parse_rule', 'bool', "isinstance(L, dict) and set(L) == {'meta'} and (set(L['meta']) == {'key'})", "set(L) == {'meta'} and set(L['meta']) == {'key'}"): EQUIV_REASONS['LEFT'],  # M317
-    ('parse_rule', 'bool', "isinstance(L, dict) and set(L) == {'meta'} and (set(L['meta']) == {'key'})", "isinstance(L, dict) and set(L) == {'meta'}"): EQUIV_REASONS['LEFT'],  # M319
-    ('check', 'bool', 'not isinstance(o, dict) or len(o) != 1', 'not isinstance(o, dict) and len(o) != 1'): EQUIV_REASONS['SHAPE_OBJ'],  # M353
-    ('check', 'bool', 'not isinstance(o, dict) or len(o) != 1', 'len(o) != 1'): EQUIV_REASONS['SHAPE_OBJ'],  # M354
-    ('check', 'bool', 'not isinstance(o, dict) or len(o) != 1', 'not isinstance(o, dict)'): EQUIV_REASONS['SHAPE_OBJ'],  # M355
-    ('main', 'del', 'return 1', '<deleted>'): EQUIV_REASONS['FALLTHRU'],  # M406
-    ('main', 'del', 'return 1', '<deleted> #2'): EQUIV_REASONS['FALLTHRU'],  # M410
-    ('parse_rule', 'bool', "isinstance(L, dict) and set(L) == {'payload'}", "set(L) == {'payload'}"): EQUIV_REASONS['LEFT'],  # M469
-    ('check', 'if', "if b.get('policy') not in ('accept', 'drop'): ...", 'body->pass'): EQUIV_REASONS['E4'],  # M502
-    ('check', 'if', "if b.get('policy') not in ('accept', 'drop'): ...", 'test->False'): EQUIV_REASONS['E4'],  # M504
-    ('check', 'del', "if b.get('policy') not in ('accept', 'drop'): ...", '<deleted>'): EQUIV_REASONS['E4'],  # M505
-    ('check', 'const', "'handle'", "'handle_MUT'"): EQUIV_REASONS['HANDLE'],  # M513
-    ('check', 'bool', "r['fam'] is None and r['d4'] is None and (r['d6'] is None) and (not r['lo']) and (not r['other'])", "r['fam'] is None and r['d6'] is None and (not r['lo']) and (not r['other'])"): EQUIV_REASONS['REDUNDANT'],  # M521
-    ('check', 'bool', "r['fam'] is None and r['d4'] is None and (r['d6'] is None) and (not r['lo']) and (not r['other'])", "r['fam'] is None and r['d4'] is None and (not r['lo']) and (not r['other'])"): EQUIV_REASONS['REDUNDANT'],  # M522
-    ('main', 'const', '0', '-1 #3'): EQUIV_REASONS['NCZERO'],  # M550
-    ('uids', 'bool', 'isinstance(x, int) and (not isinstance(x, bool))', 'isinstance(x, int)'): EQUIV_REASONS['SKUIDBOOL'],  # M562
-    ('fams', 'bool', 'isinstance(x, str) and x in m', 'isinstance(x, str)'): EQUIV_REASONS['NFNAME'],  # M572
-    ('parse_rule', 'const', "'unknown_expr:after_verdict'", "'unknown_expr:after_verdict_MUT'"): EQUIV_REASONS['E1'],  # M578
-    ('parse_rule', 'const', "'unknown_expr:shape'", "'unknown_expr:shape_MUT'"): EQUIV_REASONS['SHAPE_EXPR'],  # M581
-    ('parse_rule', 'if', "if l is not None and any((x.version != (4 if proto == 'ip' else 6) for x in l)): ...", 'body->pass'): EQUIV_REASONS['E3'],  # M616
-    ('parse_rule', 'if', "if l is not None and any((x.version != (4 if proto == 'ip' else 6) for x in l)): ...", 'test->False'): EQUIV_REASONS['E3'],  # M618
-    ('parse_rule', 'del', "if l is not None and any((x.version != (4 if proto == 'ip' else 6) for x in l)): ...", '<deleted>'): EQUIV_REASONS['E3'],  # M619
-    ('check', 'const', "'unknown_object:shape'", "'unknown_object:shape_MUT'"): EQUIV_REASONS['SHAPE_OBJ'],  # M646
-    ('check', 'if', 'if set(b) - RULE_KEYS: ...', 'body->pass'): EQUIV_REASONS['E6'],  # M660
-    ('check', 'if', 'if set(b) - RULE_KEYS: ...', 'test->False'): EQUIV_REASONS['E6'],  # M662
-    ('check', 'del', 'if set(b) - RULE_KEYS: ...', '<deleted>'): EQUIV_REASONS['E6'],  # M663
-    ('check', 'const', "'-'", "'-_MUT'"): EQUIV_REASONS['HANDLE'],  # M666
-    ('main', 'const', "'-'", "'-_MUT'"): EQUIV_REASONS['HANDLE'],  # M693
-    ('nets', 'binop', "'unknown_set:' + name", "'unknown_set:'"): EQUIV_REASONS['E5'],  # M705
-    ('nets', 'const', "'unknown_value:set_in_set'", "'unknown_value:set_in_set_MUT'"): EQUIV_REASONS['E2'],  # M715
-    ('parse_rule', 'binop', "'unknown_expr:' + k", "'unknown_expr:' #2"): EQUIV_REASONS['VBODY'],  # M719
-    ('parse_rule', 'if', "frozenset([fam]) if r['fam'] is None else r['fam'] & {fam}", 'frozenset([fam])'): EQUIV_REASONS['L138'],  # M760
-    ('check', 'const', "'unknown_chain:%s'", "'unknown_chain:%s_MUT'"): EQUIV_REASONS['RULE_CHAIN'],  # M779
-    ('check', 'const', "'-'", "'-_MUT' #2"): EQUIV_REASONS['HANDLE'],  # M795
-    ('nets', 'const', "'unknown_set:'", "'unknown_set:_MUT'"): EQUIV_REASONS['E5'],  # M805
-    ('nets', 'const', 'False', 'True'): EQUIV_REASONS['STRICT'],  # M806
-    ('nets', 'const', 'False', 'True #2'): EQUIV_REASONS['STRICT'],  # M809
-    ('parse_rule', 'const', "'unknown_expr:'", "'unknown_expr:_MUT' #2"): EQUIV_REASONS['VBODY'],  # M811
-    ('parse_rule', 'binop', "r['fam'] & {fam}", "r['fam'] | {fam}"): EQUIV_REASONS['L138'],  # M843
-    ('check', 'const', "'unknown_chain:policy'", "'unknown_chain:policy_MUT'"): EQUIV_REASONS['E4'],  # M855
-    ('check', 'empty', 'set(b)', 'set()'): EQUIV_REASONS['E6'],  # M857
-    ('check', 'const', "'chain'", "'chain_MUT' #3"): EQUIV_REASONS['RULE_CHAIN'],  # M859
-    ('parse_rule', 'const', "'unknown_value:daddr_family'", "'unknown_value:daddr_family_MUT'"): EQUIV_REASONS['E3'],  # M902
-    ('check', 'binop', "'unknown_rule_key:' + ','.join(sorted(set(b) - RULE_KEYS))", "'unknown_rule_key:'"): EQUIV_REASONS['E6'],  # M913
-    ('parse_rule', 'slice', 'l', 'list(l)[:1]'): EQUIV_REASONS['E3'],  # M942
-    ('parse_rule', 'slice', 'l', 'list(l)[-1:]'): EQUIV_REASONS['E3'],  # M943
-    ('parse_rule', 'slice', 'l', 'list(l)[1:]'): EQUIV_REASONS['E3'],  # M944
-    ('parse_rule', 'slice', 'l', 'list(l)[:-1]'): EQUIV_REASONS['E3'],  # M945
-    ('check', 'const', "'unknown_rule_key:'", "'unknown_rule_key:_MUT'"): EQUIV_REASONS['E6'],  # M954
-    ('check', 'const', "','", "',_MUT'"): EQUIV_REASONS['E6'],  # M987
-    ('check', 'binop', 'set(b) - RULE_KEYS', 'set(b) & RULE_KEYS #2'): EQUIV_REASONS['E6'],  # M988
-    ('check', 'empty', 'set(b)', 'set() #2'): EQUIV_REASONS['E6'],  # M992
+    ("sw_ns", "const", "'sw_ns_reference'", "'sw_ns_reference_MUT'"):
+        "SEMANTICALLY IDENTICAL: the private module name sw-ns.py is imported under; nothing reads it",
+    ("check", "const", "'links'", "'links_MUT'"):
+        "SEMANTICALLY IDENTICAL while sw-ns.py dns_egress_ruleset ignores its `links` argument (it renders the "
+        "link constants); the checker passes what apply_dns_egress passes",
 }
 
-# Branch directions no real loader output can take, with the reason.
-# Key: (function, condition source, "T"|"F"). An entry whose direction IS
-# taken (or names no condition) is STALE and fails the run.
-UNREACH = {
-    ('nets', 'name not in sets', 'T'): 'E5: nft refuses a reference to a set that does not exist',
-    ('nets', 'nonempty(nets(e, sets)[1])', 'F'): "every element nft emits yields >= 1 network (an address, a prefix, or a range nft accepted: 'Range negative size' is refused)",
-    ('nets', 'isinstance(v, dict)', 'F'): 'nft emits daddr values and set elements only as strings (handled above) or objects',
-    ('nets', "nonempty(v['range'])", 'F'): 'nft emits a range as a two-element list',
-    ('nets', 'n is not None', 'T'): 'E2: nft refuses a set reference inside a set',
-    ('nets', "nonempty(v['set'])", 'F'): 'nft refuses an empty anonymous set (`ip daddr { }`: syntax error)',
-    ('uids', 'not isinstance(v, bool)', 'F'): 'skuid is emitted as an integer, never true/false',
-    ('uids', 'not isinstance(x, bool)', 'F'): 'skuid set elements are integers or ranges, never true/false',
-    ('uids', "nonempty(v['set'])", 'F'): 'nft refuses an empty anonymous set',
-    ('uids', 'isinstance(v, dict)', 'F'): 'a skuid value is emitted as an integer (handled above) or an object',
-    ('fams', 'x in m', 'F'): 'nft names only nfproto 2 and 10 (ipv4, ipv6); other values list as integers, which fail isinstance first',
-    ('fams', 'nonempty(vs)', 'F'): 'nft refuses an empty anonymous set; a scalar is wrapped as a one-element list',
-    ('parse_rule', "r['verdict'] is not None", 'T'): 'E1: nft refuses a statement after the verdict',
-    ('parse_rule', 'not isinstance(e, dict)', 'T'): 'nft emits every expression as an object',
-    ('parse_rule', 'len(e) != 1', 'T'): 'nft emits every expression as a one-key object',
-    ('parse_rule', 'not isinstance(e, dict) or len(e) != 1', 'T'): 'nft emits every expression as a one-key object',
-    ('parse_rule', 'body is not None', 'T'): 'nft emits verdicts as null bodies (JSON input with a body is emitted back as null)',
-    ('parse_rule', "set(body) != {'op', 'left', 'right'}", 'T'): 'nft emits a match as exactly {op, left, right}',
-    ('parse_rule', 'isinstance(L, dict)', 'F'): "nft emits a match's left side as an object",
-    ('parse_rule', "set(L['meta']) == {'key'}", 'F'): 'nft emits a meta left side as exactly {key}',
-    ('parse_rule', "x.version != (4 if proto == 'ip' else 6)", 'T'): 'E3: nft refuses a value of the other IP version under ip/ip6 daddr',
-    ('parse_rule', "any((x.version != (4 if proto == 'ip' else 6) for x in l))", 'T'): 'E3, as above',
-    ('parse_rule', "l is not None and any((x.version != (4 if proto == 'ip' else 6) for x in l))", 'T'): 'E3, as above',
-    ('parse_rule', 'nonempty(expr)', 'F'): 'a rule nft lists has a non-empty expr list or NO expr key at all: JSON `"expr": []` is accepted and listed without the key, so b["expr"] raises KeyError before parse_rule is called (gen.x.M087_rule_without_expr; S4E5 corrected reason: the text CLI refusing an empty rule was not the ground)',
-    ('check', "nonempty(('agent', 'exec'))", 'F'): 'a constant two-element tuple',
-    ('check', 'not isinstance(o, dict)', 'T'): 'nft emits every top-level object as an object',
-    ('check', 'len(o) != 1', 'T'): 'nft emits every top-level object with one key',
-    ('check', 'not isinstance(o, dict) or len(o) != 1', 'T'): 'nft emits every top-level object as a one-key object',
-    ('check', "b.get('policy') not in ('accept', 'drop')", 'T'): 'E4: nft refuses other policies and emits accept for a base chain given none',
-    ('check', 'set(b) - RULE_KEYS', 'T'): 'E6: nft emits no rule key outside RULE_KEYS',
-    ('check', "nonempty(doc.get('nftables', []))", 'F'): 'nft -j always emits the metainfo object; a missing table emits nothing at all (JSONDecodeError, inv.table_absent)',
-    ('check', 'nonempty(dns_uids)', 'F'): 'a constant two-key dict',
-    ('check', "b.get('chain') not in chains", 'T'): 'a rule is only listed in a chain nft also lists',
-    ('check', "r['d4'] is None", 'F'): "evaluated only when r['fam'] is None, which (line 138) implies d4 is None",
-    ('check', "r['d6'] is None", 'F'): "evaluated only when r['fam'] is None, which implies d6 is None",
-    ('check', 'nonempty(dns_uids.items())', 'F'): 'a constant two-key dict',
-    ('check', "frozenset(['ipv4', 'ipv6'])", 'F'): 'a constant non-empty frozenset',
-    ('check', 'nonempty(comp4)', 'F'): 'S4E5 D1-B: an empty comp4 raises the PREFIX guard (unknown_input:no_v4_prefix, inv.prefix_v6_only) before any rule is checked, so the per-rule overlap iteration never sees it empty',
-    ('check', 'nonempty(comp6)', 'F'): 'S4E5 D1-B: an empty comp6 raises the PREFIX guard (unknown_input:no_v6_prefix, inv.prefix_v4_only) before any rule is checked',
-    ('check', 'nonempty(final.items())', 'F'): 'a constant two-key dict',
-    ('main', 'nc == 0', 'T'): 'evaluated only when nr != 0, and a listed rule implies a listed chain (else unknown_chain raised first)',
-    ('<module>', "__name__ == '__main__'", 'F'): 'the checker is only run as a script',
-}
+# --------------------------- shell cases ------------------------------------
+PRELUDE = r'''set -u
+RUN="$W/run"; AU=2301; XU=2302; T="inet swarnam_dns"; R="nft insert rule $T out"
+mkrun() { rm -rf "$RUN"; cp -r "$1" "$RUN"; }
+fence() { python3 -I "$G/sw-ns.py" dns-egress --run "$RUN" >/dev/null 2>&1; }
+chk() { python3 -I "$C" "$@"; echo "rc=$?"; }
+chks() { python3 -I "$CS" "$@"; echo "rc=$?"; }
+hd() { nft -a list chain $T out | grep -F -- "$1" | sed 's/.*# handle //' | head -1; }
+reload() { X=$(nft list table $T) && nft delete table $T && printf '%s\n' "$X" | sed "$1" | nft -f -; }
+'''
+
+M81 = ", ".join("203.0.113.%d" % i for i in range(1, 81)) + ", 10.0.0.53"
+
+# (name, run template, expected verdict, one real change). FAIL changes must
+# move the stateless text listing; PASS ones (erasable) must move the raw JSON.
+LIVE = [
+    # erasable: must PASS
+    ("base_open", "open", "PASS", "true"),
+    ("base_closed", "closed", "PASS", "true"),
+    ("reload_handles_move", "open", "PASS", "fence; fence"),
+    ("counter_values", "open", "PASS", "reload 's/counter packets 0 bytes 0/counter packets 7 bytes 420/'"),
+    ("counter_values_closed", "closed", "PASS", "reload 's/counter packets 0 bytes 0/counter packets 1 bytes 60/'"),
+    # the outsider round's surviving shapes, as changes to the live table
+    ("s1_priority_m200", "open", "FAIL", "reload 's/priority filter/priority -200/'"),
+    ("s1_priority_raw", "open", "FAIL", "reload 's/priority filter/priority raw/'"),
+    ("s1_priority_10", "open", "FAIL", "reload 's/priority filter/priority 10/'"),
+    ("s5_comp_set_interval_flag", "open", "FAIL", "reload 's/type ipv4_addr$/type ipv4_addr; flags interval/'"),
+    ("s5_comp_set_interval_cover", "open", "FAIL",
+     "reload 's/type ipv4_addr$/type ipv4_addr; flags interval/'; nft flush set $T exec_comp_dns4; "
+     "nft add element $T exec_comp_dns4 '{ 10.0.0.0/8 }'"),
+    ("s5_comp_set_constant_flag", "open", "FAIL", "reload 's/type ipv4_addr$/type ipv4_addr; flags constant/'"),
+    ("s5_exec_rule_no_dport", "open", "FAIL",
+     "nft replace rule $T out handle $(hd @exec_comp_dns4) meta skuid $XU ip daddr @exec_comp_dns4 accept"),
+    ("k2_named_set_81_comp_last", "open", "FAIL",
+     "nft add set $T big '{ type ipv4_addr; elements = { %s } ; }'; $R meta skuid $XU ip daddr @big accept" % M81),
+    ("k3_uid_set_3", "open", "FAIL", "$R meta skuid { 0, $AU, $XU } ip daddr 10.0.0.53 accept"),
+    ("k4_range_cover", "open", "FAIL", "$R meta skuid $XU ip daddr 9.255.255.250-11.0.0.5 accept"),
+    ("k4_range_span2", "open", "FAIL", "$R meta skuid $XU ip daddr 172.15.0.0-192.169.0.0 accept"),
+    ("k5_oif_lo_prefixed", "open", "FAIL", "$R meta skuid $XU oifname \\\"lo-rq\\\" accept"),
+    ("k5_lo_rule_renamed", "open", "FAIL",
+     "nft replace rule $T out handle $(hd 'skuid 2302 oifname') meta skuid $XU oifname \\\"lo-rq\\\" ct state established accept"),
+    ("k6_exec_named_set", "open", "FAIL",
+     "nft add set $T exec_x '{ type ipv4_addr; elements = { 10.0.0.53 } ; }'; $R meta skuid $XU ip daddr @exec_x accept"),
+    ("k7_l4proto_icmp", "open", "FAIL", "$R meta skuid $XU meta l4proto icmp ip daddr 10.0.0.53 accept"),
+    ("k7_l4proto_sctp", "open", "FAIL", "$R meta skuid $XU meta l4proto sctp ip daddr 10.0.0.53 accept"),
+    ("k11_v6_accept", "open", "FAIL", "$R meta skuid $XU ip6 daddr fd00:53::53 accept"),
+    # the contract author's measured ones
+    ("p5_table_dormant", "open", "FAIL", "nft add table $T '{ flags dormant; }'"),
+    ("p5_second_base_chain", "open", "FAIL", "nft add chain $T c2 '{ type filter hook output priority -5; policy accept; }'"),
+    ("p5_added_set_element", "open", "FAIL", "nft add element $T exec_comp_dns4 '{ 192.0.2.99 }'"),
+    ("p5_added_set_element_closed", "closed", "FAIL", "nft add element $T exec_comp_dns4 '{ 192.0.2.53 }'"),
+    ("p5_standalone_counter", "open", "FAIL", "nft add counter $T c1"),
+    # every other object kind and attribute nft renders on this host
+    ("removed_set_element", "open", "FAIL", "nft delete element $T exec_comp_dns4 '{ 192.0.2.53 }'"),
+    ("set_flushed_while_open", "open", "FAIL", "nft flush set $T exec_comp_dns4"),
+    ("set_timeout", "open", "FAIL", "reload 's/type ipv4_addr$/type ipv4_addr; flags timeout; timeout 1h/'"),
+    ("set_size", "open", "FAIL", "reload 's/type ipv4_addr$/type ipv4_addr; size 64/'"),
+    ("set_counter_elements", "open", "FAIL", "reload 's/type ipv4_addr$/type ipv4_addr; counter/'"),
+    ("set_comment", "open", "FAIL", "reload 's/type ipv4_addr$/type ipv4_addr; comment \\\"c\\\"/'"),
+    ("table_comment", "open", "FAIL", "reload 's/^table inet swarnam_dns {$/table inet swarnam_dns { comment \\\"c\\\";/'"),
+    ("regular_chain", "open", "FAIL", "nft add chain $T gx"),
+    ("two_regular_chains", "open", "FAIL", "nft add chain $T zz; nft add chain $T aa"),
+    ("two_sets_removed_side", "closed", "FAIL", "nft add set $T zz '{ type ipv4_addr; }'; nft add set $T aa '{ type ipv6_addr; }'"),
+    ("chain_comment", "open", "FAIL", "nft add chain $T gc '{ comment \"c\"; }'"),
+    ("chain_ingress_dev", "open", "FAIL", "nft add chain $T ing '{ type filter hook ingress device lo priority 0; }'"),
+    ("chain_nat", "open", "FAIL", "nft add chain $T nx '{ type nat hook output priority -100; }'"),
+    ("chain_policy_drop", "open", "FAIL", "nft add chain $T out '{ policy drop; }'"),
+    ("object_quota", "open", "FAIL", "nft add quota $T q1 '{ over 1 mbytes; }'"),
+    ("object_limit", "open", "FAIL", "nft add limit $T l1 '{ rate 1/second; }'"),
+    ("object_ct_helper", "open", "FAIL", "nft add ct helper $T h1 '{ type \"ftp\" protocol tcp; }'"),
+    ("object_map", "open", "FAIL", "nft add map $T m1 '{ type ipv4_addr : verdict; }'"),
+    ("object_flowtable", "open", "FAIL", "nft add flowtable $T f1 '{ hook ingress priority 0; devices = { lo }; }'"),
+    ("second_set_unreferenced", "open", "FAIL", "nft add set $T s6 '{ type ipv6_addr; }'"),
+    ("rule_comment", "open", "FAIL",
+     "nft replace rule $T out handle $(hd 'skuid 2301 counter') meta skuid $AU counter drop comment \\\"c\\\""),
+    ("rule_counter_removed", "open", "FAIL", "nft replace rule $T out handle $(hd 'skuid 2301 counter') meta skuid $AU drop"),
+    ("rule_final_drop_deleted", "open", "FAIL", "nft delete rule $T out handle $(hd 'skuid 2302 counter')"),
+    ("rule_last_deleted_is_prefix", "closed", "FAIL", "nft delete rule $T out handle $(hd 'skuid 2302 counter')"),
+    ("rule_appended", "open", "FAIL", "nft add rule $T out meta skuid $XU ip daddr 203.0.113.9 udp dport 53 accept"),
+    ("rule_matches_nothing", "open", "FAIL", "$R meta nfproto ipv4 meta nfproto ipv6 accept"),
+    ("rule_order_moved", "open", "FAIL",
+     "nft delete rule $T out handle $(hd 'nfproto ipv6'); nft add rule $T out meta nfproto ipv6 meta skuid { $AU, $XU } drop"),
+    ("rule_duplicated", "open", "FAIL", "nft add rule $T out meta skuid $XU counter drop"),
+    ("rule_final_drop_narrowed", "open", "FAIL",
+     "nft replace rule $T out handle $(hd 'skuid 2302 counter') meta skuid $XU meta l4proto udp counter drop"),
+    ("rule_ct_state_widened", "open", "FAIL",
+     "nft replace rule $T out handle $(hd 'skuid 2302 oifname') meta skuid $XU oifname \\\"lo\\\" ct state established,related accept"),
+    ("rule_ct_removed", "open", "FAIL",
+     "nft replace rule $T out handle $(hd 'skuid 2302 oifname') meta skuid $XU oifname \\\"lo\\\" accept"),
+    ("rule_dport_changed", "open", "FAIL", "reload 's/skuid 2302 ip daddr 203.0.113.1 meta l4proto { tcp, udp } th dport 53/skuid 2302 ip daddr 203.0.113.1 meta l4proto { tcp, udp } th dport 54/'"),
+    ("rule_l4proto_narrowed", "open", "FAIL", "reload 's/skuid 2301 ip daddr 203.0.113.1 meta l4proto { tcp, udp }/skuid 2301 ip daddr 203.0.113.1 meta l4proto udp/'"),
+    ("rule_upstream_changed", "open", "FAIL", "reload 's/skuid 2301 ip daddr 203.0.113.1 /skuid 2301 ip daddr 203.0.113.2 /'"),
+    ("rule_upstream_negated", "open", "FAIL", "reload 's/skuid 2301 ip daddr 203.0.113.1 /skuid 2301 ip daddr != 203.0.113.1 /'"),
+    ("rule_upstream_prefix", "open", "FAIL", "reload 's/skuid 2301 ip daddr 203.0.113.1 /skuid 2301 ip daddr 203.0.113.0\\/31 /'"),
+    ("rule_uid_changed", "open", "FAIL", "reload 's/skuid 2301 counter/skuid 2300 counter/'"),
+    ("rule_link_prefix_widened", "open", "FAIL", "reload 's|169.254.73.0/30|169.254.73.0/29|'"),
+    ("rule_verdict_flipped", "open", "FAIL", "reload 's/skuid 2301 counter packets 0 bytes 0 drop/skuid 2301 counter packets 0 bytes 0 accept/'"),
+    ("rule_v6_drop_one_uid", "open", "FAIL", "reload 's/skuid { 2301, 2302 } drop/skuid 2302 drop/'"),
+    ("chain_flushed", "open", "FAIL", "nft flush chain $T out"),
+    ("table_owner", "open", "FAIL",
+     "X=$(nft list table $T | sed 's/^table inet swarnam_dns {$/table inet swarnam_dns { flags owner;/'); nft delete table $T; "
+     "mkfifo \"$W/own\"; (nft -i < \"$W/own\" >/dev/null 2>&1 &); exec 9>\"$W/own\"; printf '%s\\n' \"$X\" >&9; sleep 0.7"),
+    ("table_absent", "open", "FAIL", "nft delete table $T"),
+]
+
+# the whole program on a real table (name, script after PRELUDE, the exact
+# verdict line and exit status it must print[, lines before, lines after])
+V = "DNS-INVARIANT verdict=%s reason=%s fill=%s live=%s rules=%d diffs=%d"
+CLI = [
+    ("open_pass", 'mkrun "$TPLO"; fence; chk "$RUN/state.json"', V % ("PASS", "none", "open", "read", 10, 0), 0),
+    ("closed_pass", 'mkrun "$TPLC"; fence; chk "$RUN/state.json"', V % ("PASS", "none", "closed", "read", 10, 0), 0),
+    ("no_token_is_closed", 'mkrun "$TPLO"; rm -f "$RUN/window.json"; fence; chk "$RUN/state.json"',
+     V % ("PASS", "none", "closed", "read", 10, 0), 0),
+    ("relative_state_path", 'mkrun "$TPLO"; fence; cd "$RUN" && chk state.json', V % ("PASS", "none", "open", "read", 10, 0), 0),
+    ("prefix_args_ignored", 'mkrun "$TPLO"; fence; chk "$RUN/state.json" 192.0.2.0/24 fd00:53::/64',
+     V % ("PASS", "none", "open", "read", 10, 0) + " prefix_args=ignored", 0),
+    ("old_pipe_form", 'mkrun "$TPLO"; fence; nft -j list table $T | chk "$RUN/state.json" 192.0.2.0/24',
+     V % ("PASS", "none", "open", "read", 10, 0) + " prefix_args=ignored", 0),
+    ("stdin_pass", 'mkrun "$TPLO"; fence; nft -j list table $T | chk --live-stdin "$RUN/state.json"',
+     V % ("PASS", "none", "open", "stdin", 10, 0), 0),
+    ("stdin_flag_last", 'mkrun "$TPLO"; fence; nft -j list table $T | chk "$RUN/state.json" --live-stdin',
+     V % ("PASS", "none", "open", "stdin", 10, 0), 0),
+    ("stdin_is_not_the_live_table", 'mkrun "$TPLO"; fence; nft -j list table $T > "$W/j"; nft add table $T "{ flags dormant; }"; '
+     'chk --live-stdin "$RUN/state.json" < "$W/j"; chk "$RUN/state.json" < "$W/j" | grep -c "verdict=FAIL reason=differs fill=open live=read"',
+     V % ("PASS", "none", "open", "stdin", 10, 0), 0, [], ["1"]),
+    ("stdin_garbage", 'mkrun "$TPLO"; fence; echo garbage | chk --live-stdin "$RUN/state.json"',
+     V % ("FAIL", "internal:JSONDecodeError", "open", "stdin", 0, 0), 1),
+    ("stdin_empty", 'mkrun "$TPLO"; fence; chk --live-stdin "$RUN/state.json" < /dev/null',
+     V % ("FAIL", "internal:JSONDecodeError", "open", "stdin", 0, 0), 1),
+    ("reloaded_twice", 'mkrun "$TPLO"; fence; fence; fence; chk "$RUN/state.json"', V % ("PASS", "none", "open", "read", 10, 0), 0),
+    ("counters_moved", 'mkrun "$TPLO"; fence; reload "s/counter packets 0 bytes 0/counter packets 7 bytes 420/"; '
+     'echo "landed=$(nft list table $T | grep -c "packets 7 bytes 420")"; chk "$RUN/state.json"',
+     V % ("PASS", "none", "open", "read", 10, 0), 0, ["landed=2"]),
+    ("dormant", 'mkrun "$TPLO"; fence; nft add table $T "{ flags dormant; }"; chk "$RUN/state.json"',
+     V % ("FAIL", "differs", "open", "read", 10, 2), 1),
+    ("priority_m200", 'mkrun "$TPLO"; fence; reload "s/priority filter/priority -200/"; chk "$RUN/state.json"',
+     V % ("FAIL", "differs", "open", "read", 10, 2), 1),
+    ("added_element", 'mkrun "$TPLO"; fence; nft add element $T exec_comp_dns4 "{ 192.0.2.99 }"; chk "$RUN/state.json"',
+     V % ("FAIL", "differs", "open", "read", 10, 2), 1),
+    ("second_base_chain", 'mkrun "$TPLO"; fence; nft add chain $T c2 "{ type filter hook output priority -5; }"; chk "$RUN/state.json"',
+     V % ("FAIL", "differs", "open", "read", 10, 1), 1),
+    ("standalone_counter", 'mkrun "$TPLO"; fence; nft add counter $T c1; chk "$RUN/state.json"',
+     V % ("FAIL", "unknown_kind:counter", "open", "read", 0, 0), 1),
+    ("rule_deleted", 'mkrun "$TPLC"; fence; nft delete rule $T out handle $(hd "skuid 2302 counter"); chk "$RUN/state.json"',
+     V % ("FAIL", "differs", "closed", "read", 9, 3), 1),
+    ("table_absent", 'mkrun "$TPLO"; fence; nft delete table $T; chk "$RUN/state.json"',
+     V % ("FAIL", "live_unreadable:rc=1", "open", "read", 0, 0), 1),
+    ("open_but_flushed", 'mkrun "$TPLO"; fence; nft flush set $T exec_comp_dns4; chk "$RUN/state.json"',
+     V % ("FAIL", "differs", "open", "read", 10, 2), 1),
+    ("expired_still_filled", 'mkrun "$TPLO"; fence; cp "$TPLC/window.json" "$RUN/"; chk "$RUN/state.json"',
+     V % ("FAIL", "differs", "closed", "read", 10, 2), 1),
+    ("state_zone_changed", 'mkrun "$TPLO"; fence; sed -i "s/10.10.10.53/10.10.10.54/" "$RUN/state.json"; chk "$RUN/state.json"',
+     V % ("FAIL", "differs", "open", "read", 10, 2), 1),
+    ("state_uid_changed", 'mkrun "$TPLO"; fence; sed -i "s/2301/2300/" "$RUN/state.json"; chk "$RUN/state.json"',
+     V % ("FAIL", "differs", "open", "read", 10, 3), 1),
+    ("reference_refused_by_nft", 'mkrun "$TPLO"; fence; sed -i "s/203.0.113.1/bogus/" "$RUN/state.json"; chk "$RUN/state.json"',
+     V % ("FAIL", "reference_unavailable:rc=1", "open", "read", 0, 0), 1),
+    ("state_no_dns", 'mkrun "$TPLO"; fence; echo "{}" > "$RUN/state.json"; chk "$RUN/state.json"',
+     V % ("FAIL", "internal:KeyError", "n/a", "read", 0, 0), 1),
+    ("state_missing", 'mkrun "$TPLO"; fence; chk "$RUN/nope.json"', V % ("FAIL", "internal:FileNotFoundError", "n/a", "read", 0, 0), 1),
+    ("usage", 'chk', V % ("FAIL", "usage", "n/a", "read", 0, 0), 1),
+    ("usage_flag_only", 'chk --live-stdin', V % ("FAIL", "usage", "n/a", "stdin", 0, 0), 1),
+    ("no_nft", 'mkrun "$TPLO"; fence; mkdir "$W/bin"; for b in python3 sh unshare; do ln -s "$(command -v $b)" "$W/bin/$b"; done; '
+     'PATH="$W/bin" chk "$RUN/state.json"', V % ("FAIL", "no_nft", "n/a", "read", 0, 0), 1),
+    ("no_unshare", 'mkrun "$TPLO"; fence; mkdir "$W/bin"; for b in python3 sh nft; do ln -s "$(command -v $b)" "$W/bin/$b"; done; '
+     'PATH="$W/bin" chk "$RUN/state.json"', V % ("FAIL", "no_unshare", "open", "read", 0, 0), 1),
+    ("unshare_fails", 'mkrun "$TPLO"; fence; mkdir "$W/bin"; for b in python3 sh nft; do ln -s "$(command -v $b)" "$W/bin/$b"; done; '
+     'printf "#!/bin/sh\\nexit 1\\n" > "$W/bin/unshare"; chmod +x "$W/bin/unshare"; PATH="$W/bin" chk "$RUN/state.json"',
+     V % ("FAIL", "reference_unavailable:rc=1", "open", "read", 0, 0), 1),
+    # the window predicate, stubbed beside a COPY of sw-ns.py: one word per
+    # evaluation (flip.seq), the last one repeating
+    ("stub_open_pass", 'mkrun "$TPLO"; fence; echo "open open" > "$RUN/flip.seq"; chks "$RUN/state.json"',
+     V % ("PASS", "none", "open", "read", 10, 0), 0),
+    ("stub_closed_pass", 'mkrun "$TPLC"; fence; echo "closed closed" > "$RUN/flip.seq"; chks "$RUN/state.json"',
+     V % ("PASS", "none", "closed", "read", 10, 0), 0),
+    ("flip_open_to_closed_live_empty", 'mkrun "$TPLC"; fence; echo "open closed" > "$RUN/flip.seq"; chks "$RUN/state.json"',
+     V % ("FAIL", "fill_flipped", "open", "read", 0, 0), 1),
+    ("flip_closed_to_open_live_filled", 'mkrun "$TPLO"; fence; echo "closed open" > "$RUN/flip.seq"; chks "$RUN/state.json"',
+     V % ("FAIL", "fill_flipped", "closed", "read", 0, 0), 1),
+    ("flip_open_to_closed_live_filled", 'mkrun "$TPLO"; fence; echo "open closed" > "$RUN/flip.seq"; chks "$RUN/state.json"',
+     V % ("FAIL", "fill_flipped", "open", "read", 0, 0), 1),
+    ("flip_to_unknown", 'mkrun "$TPLC"; fence; echo "closed raise" > "$RUN/flip.seq"; chks "$RUN/state.json"',
+     V % ("FAIL", "fill_flipped", "closed", "read", 0, 0), 1),
+    ("mismatch_then_predicate_agrees", 'mkrun "$TPLC"; fence; echo "open open closed" > "$RUN/flip.seq"; chks "$RUN/state.json"',
+     V % ("FAIL", "differs", "open", "read", 10, 2), 1),
+    ("mismatch_then_predicate_agrees_filled", 'mkrun "$TPLO"; fence; echo "closed closed open" > "$RUN/flip.seq"; chks "$RUN/state.json"',
+     V % ("FAIL", "differs", "closed", "read", 10, 2), 1),
+    ("fill_unknown", 'mkrun "$TPLC"; fence; echo "raise" > "$RUN/flip.seq"; chks "$RUN/state.json"',
+     V % ("FAIL", "fill_unknown", "unknown", "read", 0, 0), 1),
+]
+
+STUB_SWWINDOW = '''"""stub window predicate for dev/invariant-mutate.py: one word of
+<run>/flip.seq per evaluation (open | closed | raise), the last one repeating"""
+import os
+
+
+def read_token(run):
+    return {}
+
+
+def evaluate(tok, run, persist=False):
+    seq = open(os.path.join(run, "flip.seq")).read().split()
+    np = os.path.join(run, "flip.n")
+    n = int(open(np).read()) if os.path.exists(np) else 0
+    open(np, "w").write(str(n + 1))
+    w = seq[min(n, len(seq) - 1)]
+    if w == "raise":
+        raise RuntimeError("stub")
+    return {"expired": {"open": False, "closed": True}[w]}
+'''
+
+# named weakenings: (name, [(old, new), ...]); each `old` must occur exactly once
+HAND = [
+    ("recursive_handle_strip",
+     [('body = {k: body[k] for k in body if k != "handle"}',
+       'body = json.loads(json.dumps(body), object_hook=lambda d: {k: d[k] for k in d if k != "handle"})')]),
+    ("recursive_counter_strip",
+     [('body = {k: body[k] for k in body if k != "handle"}',
+       'body = json.loads(json.dumps({k: body[k] for k in body if k != "handle"}), '
+       'object_hook=lambda d: {k: d[k] for k in d if k not in ("packets", "bytes")})')]),
+    ("recursive_strip_all_names",
+     [("    residual(body)\n",
+       '    body = json.loads(json.dumps(body), object_hook=lambda d: {k: d[k] for k in d if k not in RESIDUAL})\n')]),
+    ("erase_table_flags", [('if k != "handle"}', 'if k not in ("handle", "flags")}')]),
+    ("erase_chain_prio", [('if k != "handle"}', 'if k not in ("handle", "prio")}')]),
+    ("erase_chain_policy", [('if k != "handle"}', 'if k not in ("handle", "policy")}')]),
+    ("erase_comment", [('if k != "handle"}', 'if k not in ("handle", "comment")}')]),
+    ("erase_set_type", [('if k != "handle"}', 'if k not in ("handle", "type")}')]),
+    ("erase_set_timeout_size", [('if k != "handle"}', 'if k not in ("handle", "timeout", "size", "gc-interval", "policy", "auto-merge")}')]),
+    ("erase_chain_dev_hook", [('if k != "handle"}', 'if k not in ("handle", "dev", "hook", "type")}')]),
+    ("erase_name", [('if k != "handle"}', 'if k not in ("handle", "name")}')]),
+    ("erase_schema_version", [('("version", "release_name")', '("version", "release_name", "json_schema_version")')]),
+    ("erase_whole_metainfo", [('body = {k: body[k] for k in body if k not in ("version", "release_name")}', 'body = {}')]),
+    ("erase_elements", [('body["elem"] = sorted(dumps(e) for e in body["elem"])', 'body["elem"] = []')]),
+    ("elements_deduped", [('body["elem"] = sorted(dumps(e) for e in body["elem"])', 'body["elem"] = sorted({dumps(e) for e in body["elem"]})')]),
+    ("elements_counted_only", [('body["elem"] = sorted(dumps(e) for e in body["elem"])', 'body["elem"] = len(body["elem"])')]),
+    ("anon_set_deduped", [('{"set": sorted(dumps(e) for e in b["right"]["set"])}', '{"set": sorted({dumps(e) for e in b["right"]["set"]})}')]),
+    ("anon_set_erased", [('{"set": sorted(dumps(e) for e in b["right"]["set"])}', '{"set": []}')]),
+    ("match_right_erased", [("    return s\n\n\ndef canon", '    return {k: dict(b, right=0)} if k == "match" and isinstance(b, dict) else s\n\n\ndef canon')]),
+    ("counter_statement_dropped", [('body["expr"] = [statement(s) for s in body["expr"]]',
+                                    'body["expr"] = [statement(s) for s in body["expr"] if "counter" not in s]')]),
+    ("rules_sorted", [("return sorted(objs), rules", "return sorted(objs), sorted(rules)")]),
+    ("rules_deduped", [("return sorted(objs), rules", "return sorted(objs), list(dict.fromkeys(rules))")]),
+    ("rules_counted_only", [("return sorted(objs), rules", "return sorted(objs), [str(len(rules))]")]),
+    ("statements_sorted", [('body["expr"] = [ordered(s) for s in body["expr"]]',
+                            'body["expr"] = sorted((ordered(s) for s in body["expr"]), key=dumps)')]),
+    ("statements_deduped", [('body["expr"] = [ordered(s) for s in body["expr"]]',
+                             'body["expr"] = [json.loads(x) for x in dict.fromkeys(dumps(ordered(s)) for s in body["expr"])]')]),
+    ("objects_deduped", [("return sorted(objs), rules", "return sorted(set(objs)), rules")]),
+    ("objects_kinds_only", [("objs.append(dumps({kind: body}))", "objs.append(kind)")]),
+    ("number_string_collapse", [("return json.dumps(v, sort_keys=True)", "return json.dumps(v, sort_keys=True).replace('\"', '')")]),
+    ("op_collapse", [("return json.dumps(v, sort_keys=True)", "return json.dumps(v, sort_keys=True).replace('\"in\"', '\"==\"')")]),
+    ("case_folded", [("return json.dumps(v, sort_keys=True)", "return json.dumps(v, sort_keys=True).lower()")]),
+    ("unknown_kind_skipped", [('            raise Fail("unknown_kind:" + str(kind))', "            continue")]),
+    ("unknown_kind_kept", [('        if kind not in KINDS:\n            raise Fail("unknown_kind:" + str(kind))\n', "")]),
+    ("compare_rules_only", [("    if cr == cl:", "    if cr[1] == cl[1]:")]),
+    ("compare_objects_only", [("    if cr == cl:", "    if cr[0] == cl[0]:")]),
+    ("compare_rule_count", [("    if cr == cl:", "    if cr[0] == cl[0] and len(cr[1]) == len(cl[1]):")]),
+    ("compare_subset", [("    if cr == cl:", "    if set(cr[0]) <= set(cl[0]) and cr[1] == cl[1]:")]),
+    ("compare_live_subset", [("    if cr == cl:", "    if set(cl[0]) <= set(cr[0]) and cr[1] == cl[1]:")]),
+    ("compare_rule_prefix", [("    if cr == cl:", "    if cr[0] == cl[0] and cr[1][:len(cl[1])] == cl[1]:")]),
+    ("compare_live_rule_prefix", [("    if cr == cl:", "    if cr[0] == cl[0] and cl[1][:len(cr[1])] == cr[1]:")]),
+    ("reference_from_live", [("    cr = canon(json.loads(ref))", "    cr = canon(json.loads(live))")]),
+    ("reference_empty_allowed", [('    if not cr[1]:\n        raise Fail("reference_empty")           # a fence with no rule is no reference\n', "")]),
+    ("retry_on_flip", [('        raise Fail("fill_flipped")              # never retried', "        return check(state_path, live_stdin, info)")]),
+    ("flip_ignored", [('    if ns.dns_comp_fill(run) != fill:\n        raise Fail("fill_flipped")              # never retried\n', "")]),
+    ("flip_bool_only", [("    if ns.dns_comp_fill(run) != fill:", "    if ns.dns_comp_fill(run)[0] is not fill[0] and False:")]),
+    ("retry_on_mismatch", [("    return judge(ref, live, info)",
+                            '    if judge(ref, live, info) is True:\n        return True\n'
+                            '    if info.get("again"):\n        return False\n'
+                            '    info.update(again=1, diff=[])\n    return check(state_path, live_stdin, info)')]),
+    ("fill_unknown_is_closed", [('    if fill[1] not in ("open", "closed"):\n        raise Fail("fill_unknown")              # no predicate, no reference\n', "")]),
+    ("fill_forced_true", [('d["zones"], fill[0])', 'd["zones"], True)')]),
+    ("fill_forced_false", [('d["zones"], fill[0])', 'd["zones"], False)')]),
+    ("exception_reads_pass", [('        reason = "internal:" + type(e).__name__', '        reason = "none"')]),
+    ("fail_reads_pass", [("        reason = str(e)", '        reason = "none"')]),
+    ("differs_reads_pass", [('is True else "differs"', 'is True else "none"')]),
+    ("truthy_reads_pass", [('check(args[0], live_stdin, info) is True else', "check(args[0], live_stdin, info) is not None else")]),
+    ("exit_zero_always", [('    return 0 if verdict == "PASS" else 1', "    return 0")]),
+    ("verdict_pass_exit_one", [('    verdict = "PASS" if reason == "none" else "FAIL"', '    verdict = "PASS"')]),
+    ("live_rc_ignored", [('    if r.returncode != 0:\n        raise Fail("live_unreadable:rc=%d" % r.returncode)\n', "")]),
+    ("reference_rc_ignored", [('    if r.returncode != 0:\n        raise Fail("reference_unavailable:rc=%d" % r.returncode)\n', "")]),
+    ("reference_in_live_netns", [('[tool("unshare"), "--net", "/bin/sh"', '["/bin/sh"')]),
+    ("live_read_stateless", [('[nft, "-j", "list", "table", "inet", table]', '[nft, "-j", "-s", "list", "table", "inet", table]')]),
+    ("live_read_whole_ruleset", [('[nft, "-j", "list", "table", "inet", table]', '[nft, "-j", "list", "ruleset"]')]),
+    ("stdin_preferred_when_piped", [("    live = sys.stdin.buffer.read() if live_stdin else", "    live = sys.stdin.buffer.read() if live_stdin or not sys.stdin.isatty() else")]),
+    ("residual_top_level_only", [("            residual(v[k])\n", "")]),
+    ("residual_skips_lists", [("    if isinstance(v, list):\n        for x in v:\n            residual(x)\n", "")]),
+]
 
 
 def sha(path):
@@ -284,103 +399,199 @@ def sha(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
-# --------------------------- reading (window-smoke inv()) ------------------
-def reading(stdout, rc):
-    """window-smoke's awk over the checker's stdout, then ` rc=<exit>`. s4e5
-    D1-B: the verdict line must be the LAST stdout line and the only one
-    (the docstring contract "VIOL lines, then the verdict line"); otherwise
-    the reading ends ` framing=bad` (Geiger O09/O10)."""
-    out, w, fw, v, nv, last = "", "", "", {}, 0, ""
-    for line in stdout.split("\n"):
-        if line.startswith("VIOL "):
-            i = line.find(" why=")
-            x = line[i + 5:] if i >= 0 else line[4:]
-            x = x.replace(" ", "")
-            if w == "":
-                fw = x
-            w = w + ("" if w == "" else ",") + x
-        if line.startswith("DNS-INVARIANT "):
-            nv += 1
-            i = line.find(" reason=")
-            r = line[i + 8:] if i >= 0 else line[7:]
-            r = r.replace(" ", "")
-            for f in line.split()[1:]:
-                p = f.split("=")
-                v[p[0]] = p[1] if len(p) > 1 else ""
-            extra = " reason=" + r if w != "" and r != fw else ""
-            out = "%s %s %s%s" % (v.get("verdict", ""), v.get("violations", ""), r if w == "" else w, extra)
-        last = line
-    if nv:
-        out += "" if nv == 1 and last.startswith("DNS-INVARIANT ") else " framing=bad"
-    return out + " rc=%d" % rc
+# --------------------------- json cases -------------------------------------
+INS = (("handle", 1), ("packets", 1), ("bytes", 1), ("version", "x"), ("release_name", "x"), ("elem", []),
+       ("flags", ["dormant"]), ("comment", "c"), ("zz", 1))
 
 
-def load_corpus(d):
-    arms = []
-    for f in sorted(os.listdir(d)):
-        if not f.endswith(".in"):
-            continue
-        n = f[:-3]
-        with open(os.path.join(d, n + ".args")) as a, open(os.path.join(d, n + ".reading")) as r, \
-                open(os.path.join(d, n + ".in"), "rb") as i:
-            arms.append({"name": n, "state": os.path.join(d, n + ".state"), "args": a.read().split(),
-                         "want": r.read().rstrip("\n"), "input": i.read(), "path": os.path.join(d, n + ".in")})
-    return arms
+def _alts(k, x):
+    if isinstance(x, bool):
+        return [not x]
+    if isinstance(x, int):
+        return [x + 1, str(x)]
+    if isinstance(x, str):
+        return [x + "x"] + ([x.upper()] if x.upper() != x else []) + ([int(x)] if x.isdigit() else []) + ([{"==": "in", "in": "=="}[x]] if k == "op" and x in ("==", "in") else [])
+    if x is None:
+        return [0]
+    return [None]
 
 
-RUNNER = r"""
-import io, json, sys
-src, arms = open(sys.argv[1]).read(), json.load(open(sys.argv[2]))
-code = compile(src, sys.argv[1], "exec")
-out = {}
-for a in arms:
-    so, si, sa = sys.stdout, sys.stdin, sys.argv
-    buf = io.StringIO()
-    sys.stdout, sys.stdin = buf, io.StringIO(open(a["in"], "rb").read().decode("utf-8", "replace"))
-    sys.argv = [sys.argv[1], a["state"]] + a["args"]
-    rc = 0
+def jmuts(doc):
+    """every single change to one listing: (op, path, key, value)"""
+    out = []
+
+    def walk(v, path):
+        if isinstance(v, dict):
+            if len(v) > 1:
+                out.append(("krev", path, None, None))
+            for k in list(v):
+                out.append(("del", path, k, None))
+                out.extend(("chg", path, k, a) for a in _alts(k, v[k]))
+                walk(v[k], path + (k,))
+            out.extend(("ins", path, k, val) for k, val in INS if k not in v)
+        elif isinstance(v, list):
+            for i in range(len(v)):
+                out.append(("ldel", path, i, None))
+                out.append(("ldup", path, i, None))
+                if i + 1 < len(v):
+                    out.append(("lswap", path, i, None))
+                out.extend(("lchg", path, i, a) for a in _alts(None, v[i]))
+                walk(v[i], path + (i,))
+    walk(doc, ())
+    return out
+
+
+def japply(doc, m):
+    """the listing with one change, as TEXT (key order is part of the text)"""
+    op, path, key, val = m
+    d = copy.deepcopy(doc)
+    if op == "krev" and not path:
+        return json.dumps(dict(reversed(list(d.items()))))
+    par, node = None, d
+    for p in path:
+        par, node = node, node[p]
+    if op == "krev":
+        par[path[-1]] = dict(reversed(list(node.items())))
+    elif op == "del":
+        del node[key]
+    elif op in ("chg", "ins", "lchg"):
+        node[key] = copy.deepcopy(val)
+    elif op == "ldel":
+        del node[key]
+    elif op == "ldup":
+        node.insert(key, copy.deepcopy(node[key]))
+    elif op == "lswap":
+        node[key], node[key + 1] = node[key + 1], node[key]
+    return json.dumps(d)
+
+
+def erasable(doc, m):
+    """DNS-LEAK-CONTRACT.md section 4 `MAY erase`, restated by path. This is
+    the gate's own statement of the closed list, written apart from the
+    checker: True means the change must read PASS, False that it must FAIL."""
+    op, p, key, val = m
+    if op == "krev":
+        return True                                # member order of a JSON object is no field
+    body = len(p) == 3 and p[0] == "nftables"      # p[2] is the object's kind
+    if op in ("del", "chg", "ins"):
+        if body and p[2] in ("table", "chain", "set", "rule") and key == "handle":
+            return True
+        if body and p[2] == "metainfo" and key in ("version", "release_name"):
+            return True
+        if body and p[2] == "set" and key == "elem":
+            cur = doc["nftables"][p[1]]["set"].get("elem")
+            return (op == "ins" and val == []) or (op == "del" and cur == [])
+        if len(p) == 6 and p[0] == "nftables" and p[2] == "rule" and p[3] == "expr" and p[5] == "counter" \
+                and key in ("packets", "bytes"):
+            return True
+        return False
+    if op == "lswap":
+        if p == ("nftables",):
+            return not ("rule" in doc["nftables"][key] and "rule" in doc["nftables"][key + 1])
+        if len(p) == 4 and p[0] == "nftables" and p[2] == "set" and p[3] == "elem":
+            return True
+        if len(p) == 8 and p[0] == "nftables" and p[2] == "rule" and p[3] == "expr" and p[5] == "match" \
+                and p[6] == "right" and p[7] == "set":
+            return True
+    return False
+
+
+def _first(doc, kind):
+    return next(i for i, o in enumerate(doc["nftables"]) if kind in o)
+
+
+def pair_hand(doc):
+    """the same change on BOTH sides, with its declared verdict"""
+    r0 = _first(doc, "rule")
+    c0 = next(i for i, o in enumerate(doc["nftables"]) if "rule" in o and any("counter" in s for s in o["rule"]["expr"]))
+    cs = next(j for j, s in enumerate(doc["nftables"][c0]["rule"]["expr"]) if "counter" in s)
+    R = ("nftables", r0, "rule")
+    out = [("identical", None, True),
+           ("table_dormant_both", ("ins", ("nftables", _first(doc, "table"), "table"), "flags", ["dormant"]), True),
+           ("handle_in_match", ("ins", R + ("expr", 0, "match"), "handle", 1), False),
+           ("handle_in_match_left", ("ins", R + ("expr", 0, "match", "left"), "handle", 1), False),
+           ("packets_in_match", ("ins", R + ("expr", 0, "match"), "packets", 1), False),
+           ("bytes_in_match", ("ins", R + ("expr", 0, "match"), "bytes", 1), False),
+           ("packets_on_rule", ("ins", R, "packets", 1), False),
+           ("bytes_on_set", ("ins", ("nftables", _first(doc, "set"), "set"), "bytes", 1), False),
+           ("handle_in_counter", ("ins", ("nftables", c0, "rule", "expr", cs, "counter"), "handle", 1), False),
+           ("handle_in_metainfo", ("ins", ("nftables", _first(doc, "metainfo"), "metainfo"), "handle", 1), False),
+           ("handle_in_set_element", ("chg", ("nftables", _first(doc, "set"), "set"), "elem", [{"elem": {"val": "192.0.2.53", "handle": 1}}]), False),
+           ("packets_in_set_element", ("chg", ("nftables", _first(doc, "set"), "set"), "elem",
+                                       [{"elem": {"val": "192.0.2.53", "counter": {"packets": 0, "bytes": 0}}}]), False),
+           ("counter_object", ("lchg", ("nftables",), _first(doc, "set"), {"counter": {"family": "inet", "name": "c1", "table": "swarnam_dns"}}), False),
+           ("map_object", ("lchg", ("nftables",), _first(doc, "set"), {"map": {"family": "inet", "name": "m", "table": "swarnam_dns"}}), False),
+           ("flowtable_object", ("lchg", ("nftables",), _first(doc, "set"), {"flowtable": {"family": "inet", "name": "f", "table": "swarnam_dns"}}), False),
+           ("object_two_keys", ("ins", ("nftables", _first(doc, "set")), "zz", {}), False),
+           ("object_not_a_dict", ("lchg", ("nftables",), _first(doc, "set"), "set"), False),
+           ("body_not_a_dict", ("chg", ("nftables", _first(doc, "set")), "set", None), False),
+           ("elem_not_a_list", ("chg", ("nftables", _first(doc, "set"), "set"), "elem", None), False),
+           ("expr_missing", ("del", R, "expr", None), False),
+           ("statement_not_a_dict", ("lchg", R + ("expr",), 0, None), False),
+           ("statement_two_keys", ("ins", R + ("expr", 0), "zz", None), False),
+           ("document_extra_key", ("ins", (), "zz", 1), False),
+           ("document_list_missing", ("chg", (), "nftables", None), False)]
+    return out
+
+
+def duo_hand(doc):
+    """(name, reference text, live text, verdict): both sides hand-built"""
+    r0 = next(i for i, o in enumerate(doc["nftables"]) if "rule" in o and any(
+        isinstance(s.get("match"), dict) and isinstance(s["match"]["right"], dict) and "set" in s["match"]["right"]
+        and len(s["match"]["right"]["set"]) > 1 for s in o["rule"]["expr"]))
+    e0 = next(j for j, s in enumerate(doc["nftables"][r0]["rule"]["expr"]) if isinstance(s.get("match"), dict)
+              and isinstance(s["match"]["right"], dict) and "set" in s["match"]["right"])
+    c0 = next(i for i, o in enumerate(doc["nftables"]) if "rule" in o and any("counter" in s for s in o["rule"]["expr"]))
+    cs = next(j for j, s in enumerate(doc["nftables"][c0]["rule"]["expr"]) if "counter" in s)
+    out = []
+    # an anonymous set under a statement that is NOT a match: its order is no erasure
+    a = copy.deepcopy(doc)
+    st = a["nftables"][r0]["rule"]["expr"][e0]
+    a["nftables"][r0]["rule"]["expr"][e0] = {"xmatch": st["match"]}
+    b = copy.deepcopy(a)
+    b["nftables"][r0]["rule"]["expr"][e0]["xmatch"]["right"]["set"].reverse()
+    out.append(("set_order_outside_a_match", json.dumps(a), json.dumps(b), False))
+    # the same reversal under a real match is the erasure
+    b = copy.deepcopy(doc)
+    b["nftables"][r0]["rule"]["expr"][e0]["match"]["right"]["set"].reverse()
+    out.append(("set_order_inside_a_match", json.dumps(doc), json.dumps(b), True))
+    # a counter statement carrying another key, before and after its values
+    for tag, front in (("first", True), ("last", False)):
+        b = copy.deepcopy(doc)
+        c = b["nftables"][c0]["rule"]["expr"][cs]["counter"]
+        b["nftables"][c0]["rule"]["expr"][cs]["counter"] = dict([("zz", 1)] + list(c.items())) if front else dict(list(c.items()) + [("zz", 1)])
+        out.append(("counter_extra_key_" + tag, json.dumps(doc), json.dumps(b), False))
+    return out
+
+
+def pair_whole(doc):
+    """both sides the same whole document that is no reference at all"""
+    norules = {"nftables": [o for o in doc["nftables"] if "rule" not in o]}
+    return [("no_rules_both", json.dumps(norules), False), ("empty_listing_both", '{"nftables": []}', False),
+            ("document_is_a_list_both", "[]", False), ("document_is_a_list_of_the_key_both", '["nftables"]', False), ("not_json_both", "nope", False), ("empty_text_both", "", False)]
+
+
+RUNNER = r'''
+import importlib.util, json, signal, sys
+signal.alarm(300)
+spec = importlib.util.spec_from_file_location("mut", sys.argv[1]); mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+pins = json.load(open(sys.argv[3])) if len(sys.argv) > 3 else None
+out = []
+for n, line in enumerate(open(sys.argv[2])):
+    name, ref, live = json.loads(line)
+    info = {"fill": "n/a", "rules": 0, "diff": []}
     try:
-        exec(code, {"__name__": "__main__", "__file__": sys.argv[0]})
-    except SystemExit as e:
-        rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
-    except BaseException:
-        rc = 1                                   # an uncaught exception: python exits 1
-    finally:
-        sys.stdout, sys.stdin, sys.argv = so, si, sa
-    out[a["name"]] = [buf.getvalue(), rc]
-print(json.dumps(out))
-"""
-
-
-def replay_inproc(path, arms, work):
-    """one interpreter per mutant runs every arm in-process (fresh globals per
-    arm); FIDELITY checks this path against the live readings too"""
-    import json
-    lst = os.path.join(work, "arms.json")
-    if not os.path.exists(lst):
-        with open(lst, "w") as f:
-            json.dump([{"name": a["name"], "in": a["path"], "state": a["state"], "args": a["args"]} for a in arms], f)
-        with open(os.path.join(work, "runner.py"), "w") as f:
-            f.write(RUNNER)
-    try:
-        p = subprocess.run([sys.executable, "-I", os.path.join(work, "runner.py"), path, lst],
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=300)
-        res = json.loads(p.stdout.decode())
-    except (subprocess.TimeoutExpired, ValueError):
-        return {a["name"]: "TIMEOUT_OR_CRASH" for a in arms}
-    return {n: reading(o.rstrip("\n"), rc) for n, (o, rc) in res.items()}
-
-
-def replay(path, arms):
-    got = {}
-    for a in arms:
-        try:
-            p = subprocess.run([sys.executable, "-I", path, a["state"]] + a["args"], input=a["input"],
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
-            got[a["name"]] = reading(p.stdout.decode("utf-8", "replace").rstrip("\n"), p.returncode)
-        except subprocess.TimeoutExpired:
-            got[a["name"]] = "TIMEOUT"           # the smoke would hang: never a PASS
-    return got
+        r = "ret:%r" % (mod.judge(ref, live, info),)
+    except mod.Fail as e:
+        r = "Fail:%s" % e
+    except Exception as e:
+        r = "exc:%s" % type(e).__name__
+    out.append(r + "|" + json.dumps([info["rules"], info["diff"]]))
+    if pins is not None and out[-1] != pins[n]:
+        break
+json.dump(out, sys.stdout)
+'''
 
 
 # --------------------------- mutant generation -----------------------------
@@ -472,6 +683,13 @@ def candidates(tree):
         if isinstance(n, (ast.Set, ast.List, ast.Tuple)) and n.elts and isinstance(getattr(n, "ctx", ast.Load()), ast.Load):
             add(n, "empty", ast.Call(func=ast.Name(id="set", ctx=ast.Load()), args=[], keywords=[])
                 if isinstance(n, ast.Set) else type(n)(elts=[], ctx=ast.Load()))
+        if isinstance(n, (ast.Set, ast.List, ast.Tuple)) and len(n.elts) > 1 and isinstance(getattr(n, "ctx", ast.Load()), ast.Load):
+            for k in range(len(n.elts)):
+                def f(m, k=k):
+                    m.elts = [x for j, x in enumerate(m.elts) if j != k]; return m
+                add(n, "elt", f)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "sorted" and n.args:
+            add(n, "unsort", lambda m: ast.Call(func=ast.Name(id="list", ctx=ast.Load()), args=m.args[:1], keywords=[]))
         if isinstance(n, ast.Dict) and n.keys:
             add(n, "empty", ast.Dict(keys=[], values=[]))
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("frozenset", "set", "list") and n.args:
@@ -595,307 +813,332 @@ def generate(src):
     return base, muts
 
 
-# --------------------------- coverage ---------------------------------------
-class Instrument(ast.NodeTransformer):
-    def __init__(self):
-        self.conds = []
-        self.func = "<module>"
-
-    def _new(self, node, kind, src=None):
-        self.conds.append({"id": len(self.conds), "func": self.func, "line": getattr(node, "lineno", 0),
-                           "kind": kind, "src": src if src is not None else ast.unparse(node), "seen": set()})
-        return len(self.conds) - 1
-
-    def _wrap(self, node, kind, src=None):
-        k = self._new(node, kind, src)
-        return ast.Call(func=ast.Name(id="__cov", ctx=ast.Load()), args=[_c(k), node], keywords=[])
-
-    def visit_FunctionDef(self, node):
-        old, self.func = self.func, node.name
-        self.generic_visit(node)
-        self.func = old
-        return node
-
-    def visit_If(self, node):
-        src = ast.unparse(node.test)
-        self.generic_visit(node)
-        node.test = self._wrap(node.test, "if", src)
-        return node
-
-    def visit_IfExp(self, node):
-        src = ast.unparse(node.test)
-        self.generic_visit(node)
-        node.test = self._wrap(node.test, "ifexp", src)
-        return node
-
-    def visit_BoolOp(self, node):
-        srcs = [ast.unparse(v) for v in node.values]
-        self.generic_visit(node)
-        node.values = [self._wrap(v, "operand", s) for v, s in zip(node.values, srcs)]
-        return node
-
-    def visit_comprehension(self, node):
-        srcs = [ast.unparse(i) for i in node.ifs] + [ast.unparse(node.iter)]
-        self.generic_visit(node)
-        node.ifs = [self._wrap(i, "filter", s) for i, s in zip(node.ifs, srcs)]
-        node.iter = self._loop(node.iter, "comp-iter", srcs[-1])
-        return node
-
-    def visit_Call(self, node):
-        gen = isinstance(node.func, ast.Name) and node.func.id in ("any", "all") and node.args and \
-            isinstance(node.args[0], ast.GeneratorExp)
-        src = ast.unparse(node.args[0].elt) if gen else None
-        self.generic_visit(node)
-        if gen:
-            node.args[0].elt = self._wrap(node.args[0].elt, node.func.id + "-elt", src)
-        return node
-
-    def _loop(self, it, kind, src=None):
-        k = self._new(it, kind, "nonempty(%s)" % (src if src is not None else ast.unparse(it)))
-        return ast.Call(func=ast.Name(id="__covit", ctx=ast.Load()), args=[_c(k), it], keywords=[])
-
-    def visit_For(self, node):
-        src = ast.unparse(node.iter)
-        self.generic_visit(node)
-        node.iter = self._loop(node.iter, "for", src)
-        return node
-
-    def visit_Try(self, node):
-        self.generic_visit(node)
-        for h in node.handlers:
-            k = self._new(h, "except", "entered(except %s)" % (ast.unparse(h.type) if h.type else ""))
-            h.body.insert(0, ast.Expr(ast.Call(func=ast.Name(id="__cov", ctx=ast.Load()), args=[_c(k), _c(True)], keywords=[])))
-            node.body.append(ast.Expr(ast.Call(func=ast.Name(id="__cov", ctx=ast.Load()), args=[_c(k), _c(False)], keywords=[])))
-        return node
+# --------------------------- running ---------------------------------------
+def sh_case(script, env, timeout=120):
+    """one shell case in its OWN network namespace: (stdout, rc)"""
+    w = tempfile.mkdtemp(prefix="c.", dir=env["WORK"])
+    try:
+        r = subprocess.run(["unshare", "--net", "--", "/bin/sh", "-c", PRELUDE + script],
+                           env=dict(os.environ, W=w, **env), capture_output=True, text=True, timeout=timeout)
+        return r.stdout, r.returncode
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT", 124
+    finally:
+        shutil.rmtree(w, ignore_errors=True)
 
 
-def coverage(src, arms):
-    ins = Instrument()
-    tree = ins.visit(ast.parse(src))
-    ast.fix_missing_locations(tree)
-    code = compile(tree, CHECKER, "exec")
-    conds = ins.conds
-
-    def cov(k, v):
-        conds[k]["seen"].add("T" if v else "F")
-        return v
-
-    def covit(k, it):
-        lst = list(it)
-        conds[k]["seen"].add("T" if lst else "F")
-        return lst
-
-    bad = []
-    for a in arms:
-        so, oi, oa = sys.stdout, sys.stdin, sys.argv
-        buf = io.StringIO()
-        sys.stdout, sys.stdin = buf, io.StringIO(a["input"].decode("utf-8", "replace"))
-        sys.argv = ["dns-invariant.py", a["state"]] + a["args"]
-        rc = 0
-        try:
-            exec(code, {"__name__": "__main__", "__cov": cov, "__covit": covit})
-        except SystemExit as e:
-            rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
-        except Exception:
-            rc = 1
-        finally:
-            sys.stdout, sys.stdin, sys.argv = so, oi, oa
-        if reading(buf.getvalue().rstrip("\n"), rc) != a["want"]:
-            bad.append(a["name"])
-    return conds, bad
+def tree(root, code):
+    """a checker copy with sw-ns.py beside it (real), plus the stub tree"""
+    os.makedirs(os.path.join(root, "dev"))
+    os.makedirs(os.path.join(root, "stub", "dev"))
+    for d in (root, os.path.join(root, "stub")):
+        with open(os.path.join(d, "dev", "dns-invariant.py"), "w") as f:
+            f.write(code)
+    os.symlink(SWNS, os.path.join(root, "sw-ns.py"))        # realpath: the real guard directory
+    shutil.copy(SWNS, os.path.join(root, "stub", "sw-ns.py"))  # a copy: its swwindow is the stub
+    with open(os.path.join(root, "stub", "swwindow.py"), "w") as f:
+        f.write(STUB_SWWINDOW)
+    return os.path.join(root, "dev", "dns-invariant.py"), os.path.join(root, "stub", "dev", "dns-invariant.py")
 
 
-# --------------------------- live confirmation ------------------------------
-def live_gen(mpath, gdir):
-    p = subprocess.run([sys.executable, "-I", INPUTS, "--checker", mpath, "--compare", gdir,
-                        "--log", os.path.join(os.path.dirname(mpath), os.path.basename(mpath) + ".gen.log")],
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800)
-    m = re.search(r"^GEN-COMPARE mismatches=(\d+) ?(\S*)$", p.stdout.decode("utf-8", "replace"), re.M)
-    return sorted(x for x in (m.group(2).split(",") if m else ["<no-compare-line>"]) if x)
+def envfor(ctx, root):
+    c, cs = os.path.join(root, "dev", "dns-invariant.py"), os.path.join(root, "stub", "dev", "dns-invariant.py")
+    return {"G": GUARD, "C": c, "CS": cs, "TPLO": ctx["tplo"], "TPLC": ctx["tplc"], "WORK": ctx["work"], "CORP": ctx["corp"]}
 
 
-def live(mpath):
-    env = dict(os.environ, SW_INVARIANT=mpath)
-    env.pop("SW_INV_SPY", None)
-    p = subprocess.run(["bash", SMOKE], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
-    txt = p.stdout.decode("utf-8", "replace")
-    mism = sorted(m.group(1) for m in re.finditer(r"^ARM (inv\.\S+) want=.* MISMATCH$", txt, re.M))
-    verdict = ([l for l in txt.splitlines() if l.startswith("WINDOW-SMOKE ")] or ["WINDOW-SMOKE <none>"])[-1]
-    return mism, verdict, p.returncode
+def inproc(checker, ctx, pins=None):
+    """every json/pair reading; with `pins`, only up to the first that differs"""
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", RUNNER, checker, ctx["jcases"]] + ([pins] if pins else []),
+                           capture_output=True, text=True, timeout=600)
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except (subprocess.TimeoutExpired, ValueError):
+        return None
 
 
-def capture(d):
-    env = dict(os.environ, SW_INV_SPY=d)
-    env.pop("SW_INVARIANT", None)
-    p = subprocess.run(["bash", SMOKE], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
-    txt = p.stdout.decode("utf-8", "replace")
-    inv_arms = re.findall(r"^ARM inv\.\S+ want=.* (ok|MISMATCH)$", txt, re.M)
-    verdict = ([l for l in txt.splitlines() if l.startswith("WINDOW-SMOKE ")] or ["WINDOW-SMOKE <none>"])[-1]
-    return verdict, p.returncode, len(inv_arms), inv_arms.count("MISMATCH")
+def replay_script(name, tpl):
+    return 'python3 -I "$C" --live-stdin "$%s/state.json" < "$CORP/%s.json"; echo "rc=$?"' % (tpl, name)
+
+
+def shell_cases(ctx):
+    """(name, script) in kill order: the cheap whole-program controls first"""
+    cli = {n: s for n, s, *_ in CLI}
+    first = ["open_pass", "closed_pass"]
+    out = [("cli." + n, cli[n]) for n in first if n in cli]
+    out += [("live." + n, replay_script(n, "TPLO" if t == "open" else "TPLC")) for n, t, _, _ in LIVE]
+    out += [("cli." + n, s) for n, s, *_ in CLI if n not in first]
+    rx = re.compile(ctx["droprx"]) if ctx["droprx"] else None
+    return [(n, s) for n, s in out if rx is None or not rx.search(n)]
+
+
+CTX = {}
+
+
+def run_mutant(m):
+    """-> (id, 'killed'|'survived', by, detail)"""
+    ctx = CTX
+    root = os.path.join(ctx["work"], "m", m["id"])
+    shutil.rmtree(root, ignore_errors=True)
+    try:
+        c, _ = tree(root, m["code"])
+        got = inproc(c, ctx, ctx["jpinfile"])
+        if got is None:
+            return m["id"], "killed", "json", "runner died"
+        if len(got) != len(ctx["jpins"]) or got[-1] != ctx["jpins"][len(got) - 1]:
+            name = ctx["jnames"][len(got) - 1]
+            return m["id"], "killed", name.split(".")[0], "first %s" % name
+        env = envfor(ctx, root)
+        for name, script in shell_cases(ctx):
+            if sh_case(script, env) != ctx["spins"][name]:
+                return m["id"], "killed", name.split(".")[0], name
+        return m["id"], "survived", "-", "-"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def build_live(a):
+    """load the fence, apply ONE real change, capture; -> dict"""
+    name, tpl, want, change = a
+    ctx = CTX
+    script = ('mkrun "$%s"; fence; nft -s list table $T > "$CORP/%s.t0" 2>/dev/null; nft -j list table $T > "$CORP/%s.j0"\n'
+              '{ %s\n} >/dev/null 2>&1\n'
+              'nft -s list table $T > "$CORP/%s.t1" 2>/dev/null; nft -j list table $T > "$CORP/%s.json" 2>/dev/null\n'
+              'chk "$RUN/state.json"\n') % ("TPLO" if tpl == "open" else "TPLC", name, name, change, name, name)
+    out, rc = sh_case(script, envfor(ctx, ctx["ship"]))
+    rd = lambda s: open(os.path.join(ctx["corp"], name + s), "rb").read()
+    landed = (rd(".t1") != rd(".t0")) if want == "FAIL" else (rd(".json") != rd(".j0") or change == "true")
+    return {"name": name, "want": want, "landed": landed, "read": out}
+
+
+def verdict_of(out):
+    ls = [x for x in out.splitlines() if x.startswith("DNS-INVARIANT ")]
+    rc = [x for x in out.splitlines() if x.startswith("rc=")]
+    if len(ls) != 1 or len(rc) != 1:
+        return "FRAMING"
+    v = ls[0].split()[1]
+    return v if (v, rc[0]) in (("verdict=PASS", "rc=0"), ("verdict=FAIL", "rc=1")) else "DISAGREE"
+
+
+def hand_mutants(src):
+    muts, stale = [], []
+    for name, patches in HAND:
+        code = src
+        for old, new in patches:
+            if code.count(old) != 1:
+                stale.append(name)
+                break
+            code = code.replace(old, new)
+        else:
+            try:
+                compile(code, "<hand>", "exec")
+            except SyntaxError:
+                stale.append(name)
+                continue
+            muts.append({"id": "H:" + name, "op": "hand", "func": "-", "line": 0, "before": name, "after": name, "code": code})
+    return muts, stale
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--corpus")
-    ap.add_argument("--inputs", help="reuse a saved dev/invariant-inputs.py --out generation")
-    ap.add_argument("--live-confirm", type=int, default=3)
-    ap.add_argument("--jobs", type=int, default=max(1, min(8, os.cpu_count() or 1)))
-    ap.add_argument("--list", action="store_true")
-    ap.add_argument("--keep", action="store_true", help="keep the temp work dir (mutant files, captured corpus)")
-    ap.add_argument("--no-live", action="store_true", help="skip LIVE CONFIRM (iteration only; never a verdict)")
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    ap.add_argument("--out")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--only")
+    ap.add_argument("--drop-case")
     a = ap.parse_args()
-
-    with open(CHECKER, "rb") as f:
-        orig_bytes = f.read()
-    orig_sha = hashlib.sha256(orig_bytes).hexdigest()
-    src = orig_bytes.decode()
+    if os.environ.get("SW_INVMUT_INNER") != "1":
+        os.execvpe("unshare", ["unshare", "--user", "--map-root-user", "--net", "--", sys.executable, "-I",
+                               os.path.abspath(__file__)] + sys.argv[1:], dict(os.environ, SW_INVMUT_INNER="1"))
+    src = open(CHECKER).read()
+    sha0 = sha(CHECKER)
     base, muts = generate(src)
+    hand, stale_hand = hand_mutants(src)
+    muts += hand
     if a.list:
         for m in muts:
             print("%s %s %s:%d  %s  ->  %s" % (m["id"], m["op"], m["func"], m["line"], m["before"], m["after"]))
-        print("INVARIANT-MUTATE generated=%d (list only) rc=0" % len(muts))
+        print("generated=%d" % len(muts))
         return 0
+    work = a.out or tempfile.mkdtemp(prefix="invmut.")
+    os.makedirs(work, exist_ok=True)
+    work = os.path.abspath(work)
+    for d in ("m", "corp", "ship", "base"):
+        shutil.rmtree(os.path.join(work, d), ignore_errors=True)
+    os.makedirs(os.path.join(work, "corp"))
+    rx = re.compile(a.drop_case) if a.drop_case else None
+    dropped = []
 
-    work = tempfile.mkdtemp(prefix="invmut.")
-    corpus = a.corpus
-    if not corpus:
-        corpus = os.path.join(work, "corpus")
-        os.mkdir(corpus)
-        v, rc, n_inv, n_bad = capture(corpus)
-        print("CORPUS live window-smoke: %s rc=%d inv_arms=%d inv_mismatches=%d" % (v, rc, n_inv, n_bad))
-        if n_inv == 0 or n_bad:
-            print("INVARIANT-MUTATE generated=%d killed=0 survived=0 equivalent=0 fidelity=FAIL reason=corpus_not_clean rc=3" % len(muts))
-            return 3
-    smoke_arms = load_corpus(corpus)
-    gdir = a.inputs
-    if not gdir:
-        gdir = os.path.join(work, "gen")
-        p = subprocess.run([sys.executable, "-I", INPUTS, "--out", gdir, "--jobs", str(a.jobs)],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3600)
-        gv = ([l for l in p.stdout.decode("utf-8", "replace").splitlines() if l.startswith("INVARIANT-INPUTS ")]
-              or ["INVARIANT-INPUTS <none>"])[-1]
-        print("INPUTS %s" % gv)
-        if p.returncode != 0:
-            print("INVARIANT-MUTATE generated=%d killed=0 survived=0 equivalent=0 fidelity=FAIL reason=inputs_not_clean rc=3" % len(muts))
-            return 3
-    gen_arms = load_corpus(gdir)
-    arms = smoke_arms + gen_arms
-    print("CORPUS arms=%d smoke=%d gen=%d dir=%s inputs=%s" % (len(arms), len(smoke_arms), len(gen_arms), corpus, gdir))
+    def drop(name):
+        if rx is not None and rx.search(name):
+            dropped.append(name)
+            return True
+        return False
+    ctx = {"work": work, "corp": os.path.join(work, "corp"), "ship": os.path.join(work, "ship"),
+           "tplo": os.path.join(work, "tpl-open"), "tplc": os.path.join(work, "tpl-closed"),
+           "jcases": os.path.join(work, "jcases.jsonl"), "droprx": a.drop_case}
+    tree(ctx["ship"], src)
+    tree(os.path.join(work, "base"), base)
+    # run-directory templates: the state, and a real window token (open for a
+    # day; or already past its end with no close run, which reads expired)
+    sys.path.insert(0, GUARD)
+    import swwindow as W
+    for tpl, expired in ((ctx["tplo"], False), (ctx["tplc"], True)):
+        shutil.rmtree(tpl, ignore_errors=True)
+        os.makedirs(tpl)
+        with open(os.path.join(tpl, "state.json"), "w") as f:
+            json.dump(STATE, f)
+        now = int(W.wall_high(tpl))
+        t = W.mint(tpl, (now - 60, now + 86400))
+        if expired:
+            t["end_wall"] = W.fmt_utc(now - 5)
+        with open(W.token_path(tpl), "w") as f:
+            json.dump(t, f)
+    bad = []                                     # every way the shipped checker misses a declared expectation
+    CTX.update(ctx)
+    pool = multiprocessing.get_context("fork").Pool(a.jobs)
 
-    # FIDELITY: the shipped checker and its ast.unparse form reproduce every live reading
-    bpath = os.path.join(work, "base.py")
-    with open(bpath, "w") as f:
-        f.write(base)
-    fid_bad = []
-    for path, how in ((CHECKER, "subprocess"), (CHECKER, "inproc"), (bpath, "inproc")):
-        g = replay(path, arms) if how == "subprocess" else replay_inproc(path, arms, work)
-        fid_bad += ["%s/%s:%s" % (os.path.basename(path), how, n) for n in sorted(g) if g[n] != next(x["want"] for x in arms if x["name"] == n)]
-    fidelity = "ok" if arms and not fid_bad else "FAIL"
-    print("FIDELITY %s bad=%s" % (fidelity, ",".join(fid_bad) or "none"))
-    if fidelity != "ok":
-        print("INVARIANT-MUTATE generated=%d killed=0 survived=0 equivalent=0 fidelity=FAIL rc=3" % len(muts))
+    # ---- live: real changes, captured; they must land, and read as declared
+    lres = pool.map(build_live, LIVE)
+    not_landed = [r["name"] for r in lres if not r["landed"]]
+    for r in lres:
+        if verdict_of(r["read"]) != "verdict=" + r["want"] or "live=read" not in r["read"]:
+            bad.append("live.%s live=read want=%s got=%r" % (r["name"], r["want"], r["read"][-200:]))
+
+    # ---- json and pair: built from three real listings
+    docs = {}
+    for tag, name in (("o", "base_open"), ("c", "base_closed")):
+        docs[tag] = json.load(open(os.path.join(ctx["corp"], name + ".json")))
+    refs = {"o": open(os.path.join(ctx["corp"], "base_open.j0")).read(), "c": open(os.path.join(ctx["corp"], "base_closed.j0")).read()}
+    jc, jwant = [], {}
+    for tag, doc in docs.items():
+        text0 = json.dumps(doc)
+        for i, m in enumerate(jmuts(doc)):
+            t = japply(doc, m)
+            if t == text0:
+                continue
+            name = "json.%s%04d.%s.%s.%s" % (tag, i, m[0], "/".join(str(x) for x in m[1]), m[2])
+            jc.append((name, refs[tag], t))
+            jwant[name] = erasable(doc, m)
+            if tag == "o":
+                jc.append(("pair.same.%s%04d.%s.%s.%s" % (tag, i, m[0], "/".join(str(x) for x in m[1]), m[2]), t, t))
+        for pname, m, want in pair_hand(doc):
+            t = text0 if m is None else japply(doc, m)
+            name = "pair.hand.%s.%s" % (tag, pname)
+            jc.append((name, t, t))
+            jwant[name] = want
+        for pname, rt, lt, want in duo_hand(doc):
+            jc.append(("pair.duo.%s.%s" % (tag, pname), rt, lt))
+            jwant["pair.duo.%s.%s" % (tag, pname)] = want
+        for pname, t, want in pair_whole(doc):
+            jc.append(("pair.hand.%s.%s" % (tag, pname), t, t))
+            jwant["pair.hand.%s.%s" % (tag, pname)] = want
+    jc = [c for c in jc if not drop(c[0])]
+    with open(ctx["jcases"], "w") as f:
+        for c in jc:
+            f.write(json.dumps(c) + "\n")
+    ctx["jnames"] = [c[0] for c in jc]
+    ctx["jpins"] = inproc(os.path.join(ctx["ship"], "dev", "dns-invariant.py"), ctx)
+    if ctx["jpins"] is None:
+        print("INVARIANT-MUTATE verdict=FAIL reason=shipped_checker_runner_died rc=3")
         return 3
-    want = {x["name"]: x["want"] for x in arms}
+    ctx["jpinfile"] = os.path.join(work, "jpins.json")
+    with open(ctx["jpinfile"], "w") as f:
+        json.dump(ctx["jpins"], f)
+    for n, g in zip(ctx["jnames"], ctx["jpins"]):
+        if n in jwant and g.startswith("ret:True|") is not jwant[n]:
+            bad.append("%s want=%s got=%s" % (n, "PASS" if jwant[n] else "FAIL", g[:120]))
+    if inproc(os.path.join(work, "base", "dev", "dns-invariant.py"), ctx) != ctx["jpins"]:
+        bad.append("re-emitted checker reads the json cases differently")
 
-    restored = [False]
+    # ---- shell: the live captures replayed, and the whole-program cases
+    sc = shell_cases(ctx)
+    for n in dict.fromkeys(["live." + c[0] for c in LIVE] + ["cli." + c[0] for c in CLI]):
+        drop(n)
+    env = envfor(ctx, ctx["ship"])
+    pins = pool.starmap(sh_case, [(s, env) for _, s in sc])
+    ctx["spins"] = {n: p for (n, _), p in zip(sc, pins)}
+    again = pool.starmap(sh_case, [(s, env) for _, s in sc])
+    for (n, _), p, q in zip(sc, pins, again):
+        if p != q:
+            bad.append("%s is not stable: %r then %r" % (n, p[0][-160:], q[0][-160:]))
+    benv = envfor(ctx, os.path.join(work, "base"))
+    for (n, _), p, q in zip(sc, pins, pool.starmap(sh_case, [(s, benv) for _, s in sc])):
+        if p != q:
+            bad.append("%s: re-emitted checker reads %r" % (n, q[0][-160:]))
+    lwant = {"live." + n: w for n, _, w, _ in LIVE}
+    cwant = {"cli." + c[0]: c for c in CLI}
+    for n, (out, rc) in ctx["spins"].items():
+        if n in lwant:
+            if verdict_of(out) != "verdict=" + lwant[n] or "live=stdin" not in out:
+                bad.append("%s live=stdin want=%s got=%r" % (n, lwant[n], out[-200:]))
+        else:
+            c = cwant[n]
+            want = list(c[4] if len(c) > 4 else []) + [c[2], "rc=%d" % c[3]] + list(c[5] if len(c) > 5 else [])
+            got = [x for x in out.splitlines() if not x.startswith("DIFF ")]
+            if got != want:
+                bad.append("%s want=%r got=%r" % (n, want, got))
+    log = open(os.path.join(work, "invariant-mutate.log"), "w")
 
-    def run(m):
-        p = os.path.join(work, m["id"] + ".py")
-        with open(p, "w") as f:
-            f.write(m["code"])
-        got = replay_inproc(p, arms, work)
-        m["path"] = p
-        m["kills"] = sorted((n if n.startswith("gen.") else "inv." + n) for n in got if got[n] != want[n])
-        return m
+    def say(s):
+        print(s)
+        log.write(s + "\n")
+    for b in bad:
+        say("FIDELITY " + b)
+    for n in not_landed:
+        say("NOT-LANDED live." + n)
+    ncase = len(jc) + len(sc)
+    counts = "cases=%d json=%d pair=%d live=%d cli=%d landed=%d/%d fidelity=%s dropped=%d" % (
+        ncase, sum(n.startswith("json.") for n in ctx["jnames"]), sum(n.startswith("pair.") for n in ctx["jnames"]),
+        sum(n.startswith("live.") for n, _ in sc), sum(n.startswith("cli.") for n, _ in sc),
+        len(LIVE) - len(not_landed), len(LIVE), "bad" if bad else "ok", len(set(dropped)))
+    if bad or not_landed:
+        say("INVARIANT-MUTATE verdict=FAIL reason=cases_not_trusted %s rc=3" % counts)
+        return 3
 
-    with ThreadPoolExecutor(a.jobs) as ex:
-        for m in ex.map(run, muts):
-            if sha(CHECKER) != orig_sha:                     # never written; verified anyway
-                with open(CHECKER, "wb") as f:
-                    f.write(orig_bytes)
-                restored[0] = True
-
-    used = set()
-    killed = survived = equivalent = 0
+    # ---- mutants
+    if a.only:
+        muts = [m for m in muts if m["id"] in a.only.split(",")]
+    pool.close()
+    CTX.update(ctx)                              # the pins, inherited by the workers forked next
+    res = {}
+    with multiprocessing.get_context("fork").Pool(a.jobs) as mp:
+        for r in mp.imap_unordered(run_mutant, muts, chunksize=1):
+            res[r[0]] = r
+    used, n = set(), {"killed": 0, "survived": 0, "equivalent": 0}
+    cls = {"ast": [0, 0], "hand": [0, 0]}
+    by = {}
     for m in muts:
+        _, st, kby, detail = res[m["id"]]
         key = (m["func"], m["op"], m["before"], m["after"])
-        if m["kills"]:
-            m["result"] = "KILLED"; killed += 1
-        elif key in EQUIV:
-            m["result"] = "EQUIVALENT"; equivalent += 1; used.add(key)
-        else:
-            m["result"] = "SURVIVED"; survived += 1
-    stale = [k for k in EQUIV if k not in used]
-
-    for m in muts:
-        if m["result"] == "KILLED" and not a.verbose:
-            arms_s = ",".join(m["kills"][:4]) + ("" if len(m["kills"]) <= 4 else ",+%d" % (len(m["kills"]) - 4))
-        else:
-            arms_s = ",".join(m["kills"]) or "none"
-        print("MUT %s %s op=%s %s:%d  %s  ->  %s  arms=%s" % (m["id"], m["result"], m["op"], m["func"], m["line"],
-                                                           m["before"], m["after"], arms_s))
-        if m["result"] == "EQUIVALENT":
-            print("    EQUIVALENT because: %s" % EQUIV[(m["func"], m["op"], m["before"], m["after"])])
+        c = "hand" if m["op"] == "hand" else "ast"
+        cls[c][1] += 1
+        if st == "survived" and key in EQUIV:
+            st = "equivalent"
+            used.add(key)
+        n[st] += 1
+        if st == "killed":
+            cls[c][0] += 1
+            by[kby] = by.get(kby, 0) + 1
+        line = "MUT %s %s op=%s %s:%d  %s  ->  %s  by=%s %s" % (m["id"], st.upper(), m["op"], m["func"], m["line"], m["before"],
+                                                              m["after"], kby, EQUIV[key] if st == "equivalent" else detail)
+        log.write(line + "\n")
+        if st != "killed" or a.verbose:
+            print(line)
+    stale = [] if a.only else [k for k in EQUIV if k not in used]
     for k in stale:
-        print("EQUIV-STALE %r (no generated mutant matches; re-decide it)" % (k,))
-
-    # LIVE CONFIRM: survivors + a spread sample of killed mutants
-    kl = [m for m in muts if m["result"] == "KILLED"]
-    sample = [kl[i * len(kl) // a.live_confirm] for i in range(a.live_confirm)] if kl and a.live_confirm > 0 else []
-    conf = [m for m in muts if m["result"] == "SURVIVED"] + sample
-    if a.no_live:
-        conf = []
-        print("LIVE skipped (--no-live): this run is NOT a verdict")
-    agree = 0
-    for m in conf:
-        mism, v, rc = live(m["path"])
-        gmism = live_gen(m["path"], gdir)
-        if sha(CHECKER) != orig_sha:
-            with open(CHECKER, "wb") as f:
-                f.write(orig_bytes)
-            restored[0] = True
-        pi = [k for k in m["kills"] if k.startswith("inv.")]
-        pg = [k for k in m["kills"] if k.startswith("gen.")]
-        ok = mism == pi and gmism == pg
-        agree += ok
-        diff = sorted((set(mism) ^ set(pi)) | (set(gmism) ^ set(pg)))
-        print("LIVE %s predicted_inv_mismatches=%d live_inv_mismatches=%d predicted_gen=%d live_gen=%d %s%s | %s rc=%d checker_sha=%s" % (
-            m["id"], len(pi), len(mism), len(pg), len(gmism), "agree" if ok else "DISAGREE",
-            "" if ok else " differ=" + ",".join(diff[:20]), v, rc, "ok" if sha(CHECKER) == orig_sha else "BAD"))
-
-    # COVERAGE
-    conds, cov_bad = coverage(src, arms)
-    both = unreach = uncovered = 0
-    present = {(c["func"], c["src"], d) for c in conds for d in sorted({"T", "F"} - c["seen"])}
-    ustale = [k for k in UNREACH if k not in present]
-    for k in ustale:
-        print("UNREACH-STALE %r (direction taken, or no such condition; re-decide it)" % (k,))
-    for c in conds:
-        miss = sorted({"T", "F"} - c["seen"])
-        named = [d for d in miss if (c["func"], c["src"], d) in UNREACH]
-        unnamed = [d for d in miss if d not in named]
-        if not miss:
-            both += 1; st = "BOTH"
-        elif unnamed:
-            uncovered += 1; st = "UNCOVERED:" + "".join(unnamed)
-        else:
-            unreach += 1; st = "UNREACHABLE:" + "".join(named)
-        print("COV %-12s %-9s %s:%d  %s  seen=%s" % (st, c["kind"], c["func"], c["line"], c["src"], "".join(sorted(c["seen"])) or "-"))
-        for d in named:
-            print("    unreachable %s because: %s" % (d, UNREACH[(c["func"], c["src"], d)]))
-    if cov_bad:
-        print("COV-FIDELITY FAIL instrumented readings differ: %s" % ",".join(cov_bad))
-    final_ok = sha(CHECKER) == orig_sha and not restored[0]
-    if not a.keep:
-        import shutil
-        shutil.rmtree(work, ignore_errors=True)
-    rc = 0 if (not a.no_live and survived == 0 and not stale and not ustale and agree == len(conf) and uncovered == 0 and not cov_bad and final_ok) else 1
-    print("INVARIANT-MUTATE generated=%d killed=%d survived=%d equivalent=%d stale_equiv=%d fidelity=%s "
-          "live_confirm=%d/%d cov_conditions=%d cov_both=%d cov_unreachable=%d cov_uncovered=%d unreach_stale=%d checker_sha=%s rc=%d" % (
-              len(muts), killed, survived, equivalent, len(stale), fidelity if not cov_bad else "FAIL", agree, len(conf),
-              len(conds), both, unreach, uncovered, len(ustale), "ok" if final_ok else "RESTORED", rc))
-    return rc
+        say("EQUIV-STALE %r (no surviving mutant matches; re-decide it)" % (k,))
+    for h in stale_hand:
+        say("HAND-STALE %s (its patch no longer applies exactly once)" % h)
+    sha_ok = sha(CHECKER) == sha0
+    ok = not n["survived"] and not stale and not stale_hand and not dropped and sha_ok and not a.only
+    say("KILLED-BY " + " ".join("%s=%d" % kv for kv in sorted(by.items())))
+    say("INVARIANT-MUTATE verdict=%s generated=%d killed=%d survived=%d equivalent=%d stale_equiv=%d ast=%d/%d hand=%d/%d "
+        "stale_hand=%d %s checker_sha=%s rc=%d" % (
+            "PASS" if ok else "FAIL", len(muts), n["killed"], n["survived"], n["equivalent"], len(stale),
+            cls["ast"][0], cls["ast"][1], cls["hand"][0], cls["hand"][1], len(stale_hand), counts,
+            "ok" if sha_ok else "CHANGED", 0 if ok else 1))
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
