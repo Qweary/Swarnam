@@ -1394,6 +1394,8 @@ snap() { nft -s list table inet swarnam_dns > "$PX/inv.$1" 2>/dev/null; }
 moved() { snap t1; cmp -s "$PX/inv.t0" "$PX/inv.t1" && echo same || echo landed; }
 FILLW=open
 # ired NAME REASON CHANGE...: the change lands and the checker reads FAIL
+# (REASON is `differs`, or the member, statement or expression the rendered
+# fence never holds and the checker therefore does not name: unknown_key:<it>)
 ired() { local n="$1" w="$2"; shift 2; fence; snap t0; eval "$*" >/dev/null 2>&1; arm "inv.$n" "FAIL $w $FILLW read rc=1 landed" "$(inv) $(moved)"; }
 # igreen NAME CHANGE...: an ERASABLE change (handles, counter values) lands
 # in the raw JSON and the checker must still read PASS (the over-flagging
@@ -1412,9 +1414,12 @@ arm inv.rule_count_pinned "10 1 1" "$(icount)"
 # s4e5 S2: the shipped lo AND link accepts are replies-only, both uids
 # (2 lo + 2 link), none plain
 arm inv.accepts_replies_only "4 0" "$(nft list chain inet swarnam_dns out | grep -cE '(oifname "lo"|ip daddr 169\.254\.73\.[04]/30) ct state established accept$') $(nft list chain inet swarnam_dns out | grep -cE '(oifname "lo"|ip daddr 169\.254\.73\.[04]/30) accept$')"
-# the old CLI still answers: a piped listing and PREFIX arguments are
-# accepted, the live table is read by the checker itself, the arguments ignored
-arm inv.old_cli_form "1 rc=0" "$(nft -j list table inet swarnam_dns | python3 -I "$INVC" "$RUNP/state.json" $CP | grep -c '^DNS-INVARIANT verdict=PASS reason=none fill=open live=read rules=10 diffs=0 prefix_args=ignored$') rc=$?"
+# the old CLI is REFUSED, not ignored: it took competition PREFIX arguments
+# and checked accepts against them; nothing here does, so a caller that
+# still passes them gets FAIL, never an exit 0 it could mistake for that check
+oldcli() { local o rc; o=$(python3 -I "$INVC" "$RUNP/state.json" $CP < <(nft -j list table inet swarnam_dns)); rc=$?
+           echo "$(printf '%s\n' "$o" | grep -c '^DNS-INVARIANT verdict=FAIL reason=usage:prefix_args_removed fill=n/a live=read rules=0 diffs=0$') lines=$(printf '%s\n' "$o" | grep -c .) rc=$rc"; }
+arm inv.old_cli_form "1 lines=1 rc=1" "$(oldcli)"
 # erasable changes: PASS
 igreen reload_handles_move "fence; fence"
 igreen counter_values_move "reload 's/counter packets 0 bytes 0/counter packets 7 bytes 420/'"
@@ -1426,8 +1431,8 @@ ired s5_comp_set_interval_cover differs "reload 's/type ipv4_addr\$/type ipv4_ad
 ired s5_exec_rule_no_dport differs 'nft replace rule inet swarnam_dns out handle $(hd "@exec_comp_dns4") meta skuid 2302 ip daddr @exec_comp_dns4 accept'
 ired k2_named_set_81_comp_last differs "nft add set inet swarnam_dns big '{ type ipv4_addr; elements = { $(seq -s, -f '203.0.113.%g' 1 80), 10.0.0.53 } ; }'; $R meta skuid $XU ip daddr @big accept"
 ired k3_uid_set_3 differs "$R meta skuid { 0, $AU, $XU } ip daddr 10.0.0.53 accept"
-ired k4_range_cover differs "$R meta skuid $XU ip daddr 9.255.255.250-11.0.0.5 accept"
-ired k4_range_span2 differs "$R meta skuid $XU ip daddr 172.15.0.0-192.169.0.0 accept"
+ired k4_range_cover unknown_key:range "$R meta skuid $XU ip daddr 9.255.255.250-11.0.0.5 accept"
+ired k4_range_span2 unknown_key:range "$R meta skuid $XU ip daddr 172.15.0.0-192.169.0.0 accept"
 ired k5_oif_lo_prefixed differs "$R meta skuid $XU oifname \"lo-rq\" accept"
 ired k6_exec_named_set differs "nft add set inet swarnam_dns exec_x '{ type ipv4_addr; elements = { 10.0.0.53 } ; }'; $R meta skuid $XU ip daddr @exec_x accept"
 ired k7_l4proto_icmp differs "$R meta skuid $XU meta l4proto icmp ip daddr 10.0.0.53 accept"
@@ -1463,7 +1468,7 @@ ired comp_set_missing differs 'nft delete rule inet swarnam_dns out handle $(hd 
 ired comp_literal_fails differs "$R meta skuid $AU ip daddr 172.16.0.0/12 udp dport 53 accept"
 ired comp_v4_literal_in_prefix differs "$R meta skuid $XU ip daddr 172.16.5.53 tcp dport 853 accept"
 ired comp_v4_supernet differs "$R meta skuid $XU ip daddr 172.0.0.0/8 tcp dport 853 accept"
-ired comp_v4_range differs "$R meta skuid $XU ip daddr 172.16.5.50-172.16.5.60 accept"
+ired comp_v4_range unknown_key:range "$R meta skuid $XU ip daddr 172.16.5.50-172.16.5.60 accept"
 ired comp_v4_anon_set differs "$R meta skuid $XU ip daddr { 203.0.113.9, 172.16.5.53 } accept"
 ired comp_v4_named_set differs "nft add set inet swarnam_dns cn '{ type ipv4_addr; flags interval; elements = { 172.16.0.0/12 } ; }'; $R meta skuid $XU ip daddr @cn tcp dport 853 accept"
 ired comp_v6_destination differs "$R meta skuid $XU ip6 daddr fd00:53::53 udp dport 53 accept"
@@ -1481,7 +1486,7 @@ ired final_drop_lo_narrowed differs 'nft replace rule inet swarnam_dns out handl
 ired empty_table differs "nft flush chain inet swarnam_dns out"
 # FAIL CLOSED: every unmodelled shape nft can really load
 ired unknown_shape_fails_closed differs "$R meta mark 0x1 accept"
-ired unknown_expr differs "$R meta skuid $XU log accept"
+ired unknown_expr unknown_key:log "$R meta skuid $XU log accept"
 ired unknown_no_verdict differs "$R meta skuid $XU counter"
 ired unknown_op_neq differs "$R meta skuid $XU ip daddr != 203.0.113.0/24 accept"
 ired unknown_op_in differs "$R meta skuid $XU tcp flags syn accept"
@@ -1489,20 +1494,20 @@ ired unknown_op_in differs "$R meta skuid $XU tcp flags syn accept"
 # no destination and narrows a drop. Every other ct key, op or state fails closed
 ired ct_est_accept_any_destination differs "$R meta skuid $XU ct state established accept"
 ired ct_est_final_drop_narrowed differs 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 ct state established counter drop'
-ired unknown_ct_state_related differs "$R meta skuid $XU oifname \"lo\" ct state established,related accept"
+ired unknown_ct_state_related shape:expression "$R meta skuid $XU oifname \"lo\" ct state established,related accept"
 ired unknown_ct_state_new differs "$R meta skuid $XU oifname \"lo\" ct state new accept"
 ired unknown_ct_op_neq differs "$R meta skuid $XU oifname \"lo\" ct state != established accept"
 ired unknown_ct_op_eq differs "$R meta skuid $XU oifname \"lo\" ct state == established accept"
 ired unknown_ct_key differs "$R meta skuid $XU oifname \"lo\" ct mark 0x1 accept"
-ired unknown_ct_dir_key differs "$R meta skuid $XU ct original ip saddr 203.0.113.9 accept"
-ired unknown_skuid_range differs "$R meta skuid 2300-2310 ip daddr 203.0.113.1 accept"
+ired unknown_ct_dir_key unknown_key:ct "$R meta skuid $XU ct original ip saddr 203.0.113.9 accept"
+ired unknown_skuid_range unknown_key:range "$R meta skuid 2300-2310 ip daddr 203.0.113.1 accept"
 ired unknown_nfproto_value differs "$R meta nfproto 7 drop"
 ired unknown_oifname_set differs "$R meta skuid $XU oifname { \"lo\", \"sw-rq0\" } accept"
-ired unknown_payload_raw differs "$R meta skuid $XU @nh,16,16 0x1 accept"
+ired unknown_payload_raw unknown_key:payload "$R meta skuid $XU @nh,16,16 0x1 accept"
 ired unknown_payload_field differs "$R meta skuid $XU ip saddr 203.0.113.9 accept"
-ired unknown_left differs "$R meta skuid $XU ip daddr . tcp dport { 172.16.5.53 . 853 } accept"
+ired unknown_left unknown_key:concat "$R meta skuid $XU ip daddr . tcp dport { 172.16.5.53 . 853 } accept"
 ired unknown_two_daddr differs "$R meta skuid $XU ip daddr 203.0.113.0/24 ip daddr 203.0.113.1 accept"
-ired unknown_daddr_value unknown_key:packets "nft add set inet swarnam_dns cs '{ type ipv4_addr; counter; elements = { 203.0.113.9 } ; }'; $R meta skuid $XU ip daddr @cs accept"
+ired unknown_daddr_value unknown_key:stmt "nft add set inet swarnam_dns cs '{ type ipv4_addr; counter; elements = { 203.0.113.9 } ; }'; $R meta skuid $XU ip daddr @cs accept"
 ired unknown_set_flags differs "nft add set inet swarnam_dns ts '{ type ipv4_addr; flags timeout; }'"
 ired unknown_comp_set_type differs "nft flush chain inet swarnam_dns out; nft delete set inet swarnam_dns exec_comp_dns4; nft add set inet swarnam_dns exec_comp_dns4 '{ type ipv6_addr; }'"
 ired unknown_object unknown_kind:counter "nft add counter inet swarnam_dns c1"
@@ -1529,8 +1534,8 @@ pfx_arms() { local tag=$1 i=0 p a; shift
   done; }
 pfx_arms comp_prefix $CP
 CP="$CPR" pfx_arms comp_prefix_rev $CPR
-ired comp_v4_range_low_edge differs "$R meta skuid $XU ip daddr 172.15.255.252-172.16.0.0 accept"
-ired comp_v4_range_high_edge differs "$R meta skuid $XU ip daddr 172.31.255.255-172.32.0.3 accept"
+ired comp_v4_range_low_edge unknown_key:range "$R meta skuid $XU ip daddr 172.15.255.252-172.16.0.0 accept"
+ired comp_v4_range_high_edge unknown_key:range "$R meta skuid $XU ip daddr 172.31.255.255-172.32.0.3 accept"
 ired oif_other_accept differs "$R meta skuid $XU oifname \"sw-rq0\" accept"
 ired familyless_accept differs "$R meta skuid $XU udp dport 53 accept"
 ired final_drop_two_uids differs 'nft delete rule inet swarnam_dns out handle $(hd "skuid 2301 counter"); nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2301 meta skuid 2302 counter drop'
@@ -1545,20 +1550,20 @@ ired rule_comment differs "$R meta skuid $XU ip daddr 203.0.113.9 udp dport 53 a
 ired set_v6_unreferenced differs "nft add set inet swarnam_dns s6 '{ type ipv6_addr; }'"
 ired set_constant_flag differs "nft add set inet swarnam_dns kc '{ type ipv4_addr; flags constant; elements = { 203.0.113.9 } ; }'"
 ired final_drop_uidless differs 'nft delete rule inet swarnam_dns out handle $(hd "skuid 2301 counter"); nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") counter drop'
-ired comp_set_counter_elems unknown_key:packets "nft flush chain inet swarnam_dns out; nft delete set inet swarnam_dns exec_comp_dns4; nft add set inet swarnam_dns exec_comp_dns4 '{ type ipv4_addr; counter; elements = { 172.16.5.53 } ; }'; nft add rule inet swarnam_dns out meta skuid $XU ip daddr @exec_comp_dns4 udp dport 53 accept; nft add rule inet swarnam_dns out meta skuid $AU counter drop; nft add rule inet swarnam_dns out meta skuid $XU counter drop"
+ired comp_set_counter_elems unknown_key:stmt "nft flush chain inet swarnam_dns out; nft delete set inet swarnam_dns exec_comp_dns4; nft add set inet swarnam_dns exec_comp_dns4 '{ type ipv4_addr; counter; elements = { 172.16.5.53 } ; }'; nft add rule inet swarnam_dns out meta skuid $XU ip daddr @exec_comp_dns4 udp dport 53 accept; nft add rule inet swarnam_dns out meta skuid $AU counter drop; nft add rule inet swarnam_dns out meta skuid $XU counter drop"
 ired comp_v6_anon_set_last differs "$R meta skuid $XU ip6 daddr { 2001:db8::1, fd00:53::53 } accept"
 ired comp_v6_anon_set_first differs "$R meta skuid $XU ip6 daddr { fd00:53::53, fe80::1 } accept"
-ired comp_v4_named_set_multi differs "nft add set inet swarnam_dns cnm '{ type ipv4_addr; flags interval; elements = { 9.9.9.9, 172.15.255.252-172.16.0.0, 203.0.113.9 } ; }'; $R meta skuid $XU ip daddr @cnm accept"
-ired comp_v4_named_set_high_edge differs "nft add set inet swarnam_dns cnh '{ type ipv4_addr; flags interval; elements = { 172.31.255.255-172.32.0.3 } ; }'; $R meta skuid $XU ip daddr @cnh accept"
+ired comp_v4_named_set_multi unknown_key:range "nft add set inet swarnam_dns cnm '{ type ipv4_addr; flags interval; elements = { 9.9.9.9, 172.15.255.252-172.16.0.0, 203.0.113.9 } ; }'; $R meta skuid $XU ip daddr @cnm accept"
+ired comp_v4_named_set_high_edge unknown_key:range "nft add set inet swarnam_dns cnh '{ type ipv4_addr; flags interval; elements = { 172.31.255.255-172.32.0.3 } ; }'; $R meta skuid $XU ip daddr @cnh accept"
 ired nfproto_set_any differs "$R meta skuid $XU meta nfproto { ipv4, ipv6 } udp dport 53 accept"
 ired final_drop_dport_narrowed differs 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 udp dport 53 counter drop'
 ired final_drop_oif_narrowed differs 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 oifname "sw-rq0" counter drop'
-ired unknown_skuid_set_range_first differs "$R meta skuid { 2300-2310, 2400 } ip daddr 203.0.113.1 accept"
-ired unknown_skuid_set_range_last differs "$R meta skuid { 2290, 2300-2310 } ip daddr 203.0.113.1 accept"
+ired unknown_skuid_set_range_first unknown_key:range "$R meta skuid { 2300-2310, 2400 } ip daddr 203.0.113.1 accept"
+ired unknown_skuid_set_range_last unknown_key:range "$R meta skuid { 2290, 2300-2310 } ip daddr 203.0.113.1 accept"
 ired unknown_nfproto_set_mixed_first differs "$R meta nfproto { ipv4, 7 } accept"
 ired unknown_nfproto_set_mixed_last differs "$R meta nfproto { 3, ipv6 } accept"
-ired unknown_nfproto_range differs "$R meta nfproto 2-10 accept"
-ired unknown_nfproto_set_range differs "$R meta nfproto { 2, 3-5 } accept"
+ired unknown_nfproto_range unknown_key:range "$R meta nfproto 2-10 accept"
+ired unknown_nfproto_set_range unknown_key:range "$R meta nfproto { 2, 3-5 } accept"
 ired unknown_payload_ether differs "$R meta skuid $XU ether daddr 00:11:22:33:44:55 accept"
 ired unknown_payload_sport differs "$R meta skuid $XU ip daddr 203.0.113.1 udp sport 53 accept"
 ired unknown_payload_sctp differs "$R meta skuid $XU ip daddr 203.0.113.1 sctp dport 53 accept"
