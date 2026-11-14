@@ -2005,11 +2005,16 @@ def dns_egress_ruleset(acct, links, upstreams, zones, fill=True, inet_if=None):
     sent to the internet, while that default route is `inet_if`; if the
     default route moves to another interface, such as a VPN or wired to
     Wi-Fi, this accept passes it out the new uplink: a pre-existing
-    open-window fail-open these pins narrow but do not close,
-    DNS-LEAK-CONTRACT.md P8, OPEN), and each link accept to that link's
-    own host interface. So a uid cannot pick its own egress interface
-    (SO_BINDTODEVICE, IP_UNICAST_IF, IP_PKTINFO ifindex) to send an allowed
-    destination, or a reply on an established flow, out another one.
+    fail-open while the window is OPEN or ABSENT that these pins narrow but
+    do not close, DNS-LEAK-CONTRACT.md P8, OPEN), and each link accept to
+    that link's own host interface. So a uid cannot pick its own egress
+    interface (SO_BINDTODEVICE, IP_UNICAST_IF, IP_PKTINFO ifindex) to send
+    an upstream, or a reply on an established link flow, out another one:
+    the upstream and link accepts are pinned positively. Exec's competition
+    accept is pinned only negatively (`oifname != inet_if`), so a second
+    live uplink not named `inet_if` (wired and Wi-Fi both up) is reachable
+    for competition DNS by a socket-chosen interface, with no route move
+    (DNS-LEAK-CONTRACT.md P8, OPEN).
     `inet_if` unknown or not an interface name raises NsError: no unpinned
     fence is ever rendered. Everywhere else
     it may only REPLY: on `lo` and on its own client link each uid may only
