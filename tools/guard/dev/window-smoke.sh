@@ -697,6 +697,14 @@ arm("extend.no_window_declared_refused", "FAIL:no", ext(new_end))
 # OPEN (the timer was masked or missed) is closed by the watchdog tick; one
 # still inside its end is never touched (the other direction first)
 M.H.write_atomic(c.P.applied, json.dumps({"window": "OPEN"}), 0o644)
+# s4e5 S4: exec's DNS competition-resolver set counted by nft itself, not
+# by the code under test (dns_left)
+def kern_dns():
+    r = subprocess.run(["nft", "-j", "list", "set", "inet", "swarnam_dns", "exec_comp_dns4"],
+                       capture_output=True, text=True)
+    return sum(len(x["set"].get("elem", []) or []) for x in json.loads(r.stdout or "{}").get("nftables", [])
+               if "set" in x) if r.returncode == 0 else "missing"
+dns_open = kern_dns()
 st0 = M.watchdog_tick(c, {"swexec": (2000, 2000)}, {})
 arm("watchdog.leaves_open_window_alone", "None OPEN 1", "%s %s %d" % (
     st0.get("window_close_rc"), W.read_token(c.P.run)["state"], int(M.link_up("sw-ex0"))))
@@ -708,6 +716,19 @@ arm("watchdog.closes_expired_open_window", "CLOSED watchdog 0 CLOSED", "%s %s %s
     t["state"], t["close"]["by"], st.get("window_close_rc"), st.get("window_state")))
 st2 = M.watchdog_tick(c, {"swexec": (2000, 2000)}, {})
 arm("watchdog.closes_once", "None", str(st2.get("window_close_rc")))
+# s4e5 S4 (LOW): the tick reads dns_left only while the token is CLOSED. Open
+# and filled is the window working: not read, and no MISMATCH from it.
+# Closed and empty (the belt's close flushed it) reads 0. A refill after
+# the close (root's `nft add element`) is MISMATCH, its count named
+arm("watchdog.open_filled_dns_ok", "OPEN 2 n/a 1", "%s %s %s %d" % (
+    st0.get("window_state"), dns_open, st0.get("dns_left"), int(st0["digest"] != "MISMATCH")))
+arm("watchdog.closed_empty_dns_ok", "CLOSED 0 0 1", "%s %s %s %d" % (
+    st2.get("window_state"), kern_dns(), st2.get("dns_left"), int(st2["digest"] != "MISMATCH")))
+subprocess.run(["nft", "add", "element", "inet", "swarnam_dns", "exec_comp_dns4", "{ 192.0.2.53, 198.51.100.53 }"], check=True)
+st3 = M.watchdog_tick(c, {"swexec": (2000, 2000)}, {})
+arm("watchdog.closed_refill_mismatch", "CLOSED 2 2 MISMATCH", "%s %s %s %s" % (
+    st3.get("window_state"), kern_dns(), st3.get("dns_left"), st3["digest"]))
+subprocess.run(["nft", "flush", "set", "inet", "swarnam_dns", "exec_comp_dns4"], check=True)
 # Geiger O14: verify's facts count the KERNEL, not the close record's claim
 subprocess.run(["nft", "add", "element", "netdev", "sw_p_swexec", "allow4", "{ 192.0.2.10/32 }"], check=True)
 wfx = M.window_facts(c)
@@ -1639,7 +1660,7 @@ ip link del sw-rq0 2>/dev/null; for p in $(cat "$CG/other/cgroup.procs"); do kil
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=334
+PINNED_ARMS=337
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1

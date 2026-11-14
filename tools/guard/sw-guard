@@ -1300,6 +1300,18 @@ def watchdog_tick(c, acc, state):
             dig = "MATCH" if tables and ns.live_digest(tables) == ns.load_state(c.P.run).get(
                 "ruleset_live_digest") else dig
         state["window_state"] = W.state_of(ev)
+    # s4e5 S4 (LOW): while the token is CLOSED, exec's DNS competition-
+    # resolver set must stay empty (the close flushed it, and sw-ns fills it
+    # only while the window is not expired), so the tick counts its elements
+    # from a fresh kernel read (dns_left, verify's dns_comp_elements) and a
+    # refill after the close is MISMATCH. Not read while the token is OPEN,
+    # ABSENT or missing: dns_left=n/a and the open-window reading is unchanged
+    tok = W.read_token(c.P.run)
+    dleft = "n/a"
+    if tok is not None and tok.get("state") == "CLOSED":
+        dleft = dns_left()
+        if dleft:
+            dig = "MISMATCH"
     # s4e5 F1: the digest covers the DNS egress fence (inet swarnam_dns)
     # whenever DNS instances are recorded: a missing table, chain or set, or
     # a chain other than the one sw-ns loaded, is MISMATCH with its reason
@@ -1308,7 +1320,7 @@ def watchdog_tick(c, acc, state):
     if dfs not in ("ok", "n/a"):
         dig = "MISMATCH"
     state.update(ts=int(time.time()), digest=dig, killed_last=killed, out_of_subtree=oos,
-                 ticks=state.get("ticks", 0) + 1, dns_fence=dfs)
+                 ticks=state.get("ticks", 0) + 1, dns_fence=dfs, dns_left=dleft)
     return state
 
 
@@ -1344,9 +1356,9 @@ def cmd_watchdog(a):
                 os.close(fd)
         H.write_atomic(c.P.watchdog, H.json_dump(state), 0o644)
         if a.once:
-            print("SW-WATCHDOG digest=%s violations_total=%d killed=%d out_of_subtree=%d dns_fence=%s"
+            print("SW-WATCHDOG digest=%s violations_total=%d killed=%d out_of_subtree=%d dns_fence=%s dns_left=%s"
                   % (state["digest"], state.get("violations_total", 0), state.get("killed_last", 0),
-                     state.get("out_of_subtree", 0), state.get("dns_fence", "n/a")))
+                     state.get("out_of_subtree", 0), state.get("dns_fence", "n/a"), state.get("dns_left", "n/a")))
             return 0
         time.sleep(a.interval)
 
