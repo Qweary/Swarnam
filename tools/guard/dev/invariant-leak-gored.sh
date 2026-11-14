@@ -20,14 +20,17 @@
 # mutant on a timeout, or the comparison is not like for like.
 # Both gates are copies in a scratch tree (the gate finds the checker beside
 # itself), so the source tree is never written. About four minutes.
-# This script kills only what it started itself, by pid: the gates (SIGTERM,
-# which they handle by reaping their own children) and its foreign process.
+# This script kills by pid only: the gates (SIGTERM, which they handle by
+# reaping their own children), its foreign process, and at exit whatever
+# still carries its own fresh scratch directory in its arguments.
 #   INVARIANT-LEAK-GORED verdict=PASS|FAIL control_leaked=<n> planted_leaked=<n> landed=<0|1> foreign_reported=<n> foreign_survived=<0|1> left_running=<n>
 # Exit status 0 only with verdict=PASS.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d)
-left() { python3 -I - "$W" <<'PY'
+# leftpids: every live process with this script's fresh scratch directory in
+# its arguments (this shell and its ancestors excluded), one pid per line
+leftpids() { python3 -I - "$W" <<'PY'
 import os, sys
 w = sys.argv[1].encode() + b"/"
 skip, pid = set(), os.getpid()
@@ -37,18 +40,21 @@ while pid > 1:
         pid = int(open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[1])
     except Exception:
         break
-n = 0
 for d in os.listdir("/proc"):
     if d.isdigit() and int(d) not in skip:
         try:
-            n += w in open("/proc/%s/cmdline" % d, "rb").read()
+            if w in open("/proc/%s/cmdline" % d, "rb").read():
+                print(d)
         except OSError:
             pass
-print(n)
 PY
 }
+left() { leftpids | wc -l; }
 GP=(); FP=
-trap 'for g in "${GP[@]}"; do kill -TERM "$g" 2>/dev/null; done; [ -n "$FP" ] && kill -KILL "$FP" 2>/dev/null; wait 2>/dev/null; rm -rf "$W"' EXIT
+# On the way out, however that is: the gates are asked to stop (they reap
+# their own), then whatever still names this scratch directory is killed BY
+# PID, so a FAIL with left_running>0 does not leave the machine busy.
+trap 'for g in "${GP[@]}"; do kill -TERM "$g" 2>/dev/null; done; [ -n "$FP" ] && kill -KILL "$FP" 2>/dev/null; wait 2>/dev/null; for q in $(leftpids); do kill -KILL "$q" 2>/dev/null; done; rm -rf "$W"' EXIT
 for t in c p f; do
   mkdir -p "$W/$t/g/dev"
   cp "$HERE"/../*.py "$W/$t/g/"
@@ -61,7 +67,7 @@ new = "            p.kill()                             # PLANT: the child alone
 s = open(sys.argv[1]).read()
 assert s.count(old) == 1, "plant anchor count %d" % s.count(old)
 s = s.replace(old, new)
-old = "    finally:\n        reap_case(w)\n"
+old = "    finally:\n        reap_case(w, CTX[\"token\"])               # KeyError, not a silent no-op, if the run set no token\n"
 assert s.count(old) == 1, "plant anchor 2 count %d" % s.count(old)
 open(sys.argv[1], "w").write(s.replace(old, "    finally:\n        pass                                 # PLANT: no per-case reap\n"))
 PY

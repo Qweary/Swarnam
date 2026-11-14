@@ -857,10 +857,32 @@ def close_all_but(keep):
             lo = k + 1
 
 
+class _OpenHow(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
+
+
+def chdir_beneath(top, rel):
+    """fchdir to `rel` resolved from the directory `top` with openat2
+    RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV (the same four the
+    workspace-op program in swcommon resolves every path with). OSError."""
+    o_path = getattr(os, "O_PATH", 0o10000000)
+    top_fd = os.open(top, o_path | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    how = _OpenHow(o_path | os.O_DIRECTORY | os.O_CLOEXEC, 0, 0x01 | 0x02 | 0x04 | 0x08)
+    fd = libc.syscall(437, top_fd, os.fsencode(rel), ctypes.byref(how), ctypes.sizeof(how))   # openat2
+    if fd < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+    os.fchdir(fd)
+    os.close(fd)
+    os.close(top_fd)
+
+
 def cmd_exec_join(a):
     knobs = testbuild(a.test_build)
     if not a.argv:
         die("no_command")
+    if a.cwd_beneath is not None and not a.cwd:
+        die("cwd_beneath_without_cwd")
     argv = a.argv[1:] if a.argv[0] == "--" else a.argv
     if os.geteuid() != a.uid:
         os.setgroups([])
@@ -911,6 +933,20 @@ def cmd_exec_join(a):
             prctl(PR_SET_NO_NEW_PRIVS, 1)
             if "skip_seccomp" not in knobs:
                 install_seccomp()                                     # D13-A, AF4
+            if a.cwd_beneath is not None:
+                # The request's working directory, resolved by the dropped
+                # child itself where a second interpreter (`WSOP cd`) used to
+                # sit between this exec and the command: that interpreter
+                # ignored SIGPIPE and SIGXFSZ again and could put its own
+                # KeyboardInterrupt traceback into the stream. A refusal keeps
+                # the line and the status that step gave (SWOP ..., 3).
+                try:
+                    chdir_beneath(a.cwd, a.cwd_beneath)
+                except OSError as e:
+                    os.write(2, b"SWOP " + json.dumps({"ok": False, "errno": e.errno or 0,
+                                                        "why": (e.strerror or str(e))[:60]},
+                                                       sort_keys=True).encode() + b"\n")
+                    os._exit(3)
             os.execvp(argv[0], argv)
         except Exception as e:       # SIGINT here is the default action now (see above), not an exception
             print(f"SW-NS exec-join failed: {e}", file=sys.stderr, flush=True)
@@ -1030,6 +1066,8 @@ def cmd_spawn(a):
         join += ["--test-build", k]
     if a.cwd:
         join += ["--cwd", a.cwd]
+    if a.cwd_beneath is not None:
+        join += ["--cwd-beneath=" + a.cwd_beneath]
     before = cgroup_counters(a.cgroup)
     try:
         pid, pidfd, how = spawn_into_cgroup(join + ["--"] + argv, a.cgroup, env=dict(os.environ))
@@ -2552,6 +2590,7 @@ def main():
         s = tb(common(sub.add_parser(name)))
         s.add_argument("--principal", default="swexec"); s.add_argument("--uid", type=int, required=True)
         s.add_argument("--gid", type=int, required=True); s.add_argument("--cwd")
+        s.add_argument("--cwd-beneath", help="then a directory beneath --cwd, resolved without symlinks (exec-join)")
         s.add_argument("--keep-fd", type=int, action="append")
         if name == "spawn":
             s.add_argument("--cgroup", required=True)

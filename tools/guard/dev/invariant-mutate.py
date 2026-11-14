@@ -1026,8 +1026,10 @@ def run_group(argv, env, timeout, work):
 
 def survivors(token, work):
     """[(pid, argv text, ours)] of every live process that looks like this
-    run's: the run token in the environment it was started with, or a path
-    this run created in its arguments or as its working directory. Read from
+    run's: the run token in the environment it was started with, a case
+    directory of this run as its W= (so nothing reap_case could have matched
+    goes uncounted), or a path this run created in its arguments or as its
+    working directory. Read from
     /proc, with no reference to the process groups run_group kills. This
     process and its ancestors are never counted; a zombie has neither mark and
     is not alive.
@@ -1042,6 +1044,7 @@ def survivors(token, work):
         userns = None
     tok = ("%s=%s" % (TOKEN, token)).encode()
     made = [os.path.join(work, d).encode() for d in MADE]
+    wcase = b"W=" + os.path.join(work, "c.").encode()   # a case directory of this run, as its children carry it
     skip, pid = set(), os.getpid()
     while pid > 1:
         skip.add(pid)
@@ -1071,8 +1074,9 @@ def survivors(token, work):
             cwd = os.readlink("/proc/%s/cwd" % d).encode() + b"/"
         except OSError:
             pass
-        has_tok = tok in env.split(b"\0")
-        if has_tok or any(m in cmd or m in cwd for m in made):
+        envs = env.split(b"\0")
+        has_tok = tok in envs
+        if has_tok or any(e.startswith(wcase) for e in envs) or any(m in cmd or m in cwd for m in made):
             ours = has_tok
             if not ours and userns is not None:
                 try:
@@ -1106,13 +1110,15 @@ def leak_check(token, work, say):
     return len(left)
 
 
-def reap_case(w):
+def reap_case(w, token):
     """kill what a case left OUTSIDE its process group. The checker starts its
     reference load in a session of its own, so a mutant that no longer kills
     that group on a timeout leaves it beyond run_group's reach; every process
-    of a case carries the case's own W=<directory> in its environment."""
+    of a case carries the case's own W=<directory> in its environment. Only
+    a process that also carries the run token is killed here; one with the W=
+    alone is left to the end-of-run count, which matches any W=<work>/c.*."""
     mark = b"W=" + w.encode()
-    tok = ("%s=%s" % (TOKEN, os.environ.get(TOKEN, ""))).encode()
+    tok = ("%s=%s" % (TOKEN, token)).encode()
     for d in os.listdir("/proc"):
         if d.isdigit():
             try:
@@ -1132,7 +1138,7 @@ def sh_case(script, env, timeout=120):
                       dict(os.environ, W=w, **env), timeout, env["WORK"])
         return ("TIMEOUT", 124) if r is None else r
     finally:
-        reap_case(w)
+        reap_case(w, CTX["token"])               # KeyError, not a silent no-op, if the run set no token
         shutil.rmtree(w, ignore_errors=True)
 
 
@@ -1319,7 +1325,7 @@ def gate(a, src, sha0, base, muts, stale_hand, work, token):
         return False
     ctx = {"work": work, "corp": os.path.join(work, "corp"), "ship": os.path.join(work, "ship"),
            "tplo": os.path.join(work, "tpl-open"), "tplc": os.path.join(work, "tpl-closed"), "tpl3": os.path.join(work, "tpl-open3"),
-           "jcases": os.path.join(work, "jcases.jsonl"), "droprx": a.drop_case}
+           "jcases": os.path.join(work, "jcases.jsonl"), "droprx": a.drop_case, "token": token}
     tree(ctx["ship"], src)
     tree(os.path.join(work, "base"), base)
     # run-directory templates: the state, and a real window token (open for a

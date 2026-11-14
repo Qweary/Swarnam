@@ -6,7 +6,7 @@
 # Last line: RUNNER-MUTANTS verdict=PASS|FAIL mutants=<n> bite=<n>
 # SW_COMMON (optional) is passed through to the smoke (a schema registry under
 # test); ONLY=<name,...> runs a subset.
-# A sw-ns.py mutant (mkn) must also be shown to have LANDED: the smoke prints
+# A sw-ns.py mutant (mkn) or swcommon.py mutant (mkc) must also be shown to have LANDED: the smoke prints
 # the sha256 of the copy the runner used, and it must be the mutant's and not
 # the shipped file's, or the mutant reads got=NOT-LANDED and does not bite.
 set -u
@@ -83,6 +83,12 @@ mkn ns_fwd_traceback \
 mkn ns_sigpipe_ignored \
   '            signal.signal(signal.SIGPIPE, signal.SIG_DFL)             # exec-join child: SIGPIPE default' '            pass' \
   '            signal.signal(signal.SIGXFSZ, signal.SIG_DFL)             # exec-join child: SIGXFSZ default' '            pass'
+# a START with a cwd must not run a second interpreter between exec-join and
+# the command: the old constructor line (the WSOP `cd` hop) put back
+mkc cwd_hop_restored \
+  '    return [CWD_TAIL, os.fsdecode(cwd), "--"] + sh          # START cwd: resolved inside exec-join' \
+  '    return ["python3", "-I", "-c", WSOP, "cd", _cfg(cfg, "workspace"), os.fsdecode(cwd), "--"] + sh'
+COMMON_SHIPPED=$(sha256sum < "$HERE/../swcommon.py" | cut -c1-64)
 NS_SHIPPED=$(sha256sum < "$HERE/../sw-ns.py" | cut -c1-64)
 N=0; B=0
 for pair in no_refusal:refused.run_exit no_beneath:k5.put_symlink_escape_refused \
@@ -94,13 +100,18 @@ for pair in no_refusal:refused.run_exit no_beneath:k5.put_symlink_escape_refused
             spawn_error_escapes:sf4.spawn_failed_end limits_silent:sf6.unapplied_counted \
             ws_synchronous:n4.status_while_put_frozen_under_1s no_controller_enable:p45.runner_enables_controllers \
             call_window_until_end:nr31.sequential_calls_not_ambiguous \
-            ns_fwd_traceback:session.segments_bytes ns_sigpipe_ignored:exec.sigpipe_sigxfsz_default; do
+            ns_fwd_traceback:session.segments_bytes ns_sigpipe_ignored:exec.sigpipe_sigxfsz_default \
+            cwd_hop_restored:exec.sigpipe_sigxfsz_default_cwd; do
   m=${pair%%:*}; a=${pair#*:}
   if [ -n "${ONLY:-}" ] && ! tr , '\n' <<<"$ONLY" | grep -qx "$m"; then continue; fi
   N=$((N+1))
   landed=
   if [ -f "$W/$m.common.py" ]; then
     out=$(SW_COMMON="$W/$m.common.py" timeout 900 "$HERE/runner-smoke.sh" 2>&1)
+    want=$(sha256sum < "$W/$m.common.py" | cut -c1-64)
+    have=$(sed -n 's/^SW-COMMON-OVERRIDE landed_sha256=//p' <<<"$out" | head -1)
+    if [ "$have" = "$want" ] && [ "$want" != "$COMMON_SHIPPED" ]; then landed=" landed_sha256=${have:0:16} shipped_sha256=${COMMON_SHIPPED:0:16}"
+    else landed=NOT-LANDED; fi
   elif [ -f "$W/$m.ns.py" ]; then
     out=$(SW_NS="$W/$m.ns.py" timeout 900 "$HERE/runner-smoke.sh" 2>&1)
     want=$(sha256sum < "$W/$m.ns.py" | cut -c1-64)
