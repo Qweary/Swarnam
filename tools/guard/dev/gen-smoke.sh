@@ -148,6 +148,13 @@ total=$((total+1)); out=$(pj "$W/nores/plan.json" 'str(len(d["zones"]))+"|"+" ".
 total=$((total+1)); out=$(pj "$P" '" ".join(d["sw_ns_dns_up_args"])')
 [[ "$out" == *"--zone 113.0.203.in-addr.arpa=198.51.100.53"* && "$out" == *"--agent-refuse 113.0.203.in-addr.arpa"* ]] \
   && pass=$((pass+1)) && r=ok || r=BAD; echo "arm=f9_dns_up_args $r"
+# s4e7 egress pin: dns-up gets the internet interface the fence pins its
+# accepts to (it refuses without one), and exec's infra accept in the
+# forward chain is scoped off the internet interface (B2)
+total=$((total+1)); out=$(pj "$P" '" ".join(d["sw_ns_dns_up_args"][:2])')
+[ "$out" = "--internet-interface fixinet0" ] && pass=$((pass+1)) && r=ok || r=BAD; echo "arm=egress_dns_up_internet_interface $r :: $out"
+total=$((total+1)); out=$(grep -cF 'oifname != "fixinet0" ip daddr . meta l4proto . th dport @infra4_swexec accept' "$(dirname "$P")/ruleset.nft")
+[ "$out" = 1 ] && pass=$((pass+1)) && r=ok || r=BAD; echo "arm=egress_infra_accept_pinned $r :: $out"
 # ---- every address these fixtures name is reserved space (public repo) ----
 # The rule is a property of the whole PREFIX, not of its network address: a
 # prefix anchored one /24 below a documentation range straddles it and names

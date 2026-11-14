@@ -143,7 +143,11 @@ import sys, importlib.machinery, importlib.util
 ld = importlib.machinery.SourceFileLoader("swns", sys.argv[1] + "/sw-ns.py")
 N = importlib.util.module_from_spec(importlib.util.spec_from_loader("swns", ld)); ld.exec_module(N)
 acct = {"exec": {"uid": int(sys.argv[2])}, "agent": {"uid": int(sys.argv[3])}}
-sys.stdout.write(N.dns_egress_ruleset(acct, {}, ["203.0.113.1"], {"corp.example.": ["192.0.2.53"]}, True))
+# s4e7: the fence is rendered against an internet interface name. This
+# namespace has none (the resolver is on-link via swdnsa, a non-internet
+# interface, so exec's pinned competition accept still passes it).
+sys.stdout.write(N.dns_egress_ruleset(acct, {}, ["203.0.113.1"], {"corp.example.": ["192.0.2.53"]}, True,
+                                      inet_if="swdnsinet"))
 PY
 }
 resolver_up() { # once: a second scratch netns answering UDP on 192.0.2.53:53

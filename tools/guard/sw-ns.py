@@ -58,7 +58,11 @@ What this file builds (design S4E-DESIGN.md r3 section 3 and 4.2, addendum A1):
                 uid (swdns-agent, swdns-exec) with only NET_BIND_SERVICE,
                 egress fenced by a host-netns nft output chain keyed on that
                 uid (table inet swarnam_dns), forward-only (forward-first: no, no
-                recursion fallback, AF12). Agent instance: internet upstreams
+                recursion fallback, AF12). Every fence accept is pinned to an
+                output interface (s4e7): upstreams to --internet-interface
+                (required; refused when unknown), exec's competition
+                resolvers to any other interface, link replies to the link's
+                own. Agent instance: internet upstreams
                 only, no competition resolver exists in its config (F16).
                 Exec instance: competition zones to competition resolvers with
                 a query-type ALLOWLIST (unbound python module), everything else
@@ -1942,6 +1946,27 @@ DNS_EGRESS_TABLE = "swarnam_dns"
 # two names (expected_close_sets): a missing set is doubt, so the close goes
 # coarse.
 DNS_COMP_SET = "exec_comp_dns4"
+# s4e7 egress pin (Shielding A2 gate B1/FL1, R1 E1): every accept in the fence
+# names the interface its destination is reached through, so it is rendered
+# from the internet interface's NAME (the generator's `internet_interface`,
+# passed to dns-up and recorded in the state). The same syntax the generator
+# accepts; never `lo` or a namespace link (the pin would point at a hop).
+IFNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,14}\Z")
+
+
+def dns_internet_if(name):
+    """The internet interface the fence pins its upstream accepts to, or
+    NsError. Unknown (None or empty): dns_internet_interface_unknown, and no
+    fence is rendered (an unpinned accept is never the fallback). Not an
+    interface name, `lo`, or a namespace link name: dns_bad_internet_interface."""
+    if not name:
+        raise NsError("dns_internet_interface_unknown")
+    reserved = {"lo", AGENT["host_if"], AGENT["peer_if"]}
+    for row in PRINCIPALS.values():
+        reserved |= {row["host_if"], row["peer_if"]}
+    if not isinstance(name, str) or not IFNAME_RE.match(name) or name in reserved:
+        raise NsError("dns_bad_internet_interface")
+    return name
 
 
 def dns_comp_fill(run):
@@ -1964,17 +1989,30 @@ def dns_comp_fill(run):
     return (not ev["expired"]), ("open" if not ev["expired"] else "closed")
 
 
-def dns_egress_ruleset(acct, links, upstreams, zones, fill=True):
+def dns_egress_ruleset(acct, links, upstreams, zones, fill=True, inet_if=None):
     """AF12 actuator, structural: a host-netns output chain keyed on each
     instance's OWN uid. Agent instance: only the declared upstreams on port
     53. Exec instance: the same plus the competition zone resolvers, which it
     reaches ONLY through the named set DNS_COMP_SET (FBA-10; filled when
     `fill`, declared empty otherwise). Those explicit upstream/competition
-    rules are the ONLY way either uid initiates a connection. Everywhere else
+    rules are the ONLY way either uid initiates a connection. Every accept
+    is PINNED to an output interface (s4e7, Shielding A2 gate B1 and FL1, R1
+    E1): the upstream accept to `oifname == inet_if` (the internet interface,
+    the route every upstream was checked against at apply), exec's
+    competition accept to `oifname != inet_if` (a competition resolver with
+    no competition-side route, such as one in deny or with the tunnel or the
+    competition link down, falls to the default route and is DROPPED, never
+    sent to the internet), and each link accept to that link's own host
+    interface. So a uid cannot pick its own egress interface
+    (SO_BINDTODEVICE, IP_UNICAST_IF, IP_PKTINFO ifindex) to send an allowed
+    destination, or a reply on an established flow, out another one.
+    `inet_if` unknown or not an interface name raises NsError: no unpinned
+    fence is ever rendered. Everywhere else
     it may only REPLY: on `lo` and on its own client link each uid may only
     send packets of a connection someone else opened (`ct state
     established`). So an instance answers its namespace clients and a local
-    querier (D2-A's health check, root's tools), but it never OPENS a
+    querier (D2-A's health check, root's tools; a reply to a local address
+    leaves by `lo`, so it rides the `lo` accept), but it never OPENS a
     connection to a host listener, whether through a loopback address, its
     own link host address, or the link broadcast address, and so cannot
     relay through an unfenced host forwarder (a stub resolver whose uplink is
@@ -1985,16 +2023,19 @@ def dns_egress_ruleset(acct, links, upstreams, zones, fill=True):
     host relay. Default drop per uid; no name or address deny list. Out of
     this chain's reach: a socket opened before the uid drop (no production
     path does), and the set's contents after load (root only)."""
+    inet = dns_internet_if(inet_if)
     comp = sorted({x for v in zones.values() for x in v})
     ups = sorted(set(upstreams))
     rules = []
     for kind in ("agent", "exec"):
         uid = acct[kind]["uid"]
-        link = AGENT["link"] if kind == "agent" else PRINCIPALS["swexec"]["link"]
-        rules += [f"\t\tmeta skuid {uid} ip daddr {{ {', '.join(ups)} }} meta l4proto {{ udp, tcp }} th dport 53 accept"]
+        row = AGENT if kind == "agent" else PRINCIPALS["swexec"]
+        rules += [f"\t\tmeta skuid {uid} oifname \"{inet}\" ip daddr {{ {', '.join(ups)} }} "
+                  "meta l4proto { udp, tcp } th dport 53 accept"]
         if kind == "exec":
-            rules += [f"\t\tmeta skuid {uid} ip daddr @{DNS_COMP_SET} meta l4proto {{ udp, tcp }} th dport 53 accept"]
-        rules += [f"\t\tmeta skuid {uid} ip daddr {link} ct state established accept",
+            rules += [f"\t\tmeta skuid {uid} oifname != \"{inet}\" ip daddr @{DNS_COMP_SET} "
+                      "meta l4proto { udp, tcp } th dport 53 accept"]
+        rules += [f"\t\tmeta skuid {uid} oifname \"{row['host_if']}\" ip daddr {row['link']} ct state established accept",
                   f"\t\tmeta skuid {uid} oifname \"lo\" ct state established accept",
                   f"\t\tmeta skuid {uid} counter drop"]
     elems = f"\t\telements = {{ {', '.join(comp)} }}\n" if fill and comp else ""
@@ -2051,7 +2092,8 @@ def apply_dns_egress(st, run):
     Records the chain's digest in `st` (F1); the caller saves it."""
     d = st["dns"]
     fill, why = dns_comp_fill(run)
-    text = dns_egress_ruleset(d["accounts"], st.get("links", {}), d["upstreams"], d["zones"], fill)
+    text = dns_egress_ruleset(d["accounts"], st.get("links", {}), d["upstreams"], d["zones"], fill,
+                              inet_if=d.get("internet_interface"))
     r = subprocess.run(["nft", "-f", "-"], input=text.encode(), capture_output=True)
     if r.returncode != 0:
         raise NsError("dns_egress_load:" + r.stderr.decode()[:160].replace("\n", " "))
@@ -2144,8 +2186,12 @@ def cmd_dns_up(a):
               "module plus python3-unbound, and unbound not confined away from its run directory "
               "(operator, days before)", file=sys.stderr, flush=True)
     acct = dns_accounts(a)
+    try:
+        inet_if = dns_internet_if(a.internet_interface)   # s4e7 egress pin: unknown is FAIL, never unpinned
+    except NsError as e:
+        die(str(e))
     st["dns"] = {"upstreams": upstreams, "zones": zones, "qtype_allowlist": allowlist, "accounts": acct,
-                 "agent_refuse": agent_refuse}
+                 "agent_refuse": agent_refuse, "internet_interface": inet_if}
     pids = st.setdefault("dns_pids", {})
     try:
         if allowlist:
@@ -2244,8 +2290,9 @@ def verify_dns_instances(insts, deadline=DNS_VERIFY_S):
     upstream and does not depend on one being reachable. Sent from the host
     netns to the instance's address on the host side of its link: the source
     is that same address (inside the access-control allow), the egress fence
-    passes the reply by its replies-only LINK accept (daddr is the link host
-    address, which that rule matches before the `lo` one), and the C1 input
+    passes the reply by its replies-only `lo` accept (the reply's daddr is a
+    local address, so it leaves by `lo`; the link accept is pinned to the
+    link's own interface since s4e7 and does not match it), and the C1 input
     chain only inspects packets arriving on a veth."""
     pending = dict(insts)
     t_end = time.time() + deadline
@@ -2619,6 +2666,9 @@ def main():
 
     s = common(sub.add_parser("dns-up")); s.add_argument("--principal", default="swexec")
     s.add_argument("--upstream", action="append", default=[])
+    s.add_argument("--internet-interface",
+                   help="the interface the upstreams route via (generator-derived); the fence pins its "
+                        "accepts to it, and dns-up refuses without it")
     s.add_argument("--zone", action="append", default=[], help="ZONE=ADDR[,ADDR]")
     s.add_argument("--agent-refuse", action="append", default=[],
                    help="zone the agent instance answers REFUSED locally (generator-derived)")

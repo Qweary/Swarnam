@@ -119,7 +119,8 @@ UP3 = ["203.0.113.0", "203.0.113.1", "198.51.100.7"]     # two adjacent upstream
 STATE = {"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2401}, "exec": {"uid": 2302, "gid": 2402}},
                  "upstreams": ["203.0.113.1"],
                  "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"], "ten.example.": ["10.10.10.53"],
-                           "seventeen.example.": ["172.16.5.53", "172.31.0.53"]}}}
+                           "seventeen.example.": ["172.16.5.53", "172.31.0.53"]},
+                 "internet_interface": "wan0"}}
 
 # EQUIVALENT mutants: (function, op, before, after) -> reason. Never inferred.
 EQUIV = {
@@ -185,7 +186,7 @@ LIVE = [
     ("k4_range_span2", "open", "FAIL", "$R meta skuid $XU ip daddr 172.15.0.0-192.169.0.0 accept"),
     ("k5_oif_lo_prefixed", "open", "FAIL", "$R meta skuid $XU oifname \\\"lo-rq\\\" accept"),
     ("k5_lo_rule_renamed", "open", "FAIL",
-     "nft replace rule $T out handle $(hd 'skuid 2302 oifname') meta skuid $XU oifname \\\"lo-rq\\\" ct state established accept"),
+     "nft replace rule $T out handle $(hd 'skuid 2302 oifname \"lo\"') meta skuid $XU oifname \\\"lo-rq\\\" ct state established accept"),
     ("k6_exec_named_set", "open", "FAIL",
      "nft add set $T exec_x '{ type ipv4_addr; elements = { 10.0.0.53 } ; }'; $R meta skuid $XU ip daddr @exec_x accept"),
     ("k7_l4proto_icmp", "open", "FAIL", "$R meta skuid $XU meta l4proto icmp ip daddr 10.0.0.53 accept"),
@@ -231,18 +232,26 @@ LIVE = [
     ("rule_final_drop_narrowed", "open", "FAIL",
      "nft replace rule $T out handle $(hd 'skuid 2302 counter') meta skuid $XU meta l4proto udp counter drop"),
     ("rule_ct_state_widened", "open", "FAIL",
-     "nft replace rule $T out handle $(hd 'skuid 2302 oifname') meta skuid $XU oifname \\\"lo\\\" ct state established,related accept"),
+     "nft replace rule $T out handle $(hd 'skuid 2302 oifname \"lo\"') meta skuid $XU oifname \\\"lo\\\" ct state established,related accept"),
     ("rule_ct_removed", "open", "FAIL",
-     "nft replace rule $T out handle $(hd 'skuid 2302 oifname') meta skuid $XU oifname \\\"lo\\\" accept"),
-    ("rule_dport_changed", "open", "FAIL", "reload 's/skuid 2302 ip daddr 203.0.113.1 meta l4proto { tcp, udp } th dport 53/skuid 2302 ip daddr 203.0.113.1 meta l4proto { tcp, udp } th dport 54/'"),
-    ("rule_l4proto_narrowed", "open", "FAIL", "reload 's/skuid 2301 ip daddr 203.0.113.1 meta l4proto { tcp, udp }/skuid 2301 ip daddr 203.0.113.1 meta l4proto udp/'"),
-    ("rule_upstream_changed", "open", "FAIL", "reload 's/skuid 2301 ip daddr 203.0.113.1 /skuid 2301 ip daddr 203.0.113.2 /'"),
-    ("rule_upstream_negated", "open", "FAIL", "reload 's/skuid 2301 ip daddr 203.0.113.1 /skuid 2301 ip daddr != 203.0.113.1 /'"),
+     "nft replace rule $T out handle $(hd 'skuid 2302 oifname \"lo\"') meta skuid $XU oifname \\\"lo\\\" accept"),
+    ("rule_dport_changed", "open", "FAIL", "reload 's/skuid 2302 oifname \"wan0\" ip daddr 203.0.113.1 meta l4proto { tcp, udp } th dport 53/skuid 2302 oifname \"wan0\" ip daddr 203.0.113.1 meta l4proto { tcp, udp } th dport 54/'"),
+    ("rule_l4proto_narrowed", "open", "FAIL", "reload 's/skuid 2301 oifname \"wan0\" ip daddr 203.0.113.1 meta l4proto { tcp, udp }/skuid 2301 oifname \"wan0\" ip daddr 203.0.113.1 meta l4proto udp/'"),
+    ("rule_upstream_changed", "open", "FAIL", "reload 's/skuid 2301 oifname \"wan0\" ip daddr 203.0.113.1 /skuid 2301 oifname \"wan0\" ip daddr 203.0.113.2 /'"),
+    ("rule_upstream_negated", "open", "FAIL", "reload 's/skuid 2301 oifname \"wan0\" ip daddr 203.0.113.1 /skuid 2301 oifname \"wan0\" ip daddr != 203.0.113.1 /'"),
     ("g07_adjacent_upstreams_as_prefix", "open3", "FAIL",
      "reload 's/ip daddr { [^}]* }/ip daddr { 203.0.113.0\\/31, 198.51.100.7 }/'"),
-    ("rule_upstream_prefix", "open", "FAIL", "reload 's/skuid 2301 ip daddr 203.0.113.1 /skuid 2301 ip daddr 203.0.113.0\\/31 /'"),
+    ("rule_upstream_prefix", "open", "FAIL", "reload 's/skuid 2301 oifname \"wan0\" ip daddr 203.0.113.1 /skuid 2301 oifname \"wan0\" ip daddr 203.0.113.0\\/31 /'"),
     ("rule_uid_changed", "open", "FAIL", "reload 's/skuid 2301 counter/skuid 2300 counter/'"),
     ("rule_link_prefix_widened", "open", "FAIL", "reload 's|169.254.73.0/30|169.254.73.0/29|'"),
+    # s4e7 egress pins (B1, FL1, E1): each pin removed, renamed or inverted
+    ("egress_upstream_pin_removed", "open", "FAIL", "reload 's/skuid 2301 oifname \"wan0\" /skuid 2301 /'"),
+    ("egress_upstream_pin_renamed", "open", "FAIL", "reload 's/skuid 2302 oifname \"wan0\" /skuid 2302 oifname \"wan1\" /'"),
+    ("egress_comp_pin_removed", "open", "FAIL", "reload 's/oifname != \"wan0\" //'"),
+    ("egress_comp_pin_removed_closed", "closed", "FAIL", "reload 's/oifname != \"wan0\" //'"),
+    ("egress_comp_pin_inverted", "open", "FAIL", "reload 's/oifname != \"wan0\"/oifname \"wan0\"/'"),
+    ("egress_link_pin_removed", "open", "FAIL", "reload 's/oifname \"sw-ex0\" //'"),
+    ("egress_link_pin_swapped", "open", "FAIL", "reload 's/oifname \"sw-ag0\"/oifname \"sw-ex0\"/'"),
     ("rule_verdict_flipped", "open", "FAIL", "reload 's/skuid 2301 counter packets 0 bytes 0 drop/skuid 2301 counter packets 0 bytes 0 accept/'"),
     ("rule_v6_drop_one_uid", "open", "FAIL", "reload 's/skuid { 2301, 2302 } drop/skuid 2302 drop/'"),
     ("chain_flushed", "open", "FAIL", "nft flush chain $T out"),
@@ -299,6 +308,15 @@ CLI = [
      V % ("FAIL", "differs", "open", "read", 10, 3), 1),
     ("reference_refused_by_nft", 'mkrun "$TPLO"; fence; sed -i "s/203.0.113.1/bogus/" "$RUN/state.json"; chk "$RUN/state.json"',
      V % ("FAIL", "reference_unavailable:rc=1", "open", "read", 0, 0), 1),
+    # s4e7: the reference is rendered against the RECORDED internet interface;
+    # none recorded renders nothing (sw-ns refuses an unpinned fence), and a
+    # different one is a different table
+    ("state_no_internet_interface", 'mkrun "$TPLO"; fence; python3 -I -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); '
+     'd[\'dns\'].pop(\'internet_interface\'); json.dump(d, open(p, \'w\'))" "$RUN/state.json"; '
+     'echo "removed=$(grep -c internet_interface "$RUN/state.json")"; chk "$RUN/state.json"',
+     V % ("FAIL", "internal:NsError", "open", "read", 0, 0), 1, ["removed=0"]),
+    ("state_internet_interface_changed", 'mkrun "$TPLO"; fence; sed -i "s/\\"wan0\\"/\\"wan1\\"/" "$RUN/state.json"; chk "$RUN/state.json"',
+     V % ("FAIL", "differs", "open", "read", 10, 3), 1),
     ("state_no_dns", 'mkrun "$TPLO"; fence; echo "{}" > "$RUN/state.json"; chk "$RUN/state.json"',
      V % ("FAIL", "internal:KeyError", "n/a", "read", 0, 0), 1),
     ("state_missing", 'mkrun "$TPLO"; fence; chk "$RUN/nope.json"', V % ("FAIL", "internal:FileNotFoundError", "n/a", "read", 0, 0), 1),
@@ -478,8 +496,8 @@ HAND = [
                             '    if info.get("again"):\n        return False\n'
                             '    info.update(again=1, diff=[])\n    return check(state_path, info)\n\n\ndef main')]),
     ("fill_unknown_is_closed", [('    if fill[1] not in ("open", "closed"):\n        raise Fail("fill_unknown")              # no predicate, no reference\n', "")]),
-    ("fill_forced_true", [('d["zones"], fill[0])', 'd["zones"], True)')]),
-    ("fill_forced_false", [('d["zones"], fill[0])', 'd["zones"], False)')]),
+    ("fill_forced_true", [('d["zones"], fill[0],', 'd["zones"], True,')]),
+    ("fill_forced_false", [('d["zones"], fill[0],', 'd["zones"], False,')]),
     ("exception_reads_pass", [('        reason = "internal:" + type(e).__name__', '        reason = "none"')]),
     ("exit_escapes_the_handler", [("    except BaseException as e:", "    except Exception as e:")]),
     ("fail_reads_pass", [("        reason = str(e)", '        reason = "none"')]),

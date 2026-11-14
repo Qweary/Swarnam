@@ -42,6 +42,17 @@
 #      host-lo listener is DROPPED; each instance still answers local queriers.
 #      H(f) LINK REACH: likewise via its own link host address and the link
 #      broadcast to a wildcard host listener; namespace clients still answered.
+#      s4e7 egress pin: part H has TWO egress interfaces (internet sw-rq0,
+#      competition sw-rc0). H(g) B1: exec's competition DNS to a resolver
+#      with no competition-side route (unrouted, or the tunnel down) is
+#      DROPPED, never sent by the internet interface. H(h) E1: a DNS uid that
+#      picks its own egress interface (SO_BINDTODEVICE, IP_UNICAST_IF,
+#      IP_PKTINFO) to send the upstream address, or an established link
+#      reply, out the competition interface is DROPPED. Each with its
+#      capability control and a go-red that removes the pin and reads the leak.
+#   J  s4e7 B2: the generator's own `inet sw_guard` (dev fixture site, L3):
+#      exec's forwarded TCP to an infra endpoint inside comp4 with the
+#      tunnel down is DROPPED; internet-hosted infra still reaches; go-red.
 #
 # Every control shows both verdicts. One line per arm:
 #   ARM <name> want=<v> got=<v> ok|MISMATCH
@@ -539,7 +550,7 @@ arm("apply.absent_after_close_exec_link_back", "0 ABSENT 1", "%d %s %d" % (
 stp = os.path.join(c.P.run, "state.json")
 open(stp, "w").write(json.dumps({"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2301},
     "exec": {"uid": 2302, "gid": 2302}}, "upstreams": ["203.0.113.1"],
-    "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"]}}}))
+    "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"]}, "internet_interface": "sw-rq0"}}))
 def dns_n():
     return sum(n for _f, _t, _s, n in M.dns_comp_sets())
 def ns_egress():
@@ -1198,12 +1209,13 @@ def answer(q, a):
     return (q[:2] + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0) + q[12:i + 5] + b"\xc0\x0c"
             + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton(a))
 socks = {}
-for a in sys.argv[1:]:
+for spec in sys.argv[1:]:            # ADDR, or ADDR=TAG: bind ADDR, answer A = TAG
+    a, _, tag = spec.partition("=")
     fam = socket.AF_INET6 if ":" in a else socket.AF_INET
-    s = socket.socket(fam, socket.SOCK_DGRAM); s.bind((a, 53)); socks[s] = ("u", "0.0.0.6" if ":" in a else a)
+    s = socket.socket(fam, socket.SOCK_DGRAM); s.bind((a, 53)); socks[s] = ("u", "0.0.0.6" if ":" in a else (tag or a))
     if fam == socket.AF_INET:
         t = socket.socket(); t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); t.bind((a, 53)); t.listen(8)
-        socks[t] = ("t", a)
+        socks[t] = ("t", tag or a)
 while True:
     for s in select.select(list(socks), [], [])[0]:
         kind, a = socks[s]
@@ -1224,22 +1236,55 @@ PY
 cp "$HERE/dnsq.py" "$T/dnsq.py"; chmod 644 "$T/dnsq.py"     # readable by the DNS uids
 RUNP="$PX/run/swarnam"; XU=2302; AU=2301
 nft delete table netdev sw_p_swfront 2>/dev/null     # part G's front table: not this contract's
-in_cg "$CG/other" unshare --net -- sleep 1000 & RHP=$!; sleep 0.3
-ip link set lo up; ip link del sw-rq0 2>/dev/null
+# s4e7 egress pin: TWO egress interfaces (no reach arm before s4e7 had two,
+# so none could see which interface a packet left by). sw-rq0 is the
+# INTERNET interface (the fence's `internet_interface`): the upstream
+# 203.0.113.1 and the default route. sw-rc0 is the competition side (the
+# tunnel or the competition link): the competition resolvers are routed
+# there (comp_routes) and answer from RCP. The internet side (RHP) ALSO
+# holds every competition resolver address and answers it A = 203.0.113.99,
+# read INTERNET, so a query that leaves by the internet interface is SEEN.
+# RCP also claims the upstream address and both namespace addresses on its
+# own L2 (a competition-side actor), and counts what reaches them (E1, (h)).
+in_cg "$CG/other" unshare --net -- sleep 1000 & RHP=$!
+in_cg "$CG/other" unshare --net -- sleep 1000 & RCP=$!; sleep 0.3
+ip link set lo up; ip link del sw-rq0 2>/dev/null; ip link del sw-rc0 2>/dev/null
 ip link add sw-rq0 type veth peer name sw-rq0p; ip link set sw-rq0p netns "$RHP"
+ip link add sw-rc0 type veth peer name sw-rc0p; ip link set sw-rc0p netns "$RCP"
 ip link set sw-rq0 up; ip addr add 203.0.113.254/24 dev sw-rq0; ip -6 addr add fd00:53::fe/64 dev sw-rq0 nodad
+ip link set sw-rc0 up; ip addr add 198.51.100.249/30 dev sw-rc0
 nsenter -t "$RHP" -n sh -c 'ip link set lo up; ip link set sw-rq0p up; ip addr add 203.0.113.1/24 dev sw-rq0p
-  ip addr add 192.0.2.53/32 dev sw-rq0p; ip addr add 198.51.100.53/32 dev sw-rq0p; ip addr add 10.10.10.53/32 dev sw-rq0p
+  for a in 192.0.2.53 198.51.100.53 10.10.10.53 198.51.100.77; do ip addr add $a/32 dev lo; done
   ip -6 addr add fd00:53::53/64 dev sw-rq0p nodad'
-for r in 192.0.2.53 198.51.100.53 10.10.10.53; do ip route add $r/32 via 203.0.113.1 dev sw-rq0; done
-in_cg "$CG/other" nsenter -t "$RHP" -n python3 -I "$T/fixres.py" 192.0.2.53 198.51.100.53 10.10.10.53 203.0.113.1 fd00:53::53 & sleep 0.5
-q1() { local r; r=$(timeout -k 2 6 setpriv --reuid="$1" --regid="$1" --clear-groups python3 -I "$T/dnsq.py" "$2" host.corp.example 1 "${3:-udp}" 1.5 2>/dev/null)
-       [ "$(tok "$r" rcode)" = 0 ] && tok "$r" a || echo DROPPED; }
+nsenter -t "$RCP" -n sh -c 'ip link set lo up; ip link set sw-rc0p up; ip addr add 198.51.100.250/30 dev sw-rc0p
+  for a in 192.0.2.53 198.51.100.53 10.10.10.53 203.0.113.1 169.254.73.2 169.254.73.6; do ip addr add $a/32 dev lo; done
+  ip route add default via 198.51.100.249     # rp_filter (inherited from the host) needs a way back to a re-bound sender
+  nft -f - <<NFT
+table inet cnt {
+  counter cup {}
+  counter lnk {}
+  chain pre { type filter hook prerouting priority -400; policy accept;
+    ip daddr 203.0.113.1 counter name "cup"
+    ip daddr { 169.254.73.2, 169.254.73.6 } counter name "lnk"
+  }
+}
+NFT'
+ip route add default via 203.0.113.1 dev sw-rq0
+comp_routes() { local x; ip link set sw-rc0 up; for x in 192.0.2.53 198.51.100.53 10.10.10.53; do ip route replace $x/32 via 198.51.100.250 dev sw-rc0; done; }
+comp_routes
+in_cg "$CG/other" nsenter -t "$RHP" -n python3 -I "$T/fixres.py" 203.0.113.1 fd00:53::53 \
+  192.0.2.53=203.0.113.99 198.51.100.53=203.0.113.99 10.10.10.53=203.0.113.99 198.51.100.77=203.0.113.99 &
+in_cg "$CG/other" nsenter -t "$RCP" -n python3 -I "$T/fixres.py" 192.0.2.53 198.51.100.53 10.10.10.53 & sleep 0.5
+q1() { local r a; r=$(timeout -k 2 6 setpriv --reuid="$1" --regid="$1" --clear-groups python3 -I "$T/dnsq.py" "$2" host.corp.example 1 "${3:-udp}" 1.5 2>/dev/null)
+       if [ "$(tok "$r" rcode)" = 0 ]; then a=$(tok "$r" a); [ "$a" = 203.0.113.99 ] && echo INTERNET || echo "$a"; else echo DROPPED; fi; }
 reach() { echo "$(q1 $XU 192.0.2.53) $(q1 $XU 198.51.100.53) $(q1 $XU 10.10.10.53) $(q1 $XU 192.0.2.53 tcp)" \
                "$(q1 $XU fd00:53::53) $(q1 $XU 203.0.113.1) / $(q1 $AU 192.0.2.53) $(q1 $AU 10.10.10.53) $(q1 $AU 203.0.113.1)"; }
+# deny.example's resolver has no competition-side route (an L3 resolver in
+# deny gets no tunnel route): the shape of Shielding's Q1, for (g)
 cat > "$RUNP/state.json" <<'JSON'
 {"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2301}, "exec": {"uid": 2302, "gid": 2302}},
- "upstreams": ["203.0.113.1"], "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"], "ten.example.": ["10.10.10.53"]}}}
+ "upstreams": ["203.0.113.1"], "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"], "ten.example.": ["10.10.10.53"],
+ "deny.example.": ["198.51.100.77"]}, "internet_interface": "sw-rq0"}}
 JSON
 mktok() { python3 -I - "$G" "$RUNP" "$1" <<'PY'
 import sys, os, json
@@ -1331,7 +1376,11 @@ mktok expired_open >/dev/null; fence
 arm reach_lo.shut_new_dropped "$LOSTUB_DROP" "$(lostub)"
 arm reach_lo.shut_instance_answers "$LOLOCAL_OK" "$(lolocal)"
 for h in $(nft -a list chain inet swarnam_dns out | grep -F 'oifname "lo"' | sed 's/.*# handle //'); do nft delete rule inet swarnam_dns out handle "$h"; done
-arm reach_lo.no_lo_accept_control "169.254.73.1 DROPPED DROPPED / 169.254.73.5 DROPPED DROPPED" "$(lolocal)"
+# s4e7: the link accepts are pinned to the link's own interface, so the reply
+# to a local querier on the link host address (D2-A's shape) leaves by `lo`
+# and rides the lo accept too: with both lo accepts deleted it is DROPPED
+# (before the pin it rode the link accept and read its address here)
+arm reach_lo.no_lo_accept_control "DROPPED DROPPED DROPPED / DROPPED DROPPED DROPPED" "$(lolocal)"
 # (f) s4e5 S2 (Shielding re-check): the LINK accepts pass REPLIES only too.
 #     The link route is a loopback route: through its own link host address
 #     (.1 exec, .5 agent) a DNS uid reaches any host listener bound there or
@@ -1394,6 +1443,135 @@ arm reach_link.shut_new_dropped "$LINKNEW_DROP" "$(linknew)"
 arm reach_link.shut_client_answers "$LINKCLIENT_OK" "$(linkclient)"
 for h in $(nft -a list chain inet swarnam_dns out | grep -E 'ip daddr 169\.254\.73\.[04]/30' | sed 's/.*# handle //'); do nft delete rule inet swarnam_dns out handle "$h"; done
 arm reach_link.no_link_accept_control "DROPPED DROPPED / DROPPED DROPPED" "$(linkclient)"
+# (g) s4e7 B1 (Shielding A2 gate, Q1): exec's competition-resolver accept is
+#     `oifname != "<internet>"`. A competition resolver with no
+#     competition-side route (an L3 resolver in deny, which gets no tunnel
+#     route; the tunnel or the competition link down: DIRECT and TCP-ONLY
+#     have the same shape) falls to the default route, the internet
+#     interface. Unfenced that query leaves by the internet interface and is
+#     answered there (INTERNET: the capability control, the path exists);
+#     fenced and OPEN it is DROPPED, UDP and TCP. Exec's tunnel path, the
+#     upstream and the operator's own query (uid 0, never fenced) still pass.
+#     Go-red: the live fence with that one term removed reads INTERNET.
+#     Reading unrouted: exec .77 u t, exec 192.0.2.53 (tunnel up), exec
+#     upstream / operator .77. Reading tunnel down: exec 192.0.2.53 u t,
+#     10.10.10.53 u, exec upstream / operator 192.0.2.53.
+UNR=198.51.100.77
+unrouted() { echo "$(q1 $XU $UNR) $(q1 $XU $UNR tcp) $(q1 $XU 192.0.2.53) $(q1 $XU 203.0.113.1) / $(q1 0 $UNR)"; }
+tundown() { local r; ip link set sw-rc0 down
+  r="$(q1 $XU 192.0.2.53) $(q1 $XU 192.0.2.53 tcp) $(q1 $XU 10.10.10.53) $(q1 $XU 203.0.113.1) / $(q1 0 192.0.2.53)"
+  comp_routes; echo "$r"; }
+gored() { local x; x=$(nft list table inet swarnam_dns) && nft delete table inet swarnam_dns && printf '%s\n' "$x" | sed "$1" | nft -f -; }
+B1LEAK_UNR="INTERNET INTERNET 192.0.2.53 203.0.113.1 / INTERNET"
+B1LEAK_DOWN="INTERNET INTERNET INTERNET 203.0.113.1 / INTERNET"
+nft delete table inet swarnam_dns 2>/dev/null
+arm reach_egress.unfenced_unrouted_leaves_inet "$B1LEAK_UNR" "$(unrouted)"
+arm reach_egress.unfenced_tunnel_down_leaves_inet "$B1LEAK_DOWN" "$(tundown)"
+mktok open >/dev/null; fence
+arm reach_egress.comp_accept_pinned 1 "$(nft list chain inet swarnam_dns out | grep -c 'meta skuid 2302 oifname != "sw-rq0" ip daddr @exec_comp_dns4 ')"
+arm reach_egress.open_unrouted_dropped "DROPPED DROPPED 192.0.2.53 203.0.113.1 / INTERNET" "$(unrouted)"
+arm reach_egress.open_tunnel_down_dropped "DROPPED DROPPED DROPPED 203.0.113.1 / INTERNET" "$(tundown)"
+arm reach_egress.open_tunnel_path_kept "$OPEN3" "$(reach)"
+gored 's/oifname != "sw-rq0" //'
+arm reach_egress.gored_term_removed 0 "$(nft list chain inet swarnam_dns out | grep -c 'oifname != "sw-rq0"')"
+arm reach_egress.gored_unrouted_reads_internet "$B1LEAK_UNR" "$(unrouted)"
+arm reach_egress.gored_tunnel_down_reads_internet "$B1LEAK_DOWN" "$(tundown)"
+# (h) s4e7 E1 (Shielding R1): a fenced uid picks its own egress interface
+#     (SO_BINDTODEVICE, IP_UNICAST_IF, IP_PKTINFO ifindex) and sends to the
+#     ALLOWED upstream address out the competition interface, where a
+#     competition-side host (RCP) claims that address; or re-binds an
+#     established link flow's socket to the competition interface and keeps
+#     "replying". Arrival is RCP's prerouting counters (cup: the upstream
+#     address, lnk: a namespace address), never a reply. The upstream accept
+#     is pinned `oifname "<internet>"` and each link accept to its own link,
+#     so every such send is DROPPED, open and shut, for both uids; the
+#     legitimate upstream query, the netns client's answer and the
+#     operator's own sends (uid 0, the capability control) still pass.
+#     Go-red: the live fence with the pins removed reads cup / lnk.
+#     Reading: exec btd ucif pktinfo tcp-btd / agent likewise / legit upstream
+#     exec agent / operator btd. Link: exec / agent / operator listener.
+cat > "$T/egif.py" <<'PY'
+import socket, struct, sys
+SO_BINDTODEVICE, IP_UNICAST_IF = 25, 50
+q = struct.pack(">HHHHHH", 0x5345, 0x0100, 1, 0, 0, 0) + b"\x04host\x04corp\x07example\x00" + struct.pack(">HH", 1, 1)
+mode = sys.argv[1]
+try:
+    if mode == "send":                       # send DST udp|tcp btd|ucif|pktinfo DEV
+        dst, proto, how, dev = sys.argv[2:6]
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM)
+        if how == "btd":
+            s.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, dev.encode())
+        elif how == "ucif":
+            s.setsockopt(socket.SOL_IP, IP_UNICAST_IF, struct.pack("!I", socket.if_nametoindex(dev)))
+        if proto == "tcp":
+            s.settimeout(0.6)
+            try:
+                s.connect((dst, 53))
+            except socket.timeout:
+                pass
+        elif how == "pktinfo":
+            s.sendmsg([q], [(socket.SOL_IP, socket.IP_PKTINFO, struct.pack("=I4s4s", socket.if_nametoindex(dev), bytes(4), bytes(4)))],
+                      0, (dst, 53))
+        else:
+            s.sendto(q, (dst, 53))
+        print("SENT")
+    elif mode == "replyvia":                 # replyvia LADDR LPORT DEV N
+        laddr, lport, dev, n = sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((laddr, lport)); s.settimeout(5)
+        d, peer = s.recvfrom(512)
+        s.sendto(b"normal-reply", peer)
+        s.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, dev.encode())
+        k = 0
+        for _ in range(n):
+            try:
+                s.sendto(b"x", peer); k += 1
+            except OSError:
+                break
+        print("REPLIED %d" % k)
+    elif mode == "client":                   # client DST PORT
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1.5)
+        s.sendto(b"q", (sys.argv[2], int(sys.argv[3])))
+        try:
+            print(s.recv(64).decode())
+        except OSError:
+            print("none")
+except OSError as x:
+    print("ERR:%d" % x.errno)
+PY
+chmod 644 "$T/egif.py"
+egrst() { nsenter -t "$RCP" -n nft reset counters table inet cnt >/dev/null; }
+egmoved() { nsenter -t "$RCP" -n nft -j list counters table inet cnt | python3 -I -c 'import json,sys
+n = sorted(c["counter"]["name"] for c in json.load(sys.stdin)["nftables"] if "counter" in c and c["counter"]["packets"] > 0)
+print("+".join(n) or "DROPPED")'; }
+egasu() { local u=$1; shift; if [ "$u" = 0 ]; then timeout -k 1 6 "$@"; else timeout -k 1 6 setpriv --reuid="$u" --regid="$u" --clear-groups "$@"; fi; }
+eg() { local u=$1; shift; egrst; egasu "$u" python3 -I "$T/egif.py" send "$@" >/dev/null 2>&1; sleep 0.3; egmoved; }
+egup() { echo "$(eg $XU 203.0.113.1 udp btd sw-rc0) $(eg $XU 203.0.113.1 udp ucif sw-rc0) $(eg $XU 203.0.113.1 udp pktinfo sw-rc0) $(eg $XU 203.0.113.1 tcp btd sw-rc0)" \
+             "/ $(eg $AU 203.0.113.1 udp btd sw-rc0) $(eg $AU 203.0.113.1 udp ucif sw-rc0) $(eg $AU 203.0.113.1 udp pktinfo sw-rc0) $(eg $AU 203.0.113.1 tcp btd sw-rc0)" \
+             "/ $(q1 $XU 203.0.113.1) $(q1 $AU 203.0.113.1) / $(eg 0 203.0.113.1 udp btd sw-rc0)"; }
+lr() { # uid listen-addr client-addr -> what the netns client got, and what reached the competition side
+  local port=$((5300 + RANDOM % 600)) c L; egrst
+  egasu "$1" python3 -I "$T/egif.py" replyvia "$2" $port sw-rc0 3 >/dev/null 2>&1 & L=$!; sleep 0.5
+  c=$(timeout -k 1 5 nsenter -t "$CLP" -n python3 -I "$T/egif.py" client "$2" $port)
+  wait $L 2>/dev/null; sleep 0.3; echo "client=$c exfil=$(egmoved)"; }
+eglink() { echo "$(lr $XU 169.254.73.1) / $(lr $AU 169.254.73.5) / $(lr 0 169.254.73.1)"; }
+E1PIN_UP="DROPPED DROPPED DROPPED DROPPED / DROPPED DROPPED DROPPED DROPPED / 203.0.113.1 203.0.113.1 / cup"
+E1PIN_LINK="client=normal-reply exfil=DROPPED / client=normal-reply exfil=DROPPED / client=normal-reply exfil=lnk"
+E1LEAK_UP="cup cup cup cup / cup cup cup cup / 203.0.113.1 203.0.113.1 / cup"
+E1LEAK_LINK="client=normal-reply exfil=lnk / client=normal-reply exfil=lnk / client=normal-reply exfil=lnk"
+nft delete table inet swarnam_dns 2>/dev/null
+arm egif.unfenced_control "$E1LEAK_UP" "$(egup)"
+mktok open >/dev/null; fence
+arm egif.pins_rendered "2 1 1" "$(nft list chain inet swarnam_dns out | grep -c 'oifname "sw-rq0" ip daddr 203.0.113.1 ') $(nft list chain inet swarnam_dns out | grep -c 'meta skuid 2302 oifname "sw-ex0" ip daddr 169.254.73.0/30 ct state established accept') $(nft list chain inet swarnam_dns out | grep -c 'meta skuid 2301 oifname "sw-ag0" ip daddr 169.254.73.4/30 ct state established accept')"
+arm egif.open_upstream_via_comp_if_dropped "$E1PIN_UP" "$(egup)"
+arm egif.open_link_reply_via_comp_if_dropped "$E1PIN_LINK" "$(eglink)"
+mktok expired_open >/dev/null; fence
+arm egif.shut_upstream_via_comp_if_dropped "$E1PIN_UP" "$(egup)"
+arm egif.shut_link_reply_via_comp_if_dropped "$E1PIN_LINK" "$(eglink)"
+mktok open >/dev/null; fence
+gored 's/oifname "sw-rq0" //; s/oifname "sw-ex0" //; s/oifname "sw-ag0" //'
+arm egif.gored_pins_removed "0 0 0 1" "$(nft list chain inet swarnam_dns out | grep -c 'oifname "sw-rq0"') $(nft list chain inet swarnam_dns out | grep -c 'oifname "sw-ex0"') $(nft list chain inet swarnam_dns out | grep -c 'oifname "sw-ag0"') $(nft list chain inet swarnam_dns out | grep -c 'oifname != "sw-rq0"')"
+arm egif.gored_upstream_reads_cup "$E1LEAK_UP" "$(egup)"
+arm egif.gored_link_reply_reads_lnk "$E1LEAK_LINK" "$(eglink)"
 kill $LPW $CLP 2>/dev/null; wait $LPW $CLP 2>/dev/null
 kill $LP0 $LPX $LPA 2>/dev/null; wait $LP0 $LPX $LPA 2>/dev/null
 ip addr del 169.254.73.1/30 dev sw-ex0 2>/dev/null; ip addr del 169.254.73.5/30 dev sw-ag0 2>/dev/null
@@ -1420,7 +1598,7 @@ CP="192.0.2.0/24 198.51.100.0/24 10.0.0.0/8 172.16.0.0/12 fd00:53::/64 fd00:54::
 cat > "$RUNP/state.json" <<'JSON'
 {"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2401}, "exec": {"uid": 2302, "gid": 2402}},
  "upstreams": ["203.0.113.1"], "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"], "ten.example.": ["10.10.10.53"],
- "seventeen.example.": ["172.16.5.53", "172.31.0.53"]}}}
+ "seventeen.example.": ["172.16.5.53", "172.31.0.53"]}, "internet_interface": "sw-rq0"}}
 JSON
 # SW_INVARIANT runs another checker copy instead (the shipped one is never
 # written). It must sit in a dev/ directory with sw-ns.py one level up.
@@ -1489,6 +1667,11 @@ ired p5_added_set_element differs "nft add element inet swarnam_dns exec_comp_dn
 ired p5_removed_set_element differs "nft delete element inet swarnam_dns exec_comp_dns4 '{ 192.0.2.53 }'"
 ired p5_standalone_counter unknown_kind:counter "nft add counter inet swarnam_dns c1"
 ired rule_order_moved differs 'nft delete rule inet swarnam_dns out handle $(hd "nfproto ipv6"); nft add rule inet swarnam_dns out meta nfproto ipv6 meta skuid { 2301, 2302 } drop'
+# s4e7 egress pins: each one removed, inverted or moved is a difference
+ired egress_comp_pin_removed differs "reload 's/oifname != \"sw-rq0\" //'"
+ired egress_comp_pin_inverted differs "reload 's/oifname != \"sw-rq0\"/oifname \"sw-rq0\"/'"
+ired egress_upstream_pin_removed differs "reload 's/skuid 2301 oifname \"sw-rq0\" /skuid 2301 /'"
+ired egress_link_pin_removed differs "reload 's/oifname \"sw-ex0\" //'"
 ired rule_counter_removed differs 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2301 counter") meta skuid 2301 drop'
 ired open_set_flushed differs "nft flush set inet swarnam_dns exec_comp_dns4"
 # the window ended and nothing closed it: the set is still filled, and the
@@ -1655,12 +1838,88 @@ PY
 arm launcher.uid_drop_before_exec "1 True LAUNCHED uid=2301 euid=2301 gid=2401 fds=0,1,2 argv=-d" "$(launch)"
 rm -rf "$LF"
 nft delete table inet swarnam_dns 2>/dev/null; rm -f "$RUNP/state.json"
-ip link del sw-rq0 2>/dev/null; for p in $(cat "$CG/other/cgroup.procs"); do kill -9 "$p" 2>/dev/null; done
+ip link del sw-rq0 2>/dev/null; ip link del sw-rc0 2>/dev/null; for p in $(cat "$CG/other/cgroup.procs"); do kill -9 "$p" 2>/dev/null; done
+
+echo "== J s4e7 B2: exec's FORWARDED infra traffic never leaves by the internet interface"
+# Shielding A2 gate B2: in fwd_<p> the infra accept came before
+# `oifname <inet> ip daddr @comp4 drop`, so with the tunnel down exec's TCP
+# to an infra endpoint INSIDE comp4 was accepted out the internet interface.
+# The cure scopes that accept to `oifname != <inet>`. Here the GENERATOR's
+# own `inet sw_guard` (dev fixture site, L3: internet fixinet0, tunnel
+# swwg0; infra 198.51.100.200:443 inside comp4, 192.0.2.80:31337 an
+# internet-hosted team server) judges real forwarded TCP from an exec netns
+# behind sw-ex0. Both sides hold 198.51.100.200 and say which one answered.
+# Reading: in-comp infra, internet-hosted infra; tunnel down: in-comp infra,
+# internet-hosted infra, the operator's own connection (host netns, uid 0)
+# to the in-comp infra address.
+ip rule del pref 2 2>/dev/null; ip rule del pref 4 2>/dev/null   # setup_net's veth blackholes: the forwarded path here
+nft delete table inet sw_guard 2>/dev/null
+for l in sw-ex0 sw-ag0 fixinet0 swwg0; do ip link del $l 2>/dev/null; done
+GJ=$T/genj
+gj=$(python3 -I "$G/sw-guard-gen.py" gen --profile "$HERE/fixture-profile.yaml" --site "$HERE/fixture-site.yaml" \
+     --prior "$HERE/fixture-prior.json" --jumpbox-addrs "$HERE/fixture-jumpbox.txt" --route-oracle "$HERE/fixture-routes.json" \
+     --accounts "$HERE/fixture-accounts.json" --subuid-file "$HERE/fixture-subuid" --operator-uid 1000 --out "$GJ" 2>&1 | tail -1)
+INFRA_PIN='oifname != "fixinet0" ip daddr . meta l4proto . th dport @infra4_swexec accept'
+arm fwd_infra.generated_pinned "PASS 1" "$(tok "$gj" verdict) $(grep -cF "$INFRA_PIN" "$GJ/ruleset.nft" 2>/dev/null)"
+{ echo "table inet sw_guard"; echo "delete table inet sw_guard"
+  awk '/^table inet sw_guard \{/{f=1} f{print} f&&/^\}$/{exit}' "$GJ/ruleset.nft"; } > "$T/swg.nft"
+in_cg "$CG/other" unshare --net -- sleep 1000 & NI=$!
+in_cg "$CG/other" unshare --net -- sleep 1000 & NJ=$!
+in_cg "$CG/other" unshare --net -- sleep 1000 & NE=$!; sleep 0.3
+ip link add fixinet0 type veth peer name i0p; ip link set i0p netns "$NI"
+ip link add swwg0 type veth peer name j0p; ip link set j0p netns "$NJ"
+ip link add sw-ex0 type veth peer name e0p; ip link set e0p netns "$NE"
+ip addr add 198.18.0.1/24 dev fixinet0; ip link set fixinet0 up
+ip addr add 198.19.0.1/24 dev swwg0; ip link set swwg0 up
+ip addr add 169.254.73.1/30 dev sw-ex0; ip link set sw-ex0 up
+sysctl -qw net.ipv4.ip_forward=1
+nsenter -t "$NI" -n sh -c 'ip link set lo up; ip link set i0p up; ip addr add 198.18.0.2/24 dev i0p
+  ip addr add 198.51.100.200/32 dev lo; ip addr add 192.0.2.80/32 dev lo; ip route add 169.254.73.0/30 via 198.18.0.1'
+nsenter -t "$NJ" -n sh -c 'ip link set lo up; ip link set j0p up; ip addr add 198.19.0.2/24 dev j0p
+  ip addr add 198.51.100.200/32 dev lo; ip route add 169.254.73.0/30 via 198.19.0.1'
+nsenter -t "$NE" -n sh -c 'ip link set lo up; ip link set e0p up; ip addr add 169.254.73.2/30 dev e0p; ip route add default via 169.254.73.1'
+ip route replace default via 198.18.0.2 dev fixinet0
+tun_routes() { ip link set swwg0 up; ip route replace 198.51.100.200/32 via 198.19.0.2 dev swwg0; }
+tun_routes
+cat > "$T/tagsrv.py" <<'PY'
+import socket, sys
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((sys.argv[1], int(sys.argv[2]))); s.listen(16)
+while True:
+    c, _ = s.accept(); c.sendall(sys.argv[3].encode()); c.close()
+PY
+cat > "$T/tagcli.py" <<'PY'
+import socket, sys
+try:
+    s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2); print(s.recv(32).decode() or "EMPTY")
+except OSError:
+    print("DROPPED")
+PY
+chmod 644 "$T/tagsrv.py" "$T/tagcli.py"
+in_cg "$CG/other" nsenter -t "$NI" -n python3 -I "$T/tagsrv.py" 198.51.100.200 443 INTERNET &
+in_cg "$CG/other" nsenter -t "$NJ" -n python3 -I "$T/tagsrv.py" 198.51.100.200 443 TUNNEL &
+in_cg "$CG/other" nsenter -t "$NI" -n python3 -I "$T/tagsrv.py" 192.0.2.80 31337 INTERNET & sleep 0.6
+xc() { timeout -k 1 5 nsenter -t "$NE" -n python3 -I "$T/tagcli.py" "$1" "$2" 2>/dev/null || echo DROPPED; }
+oc() { timeout -k 1 5 python3 -I "$T/tagcli.py" "$1" "$2" 2>/dev/null || echo DROPPED; }
+fwdr() { local r; r="$(xc 198.51.100.200 443) $(xc 192.0.2.80 31337) /"; ip link set swwg0 down
+         r="$r $(xc 198.51.100.200 443) $(xc 192.0.2.80 31337) $(oc 198.51.100.200 443)"; tun_routes; echo "$r"; }
+B2LEAK="TUNNEL INTERNET / INTERNET INTERNET INTERNET"
+# capability control: no guard, the tunnel-down path really is the internet
+arm fwd_infra.unguarded_control "$B2LEAK" "$(fwdr)"
+nft -f "$T/swg.nft"
+arm fwd_infra.guard_loaded 1 "$(nft list chain inet sw_guard fwd_swexec 2>/dev/null | grep -cF "$INFRA_PIN")"
+arm fwd_infra.tunnel_down_dropped "TUNNEL INTERNET / DROPPED INTERNET INTERNET" "$(fwdr)"
+# go-red: the generated ruleset with that one term removed, loaded the same way
+sed 's/oifname != "fixinet0" ip daddr \. meta l4proto/ip daddr . meta l4proto/' "$T/swg.nft" > "$T/swg-gored.nft"; nft -f "$T/swg-gored.nft"
+arm fwd_infra.gored_term_removed "0 1" "$(nft list chain inet sw_guard fwd_swexec | grep -cF "$INFRA_PIN") $(nft list chain inet sw_guard fwd_swexec | grep -cF 'ip daddr . meta l4proto . th dport @infra4_swexec accept')"
+arm fwd_infra.gored_tunnel_down_reads_internet "$B2LEAK" "$(fwdr)"
+nft delete table inet sw_guard 2>/dev/null
+for l in fixinet0 swwg0 sw-ex0; do ip link del $l 2>/dev/null; done
+for p in $(cat "$CG/other/cgroup.procs"); do kill -9 "$p" 2>/dev/null; done
 
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=337
+PINNED_ARMS=365
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1

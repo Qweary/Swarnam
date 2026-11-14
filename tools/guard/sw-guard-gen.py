@@ -641,7 +641,15 @@ def render_ruleset(m):
             if m["mode"] == "L3":
                 t.append("        tcp flags syn tcp option maxseg size set rt mtu")
             if p["infra"]:
-                t.append("        ip daddr . meta l4proto . th dport @infra4_%s accept" % p["name"])
+                # s4e7 B2 (Shielding A2 gate): the infra accept is scoped to
+                # non-internet egress, the same predicate the allow rule below
+                # uses. Without it an infra endpoint inside comp4 whose
+                # competition-side route is gone (tunnel or competition link
+                # down) is accepted out the internet interface before the comp4
+                # drop is reached. An internet-hosted infra endpoint (outside
+                # comp4) still passes: it falls through to the final accept.
+                t.append('        oifname != "%s" ip daddr . meta l4proto . th dport @infra4_%s accept'
+                         % (inet, p["name"]))
             t.append('        oifname != "%s" ip daddr != @allow4 drop' % inet)
             t.append('        oifname "%s" ip daddr @comp4 drop' % inet)
         else:
@@ -716,7 +724,9 @@ def render_plan(m, ruleset_sha, roe_sha):
         for z in m["rev_zones"]:
             zones.setdefault(z, [str(r) for r in m["resolvers"]])
     agent_refuse = sorted(set([z.rstrip(".").lower() for z in m["zones"]] + m["rev_zones"]))
-    dns_args = []
+    # s4e7 egress pin: sw-ns renders every fence accept against this name and
+    # refuses to start the DNS instances without it
+    dns_args = ["--internet-interface", m["inet_if"]]
     for u in m["ups"]:
         dns_args += ["--upstream", str(u)]
     for z, rs in zones.items():
