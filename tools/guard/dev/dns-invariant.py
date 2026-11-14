@@ -17,7 +17,10 @@ never by this file. Build rules: DNS-LEAK-CONTRACT.md section 4.
                   with the same `nft -j list table`. Before it loads anything
                   the child proves it is NOT in this process's network
                   namespace and that the scratch ruleset is empty; otherwise
-                  nothing is loaded (reason reference_not_isolated). There is
+                  nothing is loaded (reason reference_not_isolated). A load
+                  that does not return in time is killed with its whole
+                  process group, so no nft is left behind in the scratch
+                  namespace. There is
                   no text-to-JSON translator here and the reference is never
                   derived from the live table or a recorded digest.
 
@@ -52,6 +55,7 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -203,12 +207,28 @@ def tool(name):
     return path
 
 
+def run_group(argv, data):
+    """subprocess.run(argv, input=data, capture_output=True, timeout=TIMEOUT),
+    except that the child leads its own session and a timeout kills its whole
+    process group. Killing the shell alone leaves the nft it was waiting for
+    running in the scratch netns. The group is killed before the child is
+    reaped, so the group id is still the child's own."""
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True) as p:
+        try:
+            out, err = p.communicate(data, timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            raise
+    return subprocess.CompletedProcess(argv, p.returncode, out, err)
+
+
 def reference(nft, table, text):
     """the rendered text as nft and the kernel hold it, from an EMPTY scratch
     netns that is proven not to be this process's own before anything loads"""
     try:
-        r = subprocess.run([tool("unshare"), "--net", "/bin/sh", "-c", LOAD_AND_LIST, nft, "inet", table,
-                            os.readlink("/proc/self/ns/net")], input=text.encode(), capture_output=True, timeout=TIMEOUT)
+        r = run_group([tool("unshare"), "--net", "/bin/sh", "-c", LOAD_AND_LIST, nft, "inet", table,
+                       os.readlink("/proc/self/ns/net")], text.encode())
     except subprocess.TimeoutExpired:
         raise Fail("timeout:reference")
     if r.returncode == NOT_ISOLATED:

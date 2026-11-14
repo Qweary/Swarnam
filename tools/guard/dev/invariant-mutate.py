@@ -42,7 +42,9 @@ the checker), and the shipped checker must meet every one (FIDELITY, rc 3).
          unshare that fails, one that does not unshare (the live table must
          be untouched), a scratch netns that is not empty, an nft that prints
          the right listing and exits 1 on either side, an nft that hangs on
-         either side, a reference nft refuses, a changed state file, and the
+         either side (and one that never returns: nothing of the reference
+         load may outlive the timeout), a reference nft refuses, a changed
+         state file, and the
          window predicate FLIPPING between the render and the end of the live
          read, by count and at the moment the live read or the reference load
          runs (a stub swwindow beside a copy of sw-ns.py; the checker has no
@@ -70,10 +72,24 @@ entry fails the run. Anything else that survives is SURVIVED and fails it.
 a mutant only they kill must then be reported SURVIVED). A run with any case
 dropped is never green: `dropped=<n>` and rc 1 whatever else it reads.
 
-  INVARIANT-MUTATE verdict=PASS|FAIL generated=<n> killed=<n> verdict_killed=<n> reading_only=<n> survived=<n> equivalent=<n> stale_equiv=<n> ast=<killed>/<n> hand=<killed>/<n> stale_hand=<n> must_verdict=<n>/<n> cases=<n> json=<n> pair=<n> live=<n> cli=<n> landed=<n>/<n> fidelity=ok|bad dropped=<n> checker_sha=ok|CHANGED rc=<n>
+PROCESSES. A mutant may make the checker spin for good (three do: the DIFF
+loop's `n += 1` deleted, turned into `n = 1`, or into `n += 0`); a case that
+times out counts as a changed exit status, so such a mutant is verdict-killed
+and its MUT line in the log says `(timeout)`. Every child this gate starts
+leads its own session, and its whole process group is killed when the call
+ends, however it ends (before the child is reaped, so the group id is still
+its own); a case's teardown also kills whatever left that group (the checker
+runs its reference load in a session of its own). That is the cure; the check is separate and does not trust it: at
+the end of the run every live process that carries this run's token in its
+environment, or a path this run created in its arguments or as its working
+directory, is counted, named on a LEAKED line and killed. `leaked=<n>` is in
+the verdict line and anything but 0 fails the run. A gate killed with SIGKILL
+cannot do any of this (SIGTERM is handled).
+
+  INVARIANT-MUTATE verdict=PASS|FAIL generated=<n> killed=<n> verdict_killed=<n> reading_only=<n> survived=<n> equivalent=<n> stale_equiv=<n> ast=<killed>/<n> hand=<killed>/<n> stale_hand=<n> must_verdict=<n>/<n> cases=<n> json=<n> pair=<n> live=<n> cli=<n> landed=<n>/<n> fidelity=ok|bad dropped=<n> leaked=<n> checker_sha=ok|CHANGED rc=<n>
 rc 0 only with survived=0, stale_equiv=0, stale_hand=0, every MUST_VERDICT
-entry verdict-killed, fidelity=ok, every live case landed, nothing dropped
-and the shipped checker's bytes unchanged.
+entry verdict-killed, fidelity=ok, every live case landed, nothing dropped,
+nothing leaked and the shipped checker's bytes unchanged.
 """
 import argparse
 import ast
@@ -84,9 +100,11 @@ import multiprocessing
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GUARD = os.path.dirname(HERE)
@@ -314,6 +332,14 @@ CLI = [
     ("reference_nft_hangs", 'mkrun "$TPLO"; fence; mkbin unshare; '
      """wrap 'if [ "$SIDE" = scratch ] && [ "$1" = -f ]; then exec sleep 13; fi'; PATH="$W/bin" chk "$RUN/state.json" """,
      V % ("FAIL", "timeout:reference", "open", "read", 0, 0), 1),
+    # a reference nft that never returns: the timeout takes the whole scratch
+    # process group, not only the shell that was waiting for that nft
+    ("reference_nft_hangs_group_killed", 'mkrun "$TPLO"; fence; mkbin unshare; '
+     """wrap 'if [ "$SIDE" = scratch ] && [ "$1" = -f ]; then echo $$ > "$RUN/hung.pid"; exec sleep 100000; fi'; """
+     'PATH="$W/bin" chk "$RUN/state.json"; p=$(cat "$RUN/hung.pid"); i=0; '
+     'while kill -0 "$p" 2>/dev/null && [ $i -lt 30 ]; do sleep 0.1; i=$((i+1)); done; '
+     'kill -0 "$p" 2>/dev/null && echo hung_nft=alive || echo hung_nft=gone',
+     V % ("FAIL", "timeout:reference", "open", "read", 0, 0), 1, [], ["hung_nft=gone"]),
     # the window predicate, stubbed beside a COPY of sw-ns.py: the word in
     # <run>/flip.now when that file exists, else one word of flip.seq per
     # evaluation (the last one repeating)
@@ -960,16 +986,126 @@ def generate(src):
 
 
 # --------------------------- running ---------------------------------------
+TOKEN = "SW_INVMUT_RUN"                      # in the environment of everything a run starts
+MADE = ("m/", "ship/", "base/", "corp/", "c.", "tpl-")   # what a run creates under its work directory
+
+
+def run_group(argv, env, timeout, work):
+    """like subprocess.run(capture_output=True, text=True, timeout=...), but
+    the child leads its OWN session and the whole process group is killed when
+    the call ends, however it ends. subprocess.run kills only the child on a
+    timeout: a checker mutant spinning under a case's shell was left running
+    for good. The group is killed BEFORE the child is reaped (the wait below
+    does not reap), so the group id cannot have passed to another process.
+    Output goes to files: no pipe a survivor could hold open.
+    -> (stdout, rc); None on a timeout"""
+    with tempfile.TemporaryFile(dir=work) as out:
+        p = subprocess.Popen(argv, env=env, stdout=out, stderr=subprocess.DEVNULL, start_new_session=True)
+        exited = False
+        try:
+            end = time.monotonic() + timeout
+            while True:
+                if os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                    exited = True
+                    break
+                if time.monotonic() >= end:
+                    break
+                time.sleep(0.005)
+        finally:
+            os.killpg(p.pid, signal.SIGKILL)     # alive or a zombie, never reaped yet: the group is its own
+            p.wait()
+        if not exited:
+            return None
+        out.seek(0)
+        return out.read().decode(errors="replace"), p.returncode
+
+
+def survivors(token, work):
+    """[(pid, argv text)] of every live process this run started: the run
+    token in the environment it was started with, or a path this run created
+    in its arguments or as its working directory. Read from /proc, with no
+    reference to the process groups run_group kills. This process and its
+    ancestors are never counted; a zombie has neither and is not alive."""
+    tok = ("%s=%s" % (TOKEN, token)).encode()
+    made = [os.path.join(work, d).encode() for d in MADE]
+    skip, pid = set(), os.getpid()
+    while pid > 1:
+        skip.add(pid)
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    found = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit() or int(d) in skip:
+            continue
+        try:
+            with open("/proc/%s/cmdline" % d, "rb") as f:
+                cmd = f.read()
+        except OSError:
+            continue
+        if not cmd:
+            continue                             # a zombie or a kernel thread
+        env = cwd = b""
+        try:
+            with open("/proc/%s/environ" % d, "rb") as f:
+                env = f.read()
+        except OSError:
+            pass
+        try:
+            cwd = os.readlink("/proc/%s/cwd" % d).encode() + b"/"
+        except OSError:
+            pass
+        if tok in env.split(b"\0") or any(m in cmd or m in cwd for m in made):
+            found.append((int(d), cmd.replace(b"\0", b" ").decode(errors="replace").strip()[:200]))
+    return sorted(found)
+
+
+def leak_check(token, work, say):
+    """the number of survivors once every child has had time to die (a group
+    kill is not instant); each is named and then killed, so a run that fails
+    on a leak does not also leave the leak behind"""
+    end = time.monotonic() + 3
+    while True:
+        left = survivors(token, work)
+        if not left or time.monotonic() >= end:
+            break
+        time.sleep(0.1)
+    for pid, cmd in left:
+        say("LEAKED pid=%d %s" % (pid, cmd))
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return len(left)
+
+
+def reap_case(w):
+    """kill what a case left OUTSIDE its process group. The checker starts its
+    reference load in a session of its own, so a mutant that no longer kills
+    that group on a timeout leaves it beyond run_group's reach; every process
+    of a case carries the case's own W=<directory> in its environment."""
+    mark = b"W=" + w.encode()
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                with open("/proc/%s/environ" % d, "rb") as f:
+                    if mark in f.read().split(b"\0"):
+                        os.kill(int(d), signal.SIGKILL)
+            except OSError:
+                pass
+
+
 def sh_case(script, env, timeout=120):
     """one shell case in its OWN network namespace: (stdout, rc)"""
     w = tempfile.mkdtemp(prefix="c.", dir=env["WORK"])
     try:
-        r = subprocess.run(["unshare", "--net", "--", "/bin/sh", "-c", PRELUDE + script],
-                           env=dict(os.environ, W=w, **env), capture_output=True, text=True, timeout=timeout)
-        return r.stdout, r.returncode
-    except subprocess.TimeoutExpired:
-        return "TIMEOUT", 124
+        r = run_group(["unshare", "--net", "--", "/bin/sh", "-c", PRELUDE + script],
+                      dict(os.environ, W=w, **env), timeout, env["WORK"])
+        return ("TIMEOUT", 124) if r is None else r
     finally:
+        reap_case(w)
         shutil.rmtree(w, ignore_errors=True)
 
 
@@ -996,11 +1132,11 @@ def envfor(ctx, root):
 def inproc(checker, ctx, pins=None):
     """every json/pair/live reading of `judge`; with `pins`, {"r": the first
     case whose reading differs, "v": the first whose VERDICT differs}"""
+    r = run_group([sys.executable, "-I", "-c", RUNNER, checker, ctx["jcases"]] + ([pins] if pins else []),
+                  dict(os.environ), 900, ctx["work"])
     try:
-        r = subprocess.run([sys.executable, "-I", "-c", RUNNER, checker, ctx["jcases"]] + ([pins] if pins else []),
-                           capture_output=True, text=True, timeout=900)
-        return json.loads(r.stdout) if r.returncode == 0 else None
-    except (subprocess.TimeoutExpired, ValueError):
+        return json.loads(r[0]) if r is not None and r[1] == 0 else None
+    except ValueError:
         return None
 
 
@@ -1042,7 +1178,7 @@ def run_mutant(m):
         for name, script in shell_cases(ctx):
             got = sh_case(script, env)
             if vsig(got) != vsig(ctx["spins"][name]):
-                return m["id"], "verdict", "cli", name
+                return m["id"], "verdict", "cli", name + (" (timeout)" if got == ("TIMEOUT", 124) else "")
             if reading is None and got != ctx["spins"][name]:
                 reading = name
         if reading is not None:
@@ -1119,6 +1255,32 @@ def main():
     work = a.out or tempfile.mkdtemp(prefix="invmut.")
     os.makedirs(work, exist_ok=True)
     work = os.path.abspath(work)
+    token = os.urandom(8).hex()
+    os.environ[TOKEN] = token                    # inherited by every child; the leak check reads it back
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # so a terminated run still unwinds (workers too)
+    for pid, cmd in survivors(token, work):      # left by an earlier run on this --out: not this run's leak
+        print("STALE pid=%d %s (from an earlier run on this directory; killed)" % (pid, cmd))
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        return gate(a, src, sha0, base, muts, stale_hand, work, token)
+    finally:
+        for p in POOLS:
+            p.terminate()
+            p.join()
+        for pid, _ in survivors(token, work):    # an aborted run leaves nothing behind either
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+POOLS = []
+
+
+def gate(a, src, sha0, base, muts, stale_hand, work, token):
     for d in ("m", "corp", "ship", "base"):
         shutil.rmtree(os.path.join(work, d), ignore_errors=True)
     os.makedirs(os.path.join(work, "corp"))
@@ -1153,6 +1315,7 @@ def main():
     bad = []                                     # every way the shipped checker misses a declared expectation
     CTX.update(ctx)
     pool = multiprocessing.get_context("fork").Pool(a.jobs)
+    POOLS.append(pool)
 
     # ---- live: real changes, captured; they must land, and read as declared
     lres = pool.map(build_live, LIVE)
@@ -1203,7 +1366,7 @@ def main():
     ctx["jnames"] = [c[0] for c in jc]
     ctx["jpins"] = inproc(os.path.join(ctx["ship"], "dev", "dns-invariant.py"), ctx)
     if ctx["jpins"] is None:
-        print("INVARIANT-MUTATE verdict=FAIL reason=shipped_checker_runner_died rc=3")
+        print("INVARIANT-MUTATE verdict=FAIL reason=shipped_checker_runner_died leaked=%d rc=3" % leak_check(token, work, print))
         return 3
     ctx["jpinfile"] = os.path.join(work, "jpins.json")
     with open(ctx["jpinfile"], "w") as f:
@@ -1251,18 +1414,21 @@ def main():
         sum(n.startswith("live.") for n in ctx["jnames"]), len(sc),
         len(LIVE) - len(not_landed), len(LIVE), "bad" if bad else "ok", len(set(dropped)))
     if bad or not_landed:
-        say("INVARIANT-MUTATE verdict=FAIL reason=cases_not_trusted %s rc=3" % counts)
+        say("INVARIANT-MUTATE verdict=FAIL reason=cases_not_trusted %s leaked=%d rc=3" % (counts, leak_check(token, work, say)))
         return 3
 
     # ---- mutants
     if a.only:
         muts = [m for m in muts if m["id"] in a.only.split(",")]
     pool.close()
+    pool.join()
     CTX.update(ctx)                              # the pins, inherited by the workers forked next
     res = {}
     with multiprocessing.get_context("fork").Pool(a.jobs) as mp:
+        POOLS.append(mp)
         for r in mp.imap_unordered(run_mutant, muts, chunksize=1):
             res[r[0]] = r
+    mp.join()
     used, n = set(), {"verdict": 0, "reading": 0, "survived": 0, "equivalent": 0}
     cls = {"ast": [0, 0], "hand": [0, 0]}
     by, must = {}, {k: None for k in MUST_VERDICT}
@@ -1297,13 +1463,15 @@ def main():
         say("MUST-VERDICT %s %s:%s  %s  ->  %s" % ({"verdict": "ok", None: "STALE"}.get(st, "NOT-VERDICT-KILLED(%s)" % st), k[0], k[1], k[2], k[3]))
     must_ok = sum(st == "verdict" for st in must.values())
     sha_ok = sha(CHECKER) == sha0
-    ok = not n["survived"] and not stale and not stale_hand and not dropped and sha_ok and not a.only and must_ok == len(must)
+    leaked = leak_check(token, work, say)        # every case and every mutant is over: nothing may be running
+    ok = (not n["survived"] and not stale and not stale_hand and not dropped and sha_ok and not a.only
+          and must_ok == len(must) and not leaked)
     say("KILLED-BY " + " ".join("%s=%d" % kv for kv in sorted(by.items())))
     say("INVARIANT-MUTATE verdict=%s generated=%d killed=%d verdict_killed=%d reading_only=%d survived=%d equivalent=%d "
-        "stale_equiv=%d ast=%d/%d hand=%d/%d stale_hand=%d must_verdict=%d/%d %s checker_sha=%s rc=%d" % (
+        "stale_equiv=%d ast=%d/%d hand=%d/%d stale_hand=%d must_verdict=%d/%d %s leaked=%d checker_sha=%s rc=%d" % (
             "PASS" if ok else "FAIL", len(muts), n["verdict"] + n["reading"], n["verdict"], n["reading"], n["survived"],
             n["equivalent"], len(stale), cls["ast"][0], cls["ast"][1], cls["hand"][0], cls["hand"][1], len(stale_hand),
-            must_ok, len(must), counts, "ok" if sha_ok else "CHANGED", 0 if ok else 1))
+            must_ok, len(must), counts, leaked, "ok" if sha_ok else "CHANGED", 0 if ok else 1))
     return 0 if ok else 1
 
 
