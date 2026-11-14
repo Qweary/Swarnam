@@ -1501,7 +1501,10 @@ arm reach_egress.open_unrouted_dropped "DROPPED DROPPED 192.0.2.53 203.0.113.1 /
 arm reach_egress.open_tunnel_down_dropped "DROPPED DROPPED DROPPED 203.0.113.1 / INTERNET" "$(tundown)"
 arm reach_egress.open_tunnel_path_kept "$OPEN3" "$(reach)"
 gored 's/oifname != "sw-rq0" //'
-arm reach_egress.gored_term_removed 0 "$(nft list chain inet swarnam_dns out | grep -c 'oifname != "sw-rq0"')"
+# Geiger N-2: the unpinned rule must be PRESENT too, so a reload that failed
+# after `nft delete table` (no table: both counts 0) reads MISMATCH, never
+# "term removed" (the gored wants are the unfenced readings).
+arm reach_egress.gored_term_removed "0 1" "$(nft list chain inet swarnam_dns out | grep -c 'oifname != "sw-rq0"') $(nft list chain inet swarnam_dns out | grep -c 'meta skuid 2302 ip daddr @exec_comp_dns4 ')"
 arm reach_egress.gored_unrouted_reads_internet "$B1LEAK_UNR" "$(unrouted)"
 arm reach_egress.gored_tunnel_down_reads_internet "$B1LEAK_DOWN" "$(tundown)"
 # (h) s4e7 E1 (Shielding R1): a fenced uid picks its own egress interface
