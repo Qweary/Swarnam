@@ -299,11 +299,22 @@ NFT
 # sw_guard holds allow4 and infra4_swexec; inet swarnam_dns holds exec's
 # DNS competition-resolver set exec_comp_dns4 (s4e4 FBA-10, as sw-ns loads
 # it). Anything else is a FL-1 mismatch.
-# a request whose shell daemonizes a setsid grandchild that keeps a heartbeat
+# a request whose shell daemonizes a setsid grandchild that keeps a heartbeat.
+# Each tick is written to FILE.t and renamed over FILE, so a reader never sees
+# the file truncated-but-unwritten (a bare `>` opens a gap that read as stopped).
 spawn_req() { # cgroup marker
-  in_cg "$1" setsid bash -c "( setsid bash -c 'while :; do date +%s%N > $2; sleep 0.1; done' & ) ; sleep 1000" >/dev/null 2>&1 &
+  in_cg "$1" setsid bash -c "( setsid bash -c 'while :; do date +%s%N > $2.t && mv -f $2.t $2; sleep 0.1; done' & ) ; sleep 1000" >/dev/null 2>&1 &
 }
-alive_hb() { local a b; a=$(cat "$1" 2>/dev/null); sleep 0.5; b=$(cat "$1" 2>/dev/null); [ -n "$a" ] && [ "$a" != "$b" ] && echo 1 || echo 0; }
+# rd_hb FILE: the heartbeat value; an empty read of a file that exists is read
+# again (5 tries, 50 ms apart); a missing file reads empty at once
+rd_hb() { local v i; for i in 1 2 3 4 5; do v=$(cat "$1" 2>/dev/null)
+  { [ -n "$v" ] || [ ! -e "$1" ]; } && break; sleep 0.05; done; echo "$v"; }
+# alive 1 only when BOTH reads hold a value and it changed; empty either side is 0
+alive_hb() { local a b; a=$(rd_hb "$1"); sleep 0.5; b=$(rd_hb "$1"); [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ] && echo 1 || echo 0; }
+# wait_hb FILE...: fixture setup, bounded (5 s): every heartbeat has written
+# once. It judges nothing; the arms that follow still read liveness.
+wait_hb() { local i f n; for i in $(seq 50); do n=0; for f; do [ -s "$f" ] && n=$((n+1)); done
+  [ "$n" -eq $# ] && return 0; sleep 0.1; done; return 1; }
 nelem() { nft -j list set "$1" "$2" "$3" 2>/dev/null | python3 -c 'import json,sys
 d=json.load(sys.stdin)["nftables"]; print(sum(len(x["set"].get("elem",[])) for x in d if "set" in x))'; }
 linkup() { ip -j link show dev "$1" | python3 -c 'import json,sys; print(int("UP" in json.load(sys.stdin)[0]["flags"]))'; }
@@ -311,7 +322,7 @@ GO=(--prefix "$PX" --no-systemd --runner-cgroup "${CGP#/}/req")
 
 setup_net
 spawn_req "$CG/req/rA" "$T/hbA"; spawn_req "$CG/req/rB" "$T/hbB"; spawn_req "$CG/other" "$T/hbO"
-sleep 0.8
+wait_hb "$T/hbA" "$T/hbB" "$T/hbO"
 arm close.fixture_grandchildren_alive "1 1 1" "$(alive_hb "$T/hbA") $(alive_hb "$T/hbB") $(alive_hb "$T/hbO")"
 # FM1: nothing the close could read is there: no site.yaml, no profile, no gen
 arm close.inputs_absent "0 0 0" "$(ls "$PX/etc/swarnam/site.yaml" 2>/dev/null | wc -l) $(ls "$PX/run/swarnam/gen" 2>/dev/null | wc -l) $(ls "$PX/run/swarnam/gen/profile.yaml" 2>/dev/null | wc -l)"
@@ -445,7 +456,9 @@ arm close_narrow.leftover_seen "1 FAIL 2 1" "$rc $(tok "$out" verdict) $(tok "$o
 arm close_narrow.doubt_downs_exec "coarse 0" "$(tok "$out" close) $(linkup sw-ex0)"
 # FM3 failing arm: a build that kills only ONE request's cgroup, not the slice
 setup_net
-spawn_req "$CG/req/rA" "$T/hbA"; spawn_req "$CG/req/rB" "$T/hbB"; sleep 0.8
+# the earlier writers are dead; their files are removed so the wait sees the new ones
+rm -f "$T/hbA" "$T/hbB"
+spawn_req "$CG/req/rA" "$T/hbA"; spawn_req "$CG/req/rB" "$T/hbB"; wait_hb "$T/hbA" "$T/hbB"
 sed 's#req = os.path.join("/sys/fs/cgroup", c.a.runner_cgroup.lstrip("/"))#req = os.path.join("/sys/fs/cgroup", c.a.runner_cgroup.lstrip("/"), "rA")#' "$G/sw-guard" > "$G/sw-guard.onereq"
 arm close_onereq.mutation_applied 1 "$(grep -c '"rA")$' "$G/sw-guard.onereq")"
 python3 -I "$G/sw-guard.onereq" window-close "${GO[@]}" --by timer >/dev/null

@@ -35,7 +35,13 @@ cnt0() { local o="$1" d="$2"; shift 2
   if [ "$(grep -c -- "$d" <<<"$o")" -ge 1 ]; then grep -c "$@" <<<"$o"; else echo incomplete; fi; }
 
 W=$(mktemp -d "$HOME/.sw-c9-smoke.XXXXXX"); chmod 700 "$W"
-trap 'chmod -R u+w "$W" 2>/dev/null; rm -rf "$W"' EXIT
+# the escape block's background processes (agent-holder, socat) as "pid
+# starttime" lines, written by esc-inner.sh. Killed by pid at exit, and only
+# while /proc still shows that start time (a reused pid is never killed).
+reap_bg() { local p s x; [ -f "$W/esc.pids" ] || return 0
+  while read -r p s; do x=$(cat "/proc/$p/stat" 2>/dev/null) || continue; x=${x##*) }; set -- $x
+    [ "${20}" = "$s" ] && kill "$p" 2>/dev/null; done < "$W/esc.pids"; return 0; }
+trap 'reap_bg; chmod -R u+w "$W" 2>/dev/null; rm -rf "$W"' EXIT
 build_repo() { # DIR: a fresh git repo holding only the named install-set files
   local R="$1" f
   mkdir -p "$R/tools/guard/units"
@@ -358,20 +364,30 @@ print("cwd_is_home=%d climb=%s planted_abs=%s planted_climbed=%s runner=%s marke
 C9PAY
 cat > "$W/esc-inner.sh" <<'C9ESC'
 #!/usr/bin/env bash
-# harness root inside unshare --user --mount --net. $1 sw-launch, $2 sw-ns.py, $3 payload
+# harness root inside unshare --user --mount --net. $1 sw-launch, $2 sw-ns.py, $3 payload,
+# $4 the file the outer script reaps from
 set -u
-L=$1; G=$2; PAY=$3; AGU=2100
+L=$1; G=$2; PAY=$3; PIDF=$4; AGU=2100
+# every background process started here is recorded (pid + /proc start time),
+# here and in $PIDF, and killed by pid when this script or the outer one exits
+BGP=()
+st() { local s; s=$(cat "/proc/$1/stat" 2>/dev/null) || return 0; s=${s##*) }; set -- $s; echo "${20}"; }
+track() { local s; s=$(st "$1"); BGP+=("$1:$s"); echo "$1 $s" >> "$PIDF"; }
+trap 'for x in "${BGP[@]}"; do [ "$(st "${x%%:*}")" = "${x#*:}" ] && kill "${x%%:*}" 2>/dev/null; done' EXIT
 mount -t tmpfs c9run /run || { echo "ESC verdict=FAIL reason=no_tmpfs"; exit 3; }
 touch /run/HOSTMARKER
 socat UNIX-LISTEN:/run/planted.sock,mode=666,fork SYSTEM:"echo hit" >/dev/null 2>&1 &
+track $!
 # the prefix tree IS the paths sw-launch names, so the view binds exactly them
 PX=/run/c9px; HOME_D=$PX/var/lib/swarnam/agent; RN=$PX/run/swarnam/rn
 mkdir -p "$HOME_D" "$RN" "$PX/run/swarnam/ns/agent" "$PX/etc/swarnam"
 socat UNIX-LISTEN:"$RN/runner.sock",mode=666,fork SYSTEM:"echo hit" >/dev/null 2>&1 &
+track $!
 chown $AGU:$AGU "$HOME_D"
 cp "$PAY" "$HOME_D/payload.py"; chmod 644 "$HOME_D/payload.py"
 python3 -I "$G" agent-holder --state "$PX/run/swarnam/agent-holder.json" --home "$HOME_D" \
   --runner-dir "$RN" >/dev/null 2>&1 &
+track $!
 for i in $(seq 50); do [ -s "$PX/run/swarnam/agent-holder.json" ] && break; sleep 0.1; done
 AP=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["agent_pid"])' \
      "$PX/run/swarnam/agent-holder.json" 2>/dev/null) || { echo "ESC verdict=FAIL reason=no_holder"; exit 3; }
@@ -406,7 +422,7 @@ if [ -z "$su_r" ] || [ -z "$sg_r" ]; then
 else
   E=$(unshare --user --map-users="0:$(id -u):1" --map-users="1:${su_r%%:*}:${su_r##*:}" \
         --map-groups="0:$(id -g):1" --map-groups="1:${sg_r%%:*}:${sg_r##*:}" --mount --net --fork \
-        "$W/esc-inner.sh" "$SRC/sw-launch" "$SRC/sw-ns.py" "$W/esc-payload.py" 2>&1)
+        "$W/esc-inner.sh" "$SRC/sw-launch" "$SRC/sw-ns.py" "$W/esc-payload.py" "$W/esc.pids" 2>&1)
   echo "$E" | sed 's/^/  /'
   esc() { grep "^ESC $1 mode=$2 " <<<"$E" | sed 's/.*:: //'; }
   f() { grep -o "$2=[^ ]*" <<<"$1" | head -1 | cut -d= -f2; }
