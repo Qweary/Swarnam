@@ -13,7 +13,9 @@ What it is. A SOCKS5 server that exec's tools reach (proxychains, curl
 connection of its own: every admitted request becomes ONE frame (SWT1) on a
 fresh connection to the jumpbox helper, reached through the operator's ssh
 Unix-socket local forward at the code-constant path FWD_SOCK. The helper
-resolves, checks, connects and only then replies (SWR1); the front maps that
+resolves, applies its own admission check to every candidate BEFORE any
+connect (HELPER OBLIGATIONS H1, below), connects and only then replies
+(SWR1); the front maps that
 reply to a SOCKS5 code and, on success, relays bytes.
 
 SOCKS5 CONNECT only (RFC 1928, method 0x00 "no auth"). No SOCKS4/4a (cut,
@@ -67,7 +69,13 @@ Scope reload (Pentest B2, front half): the scope file is polled every
 `poll_s`; on any change layer 1 is re-applied to every open relay and to every
 request waiting on the helper, and each failing one is closed, reason
 scope_changed. An invalid or unsafe scope file is NO scope: everything is
-refused and every relay closes.
+refused and every relay closes. ANY exception while reading or parsing
+scope.json (RecursionError from deep nesting, MemoryError, anything) makes
+the scope `invalid`, and any exception while reading the window token makes
+it MISSING (expired). Every timer-path function (window, scope poll,
+deadlines, status) runs under a guard that counts `tick_error_<name>` and
+fails closed (scope -> `error`, window -> expired), so no timer path can
+kill the front (Pentest F1 = Shielding FL3).
 
 Tier B (s4e3 W3, as the runner and the sink do it): swwindow.Timers on the
 process's own selector plus a 1 s tick. While the window is expired every
@@ -76,11 +84,31 @@ config key, environment variable or flag that disables Tier B (Shielding B7):
 the config is key-closed and this file reads no environment. A test that needs
 Tier B off mutates its own scratch copy of this file.
 
-Status (Pentest F8): `status` (JSON, rewritten atomically about once a second
-while anything changed) carries the window and scope state, counters, and a
-bounded ring (RING_MAX) of recent `{t, dst, code, reason}` refusals and
-closes: through proxychains every refusal looks like a closed port, and this
-ring is the agent's only way to tell them apart.
+Status (Pentest F8, SB1, SB2): `status` is JSON, rewritten atomically every
+STATUS_S (0.5 s) WHETHER OR NOT ANYTHING CHANGED. It is a LIVENESS signal:
+  pid      this process (in the writer's pid namespace)
+  beat     an integer that rises by one on every write, from 1
+  t        wall time of the write, epoch seconds (float); `updated` is the
+           same instant as UTC text
+  state    "listening" while serving, "stopped" on a clean exit
+CONSUMER CONTRACT (verify, the watchdog, the agent's status reader): the
+front is `front=down` when the file is missing or unparseable, when
+now - t > 3 s (or, for a consumer that will not compare clocks, when `beat`
+has not risen across two reads >= 3 s apart), when `pid` is not a live
+process (absent, or a zombie), or when `state` is not "listening". Anything
+else is `front=up`. A hung front (SIGSTOP, a blocked syscall) and a dead one
+both read down within 3 s of their last write.
+The status also carries the window and scope state and counters, and the
+GUARD-REFUSAL RING: a bounded ring (RING_MAX) of recent `{t, dst, code,
+reason}` entries for the refusals and closes this guard made: window, scope,
+local, no_scope, scope_changed, impostor, no_tunnel, every helper_* and
+helper-side refusal (scope_denied, busy), malformed, method, command, atype.
+TARGET OUTCOMES (the target said no: refused, unreachable, timeout,
+no_address) never enter that ring; they are counted only, under
+`targets` and `counts`. So a scan's closed ports cannot evict a scope
+refusal: through proxychains every refusal looks like a closed port, and
+this ring is the agent's only way to tell them apart. A name in `dst` is
+kept whole (at most 253 characters; Pentest F2).
 
 Config (one JSON file, root-written, root-owned, not group/world-writable,
 key-closed; anything else and the front refuses to start):
@@ -134,8 +162,8 @@ SWT1, front -> helper, sent once, immediately after connect:
   else is malformed and the connection is closed without a reply. Control
   verbs never appear on a data connection.
 
-SWR1, helper -> front, sent once, after the helper has resolved, checked and
-connected (or failed to):
+SWR1, helper -> front, sent once, after the helper has resolved, checked
+every candidate under H1 and connected (or failed to):
   off size field
    0   4   magic     b"SWR1"
    4   4   seq       u32, equal to the request's seq
@@ -171,7 +199,49 @@ reason  name
   6     rate            (resolver pool or rate cap)
   7     resolve         (resolver error other than no record)
   8     scope_changed   (reserved: relay closes, never in an SWR1)
-  other values are carried as "r<n>".
+  other values are shown as "r<n>" in a ring entry and are COUNTED under one
+  key, "<status>/r_other" (Pentest F3), so a helper cannot grow the counts.
+
+HELPER OBLIGATIONS (NORMATIVE; Pentest SB3 = Shielding FL1). sw-tcp-helper.py
+is built to these, and its smoke arms each of them. "Must" is binding.
+ H1 Predicate (FL1 a). The helper's admission predicate is EXACTLY the
+    front's admitted(a, p) above: the same code-constant FLOOR (0/8, 127/8,
+    169.254/16, 224/4, 240/4; a constant in the helper's own code, never read
+    from scope, config or the network), the same allow/deny/infra_tcp
+    semantics, PLUS a jumpbox-local check (Pentest F2): an address assigned
+    to any of the jumpbox's own interfaces is refused, reason local. It must
+    be applied to every atype-1 request and to EVERY candidate a name
+    resolves to, and it must be applied BEFORE ANY connect(): the helper
+    never sends so much as a SYN to an address that fails it. A name with no
+    admitted candidate gets status 4 scope_denied (reason scope, or local
+    when every candidate failed the local check) and the helper connects to
+    nothing. The helper connects only to an admitted candidate and reports,
+    in `resolved`, the one it connected to.
+ H2 The front's re-check is defence in depth ONLY (FL1 b). The front
+    re-applies layer 1 to the reported `resolved` address, but it cannot see
+    the jumpbox leg. It catches a BUGGY helper (one that reports what it
+    connected to, where that fails the front's predicate); it does NOT
+    contain a LYING helper: one that connects off-scope and reports an
+    in-scope address is invisible to the front (Shielding probe D). H1 in the
+    helper is the control; a front PASS says nothing about the helper.
+ H3 Numeric-looking names, reserved atypes (FL1 c). This front sends every
+    string ITS inet_aton reads as IPv4 as atype 1. The helper must still
+    treat an atype-3 name that the HELPER'S OWN libc parses as numeric
+    (inet_aton, or getaddrinfo with AI_NUMERICHOST) as that address: H1 is
+    applied to the parsed address, and the name is never handed to a
+    resolver that could read it differently. atype 0xF0 is MALFORMED (closed,
+    no reply) until the PROBE frame (F9) is specified and built; every atype
+    other than 1 and 3 is malformed likewise.
+ H4 Closes and deadlines (FL1 d). The helper must read the whole SWT1 within
+    a 5 s frame deadline from accept, else close without a reply. It must
+    FULLY close the data connection and its target leg on window expiry, on
+    a scope change whose new scope fails the connected (address, port) under
+    H1, and when its own window or scope knowledge goes stale. No SWR1 ever
+    follows the first: a close is the only later signal.
+ H5 Versioning (FL1 e). The magic IS the version. SWT1 and SWR1 never change
+    shape; any new field (a scope generation, a nonce, a MAC) means a new
+    magic (SWT2/SWR2), and a frame with an unknown magic is malformed on
+    either side: closed, never parsed by guesswork.
 
 Value-free: no addresses, hostnames or tokens.
 """
@@ -207,6 +277,9 @@ BUF = 16384                  # per direction, per relay
 DRAIN_S = 2.0                # after a failure reply: discard, then close
 DRAIN_MAX = 65536
 RING_MAX = 32
+STATUS_S = 0.5               # status heartbeat period (written even when idle)
+# The target said no: counted only, never in the guard-refusal ring (SB1).
+TARGET_OUTCOMES = frozenset(("refused", "unreachable", "timeout", "no_address"))
 CFG_MAX = 65536
 SCOPE_MAX = 1 << 20
 SCOPE_ENTRIES_MAX = 65536
@@ -315,6 +388,8 @@ def load_config(path):
     except (OSError, ValueError, UnicodeDecodeError) as e:
         raise ConfigError("unreadable:%s" % (e.args[0] if isinstance(e, ValueError) and e.args
                                             else type(e).__name__))
+    except Exception as e:                     # RecursionError, MemoryError: refuse to start
+        raise ConfigError("unreadable:%s" % type(e).__name__)
     if not isinstance(d, dict):
         raise ConfigError("not_an_object")
     extra = set(d) - CFG_KEYS
@@ -460,8 +535,10 @@ class Front:
         self.conns = set()
         self.seq = 0
         self.stop = False
-        self.ring = collections.deque(maxlen=RING_MAX)
+        self.ring = collections.deque(maxlen=RING_MAX)      # guard refusals only (SB1)
         self.counts = collections.Counter()
+        self.targets = collections.Counter()                 # target outcomes: counts only
+        self.beat = 0
         self.paused = False
         self.timers = W.Timers()
         self.win_key, self.win_ev, self.win_next, self.win_expired = None, None, 0.0, True
@@ -490,8 +567,17 @@ class Front:
 
     # ── window (Tier B: timers + tick) ──
     def window_now(self):
-        tok = read_token_checked(self.cfg["window_token"])
-        ev = W.evaluate(tok, os.path.dirname(self.cfg["window_token"]), persist=False)
+        """(token, evaluation). ANY exception reading or evaluating the token
+        (RecursionError on deep nesting, MemoryError, anything) reads as
+        MISSING, i.e. expired (Pentest F1 = Shielding FL3)."""
+        run_dir = os.path.dirname(self.cfg["window_token"])
+        try:
+            tok = read_token_checked(self.cfg["window_token"])
+            ev = W.evaluate(tok, run_dir, persist=False)
+        except Exception:
+            self.counts["token_parse_error"] += 1
+            tok = None
+            ev = W.evaluate(None, run_dir, persist=False)
         return tok, ev
 
     def window_refresh(self, force=False):
@@ -558,6 +644,9 @@ class Front:
             unsafe = isinstance(e, ValueError) and e.args and e.args[0] in (
                 "not_root_owned", "writable_by_others", "not_regular")
             self.scope, self.scope_state = None, "unsafe" if unsafe else "invalid"
+        except Exception:                    # RecursionError, MemoryError, anything: no scope
+            self.counts["scope_parse_error"] += 1
+            self.scope, self.scope_state = None, "invalid"
         self.dirty = True
         if old is not None or self.scope is not None:
             self.counts["scope_reloads"] += 1
@@ -675,14 +764,20 @@ class Front:
         self.ring.append({"t": utc(), "dst": dst, "code": code, "reason": reason})
         self.dirty = True
 
-    def fail(self, c, code, reason, raw=None):
+    def fail(self, c, code, reason, raw=None, ckey=None):
         """Refuse: the reply (BND 0.0.0.0:0), then FIN, then discard whatever
         the client still sends (bounded) and close. Nothing the client sent
-        past its request is ever forwarded."""
+        past its request is ever forwarded. A guard refusal enters the ring; a
+        target outcome (TARGET_OUTCOMES) is counted only (SB1). `ckey` is the
+        count key when it differs from the ring's reason (F3)."""
         if c.closed:
             return
-        self.note(c.dst, "%02x" % code if raw is None else raw.hex(), reason)
-        self.counts["refused_" + reason] += 1
+        base = reason.split("/", 1)[0]
+        if base not in TARGET_OUTCOMES:
+            self.note(c.dst, "%02x" % code if raw is None else raw.hex(), reason)
+        else:
+            self.targets[base] += 1
+        self.counts["refused_" + (ckey or reason)] += 1
         if c.fwd is not None:
             if c.masks.get("f"):
                 self.sel.unregister(c.fwd)
@@ -792,7 +887,7 @@ class Front:
         kind = "v4"
         if rawname is not None:
             kind, val = name_check(rawname)
-            shown = rawname.decode("ascii", "replace")[:64] if kind != "bad" else "<bad-name>"
+            shown = rawname.decode("ascii", "replace") if kind != "bad" else "<bad-name>"   # whole (F2)
             if kind == "v4":
                 addr = val
                 c.dst = "%s(%s):%d" % (shown, addr, port)
@@ -887,8 +982,10 @@ class Front:
             return self.fail(c, 0x01, "helper_proto")
         rname = REASONS.get(reason, "r%d" % reason)
         if status != ST_OK:
-            return self.fail(c, STATUS_TO_SOCKS[status],
-                             STATUS_NAMES[status] + ("" if reason == 0 else "/" + rname))
+            sfx = "" if reason == 0 else "/" + rname
+            ksfx = "" if reason == 0 else "/" + REASONS.get(reason, "r_other")     # bounded keys (F3)
+            return self.fail(c, STATUS_TO_SOCKS[status], STATUS_NAMES[status] + sfx,
+                             ckey=STATUS_NAMES[status] + ksfx)
         if int(resolved) == 0 or (c.addr is not None and resolved != c.addr):
             self.counts["helper_proto"] += 1
             return self.fail(c, 0x01, "helper_proto")
@@ -898,7 +995,7 @@ class Front:
         if not self.admits(resolved, c.port):
             return self.fail(c, 0x02, "scope")
         if c.name is not None:
-            c.dst = "%s(%s):%d" % (c.name[:64], resolved, c.port)
+            c.dst = "%s(%s):%d" % (c.name, resolved, c.port)
         c.addr = resolved
         c.f2c = bytearray(socks_reply(0x00, resolved, c.port)) + rest
         c.st = RELAY
@@ -970,14 +1067,20 @@ class Front:
                 self.close(c, "drained")
 
     def status(self, force=False):
+        """The liveness heartbeat (SB2): written every STATUS_S whether or not
+        anything changed; the consumer contract is in the module docstring."""
         now = time.monotonic()
-        if not force and (not self.dirty or now < self.status_next):
+        if not force and now < self.status_next:
             return
-        self.status_next, self.dirty = now + 1.0, False
+        self.status_next, self.dirty = now + STATUS_S, False
+        self.beat += 1
         ev = self.win_ev or {}
+        wall = time.time()
         doc = {
             "v": 1, "writer": "sw-socks", "pid": os.getpid(), "build": self.build,
-            "updated": utc(), "state": "stopped" if self.stop else "listening",
+            "beat": self.beat, "t": round(wall, 3),
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wall)),
+            "state": "stopped" if self.stop else "listening",
             "listen": "%s:%d" % self.cfg["listen"],
             "window": {"state": W.state_of(ev) if ev else "MISSING",
                        "expired": bool(ev.get("expired", True)), "armed": self.timers.label()},
@@ -990,12 +1093,22 @@ class Front:
             "handshake_s": self.cfg["handshake_s"], "reply_s": self.cfg["reply_s"],
             "poll_s": self.cfg["poll_s"], "ring_max": RING_MAX,
             "counts": dict(sorted(self.counts.items())),
+            "targets": {k: self.targets.get(k, 0) for k in sorted(TARGET_OUTCOMES)},
             "ring": list(self.ring),
         }
         p = self.cfg["status"]
         tmp = os.path.join(os.path.dirname(p), ".%s.tmp" % os.path.basename(p))
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+            # Shielding FL2 = Pentest F6: never open what is already at the temp
+            # path (a FIFO there would block the whole loop). Unlink it, then
+            # create exclusively and non-blocking; if something we cannot
+            # unlink is there, O_EXCL fails and the write is counted unwritable.
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK
+                         | os.O_CLOEXEC, 0o644)
             try:
                 os.write(fd, (json.dumps(doc, sort_keys=True) + "\n").encode())
             finally:
@@ -1005,6 +1118,32 @@ class Front:
             self.counts["status_unwritable"] += 1
             if self.counts["status_unwritable"] == 1:
                 log("status unwritable: %s" % type(e).__name__)
+
+    # ── timer-path guard (Pentest F1 = Shielding FL3) ──
+    def tick(self, name, fn):
+        """Run one timer-path function; an exception never leaves the loop. It
+        is counted `tick_error_<name>` and FAILS CLOSED: a scope error drops
+        the scope (state `error`, every relay re-checked, so all close); a
+        window error reads as expired (every relay and pending request
+        closes)."""
+        try:
+            fn()
+            return
+        except Exception as e:
+            k = "tick_error_" + name
+            self.counts[k] += 1
+            if self.counts[k] == 1:
+                log("%s error %s: %s" % (k, type(e).__name__, str(e)[:120]))
+        try:
+            if name == "scope":
+                self.scope, self.scope_state, self.scope_id = None, "error", None
+                self.recheck_scope()
+            elif name == "window":
+                self.win_key, self.win_expired = None, True
+                self.win_ev = W.evaluate(None, os.path.dirname(self.cfg["window_token"]), persist=False)
+                self.close_all("window")
+        except Exception:
+            self.counts["tick_error_failclosed"] += 1
 
     # ── main loop ──
     def serve(self):
@@ -1026,9 +1165,9 @@ class Front:
         signal.signal(signal.SIGTERM, _stop)
         signal.signal(signal.SIGINT, _stop)
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-        self.scope_poll(force=True)
-        self.window_refresh(force=True)
-        self.status(force=True)
+        self.tick("scope", lambda: self.scope_poll(force=True))
+        self.tick("window", lambda: self.window_refresh(force=True))
+        self.tick("status", lambda: self.status(force=True))
         print("SW-SOCKS verdict=PASS state=listening listen=%s:%d max_conns=%d window=%s scope=%s "
               "armed=%s" % (host, port, self.max_conns, W.state_of(self.win_ev), self.scope_state,
                             self.timers.label()))
@@ -1049,7 +1188,7 @@ class Front:
                         except OSError:
                             pass
                     elif what == "window":
-                        self.window_timer(c)
+                        self.tick("window", lambda: self.window_timer(c))
                     elif c.closed:
                         continue
                     elif what == "c":
@@ -1064,10 +1203,10 @@ class Front:
                     log("handler %s error %s: %s" % (what, type(e).__name__, str(e)[:120]))
                     if isinstance(c, Conn):
                         self.close(c, "handler_error")
-            self.window_refresh()
-            self.scope_poll()
-            self.deadlines()
-            self.status()
+            self.tick("window", self.window_refresh)
+            self.tick("scope", self.scope_poll)
+            self.tick("deadlines", self.deadlines)
+            self.tick("status", self.status)
         for c in list(self.conns):
             self.close(c, "stopping")
         self.status(force=True)

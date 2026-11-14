@@ -15,7 +15,8 @@
 # The pid namespace dies with the driver, so nothing it started can outlive it.
 #
 # Usage: socks-smoke.sh [group,...]   (layer1 expired impostor early corpus
-#        slowloris exhaust scope tierb reply status noknob; default all)
+#        slowloris exhaust scope tierb reply status noknob ring heartbeat
+#        parse fifo pending accounting; default all)
 # Last line: SOCKS-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)

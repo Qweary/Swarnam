@@ -20,6 +20,8 @@ Modes (read from --mode at each frame; default connect):
   noreply          read until EOF, never reply
   ok_zero          ok with resolved 0.0.0.0
   ok_other         ok with resolved 198.51.100.98 (not what was asked)
+  delay:<s>        wait s seconds after the frame, then behave as connect
+                   (a request left waiting on the helper; Shielding FL4)
   leaky            models a helper WITH the Pentest F3 defect: any byte that
                    follows the frame within 0.5 s is sent on to the target
                    (connecting only if such a byte arrives), then the reply is
@@ -38,6 +40,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 
 LOCK = threading.Lock()
 STATS = {"frames": 0, "malformed": 0, "extra_bytes": 0, "last": None}
@@ -119,6 +122,9 @@ def handle(s):
                              "addr": socket.inet_ntoa(addr) if atype == 1 else addr.decode("ascii", "replace")}
             save()
         m = mode()
+        if m.startswith("delay:"):
+            time.sleep(float(m.split(":", 1)[1]))
+            m = "connect"
         if m.startswith("status:"):
             _, st, rs = m.split(":")
             reply(s, seq, int(st), int(rs), "198.51.100.99")

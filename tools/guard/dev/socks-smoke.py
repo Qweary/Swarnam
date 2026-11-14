@@ -21,7 +21,11 @@ Every go-red applies ONE control removal to a scratch copy of sw-socks.py
 (under /run/m, never the repo), runs that arm's group against it, and prints
   GORED <mutant> arm=<group.sub> landed=yes|NO clean="<r>" mutant="<r>" bites|DOES-NOT-BITE
 `landed` is read from the front's own status (`build`, the sha256 of the file
-it ran), which must be the mutant's and not the shipped file's.
+it ran), which must be the mutant's and not the shipped file's. A mutant
+reading that is `absent`, contains `error:`, or carries an `=absent` value
+measured nothing and is DOES-NOT-BITE BY CONSTRUCTION (gored_bites; Shielding
+FL5); the accounting arm pins that rule, and its own go-red substitutes the
+pre-FL5 rule in process.
 Last line: SOCKS-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
 (arms counts ARM and GORED lines; mismatches counts MISMATCH, DOES-NOT-BITE
 and NOT-landed lines.)
@@ -31,8 +35,10 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import select
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -253,40 +259,90 @@ def front(prog, raw=None, cfg_uid=0, cfg_mode=0o644, **over):
     cfg.update(over)
     if raw is not None:
         cfg = raw
+    sp = cfg.get("status", STATUS) if isinstance(cfg, dict) else STATUS
     try:
-        os.unlink(STATUS)
+        os.unlink(sp)
     except FileNotFoundError:
         pass
     put(CFG, json.dumps(cfg), cfg_mode, cfg_uid)
     p = spawn(["python3", "-I", prog, "--config", CFG], 2)
     p.line = first_line(p)
     if p.line.startswith("SW-SOCKS verdict=PASS"):
-        st = status()
+        st = status(sp)
         STATE["builds"].append(st.get("build") if st else None)
     return p
 
 
-def status():
+def status(path=STATUS):
     try:
-        with open(STATUS) as f:
+        with open(path) as f:
             return json.load(f)
     except (OSError, ValueError):
         return {}
 
 
-def wait_status(pred, timeout=3.0):
+def wait_status(pred, timeout=3.0, path=STATUS):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        st = status()
+        st = status(path)
         if st and pred(st):
             return st
         time.sleep(0.1)
-    return status()
+    return status(path)
 
 
 def ask(host, port, name=False, early=b"", timeout=5.0):
     rep, bnd, s = SC.connect(FRONT, host, port, name=name, early=early, timeout=timeout)
     return rep, bnd, s
+
+
+def safe_ask(host, port, name=False, timeout=5.0):
+    """rep only, and never raises: a dead front reads `noconn`, so a group
+    that kills a mutant front still yields a reading, never an error (FL5)."""
+    try:
+        rep, _b, s = ask(host, port, name=name, timeout=timeout)
+        s.close()
+        return rep
+    except OSError:
+        return "noconn"
+
+
+def consumer(path=STATUS):
+    """front=up|down by the CONSUMER CONTRACT in sw-socks.py's docstring:
+    down when the file is missing or unparseable, older than 3 s by `t`, not
+    `listening`, or its pid is not a live process (absent or a zombie)."""
+    try:
+        with open(path) as f:
+            st = json.load(f)
+        if time.time() - float(st["t"]) > 3.0 or st.get("state") != "listening":
+            return "down"
+        with open("/proc/%d/stat" % int(st["pid"])) as f:
+            pstate = f.read().rsplit(")", 1)[1].split()[0]
+        return "down" if pstate in ("Z", "X") else "up"
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return "down"
+
+
+def ring_dst(prefix, timeout=2.5, path=STATUS):
+    """The newest guard-ring entry whose dst starts with prefix, or {}."""
+    def hit(x):
+        return [e for e in x.get("ring", []) if str(e.get("dst", "")).startswith(prefix)]
+    st = wait_status(lambda x: bool(hit(x)), timeout, path)
+    h = hit(st)
+    return h[-1] if h else {}
+
+
+def degenerate(reading):
+    """An `error:` or `absent` reading measured nothing (Shielding FL5)."""
+    return (reading == "absent" or "error:" in reading
+            or re.search(r"(^|[ =])absent( |$)", reading) is not None)
+
+
+def gored_bites(landed, pairs):
+    """A go-red bites only if it LANDED and every reading it changed is a
+    real reading: an `error:` or `absent` mutant reading is DOES-NOT-BITE by
+    construction (Shielding FL5), never counted as a flip."""
+    return bool(landed) and all(not degenerate(got) and got != want for got, want in pairs)
 
 
 def fds(pid):
@@ -726,7 +782,8 @@ def g_tierb(prog, only=None):
     rep, _b, s = ask("198.51.100.10", 8080)
     s.close()
     out["after"] = ("rep=%s" % rep, "rep=02")
-    st = status()
+    # the heartbeat writes every STATUS_S on its own schedule: wait for it
+    st = wait_status(lambda x: x.get("window", {}).get("expired") is True, 2.0)
     out["status"] = ("expired=%s armed=%s" % (st.get("window", {}).get("expired"),
                                               "yes" if "none" not in armed.split("+")[1] else armed),
                      "expired=True armed=yes")
@@ -828,9 +885,256 @@ def g_noknob(prog, only=None):
     return out
 
 
+LONG_NAME = "a" * 63 + "." + "b" * 63 + "." + "c" * 63 + "." + "d" * 48 + ".tail-f2.test"   # 253
+
+
+def g_ring(prog, only=None):
+    """Pentest SB1, F2, F3: guard refusals have their own ring; target
+    outcomes are counted only; a long name is kept whole; unknown helper
+    reason bytes share one count key."""
+    out = {}
+    tok_open()
+    scope()
+    h = stub()
+    f = front(prog, master_pid=h.pid)
+    rep0 = safe_ask("203.0.113.5", 8080)                   # one guard (scope) refusal
+    reps = collections_count(safe_ask("198.51.100.10", 20000 + i) for i in range(100))   # closed ports
+    st = wait_status(lambda x: x.get("targets", {}).get("refused", 0) >= 100, 3.0)
+    ring = st.get("ring", [])
+    kept = any(e.get("reason") == "scope" and e.get("dst") == "203.0.113.5:8080" for e in ring)
+    tgt = sum(1 for e in ring if str(e.get("reason", "")).split("/")[0]
+              in ("refused", "unreachable", "timeout", "no_address"))
+    out["guard_kept"] = ("first=%s closed=%s scope_in_ring=%s target_entries=%d targets_refused=%s" % (
+        rep0, reps, "yes" if kept else "no", tgt, st.get("targets", {}).get("refused")),
+        "first=02 closed=05x100 scope_in_ring=yes target_entries=0 targets_refused=100")
+    set_mode("status:4:2")                                 # helper-side scope_denied: a guard refusal
+    rep = safe_ask(LONG_NAME, 80, name=True)
+    e = ring_dst("a" * 63 + ".")
+    dname = str(e.get("dst", "")).rsplit(":", 1)[0]
+    out["long_name"] = ("rep=%s tail_kept=%s name_len=%d" % (
+        rep, "yes" if dname.endswith(".tail-f2.test") else "no", len(dname)),
+        "rep=02 tail_kept=yes name_len=253")
+    for r in range(200, 210):                              # ten reason bytes no table names (status 1)
+        set_mode("status:1:%d" % r)
+        safe_ask("198.51.100.10", 8080)
+    set_mode("connect")
+    st = wait_status(lambda x: x.get("targets", {}).get("refused", 0) >= 110, 3.0)
+    ks = {k: v for k, v in st.get("counts", {}).items() if re.search(r"/r(\d+|_other)$", k)}
+    out["reason_keys"] = ("other_keys=%d other_total=%d" % (len(ks), sum(ks.values())),
+                          "other_keys=1 other_total=10")
+    stop_all()
+    return out
+
+
+def collections_count(reps):
+    """'05x100' for a homogeneous run, else the distinct values with counts."""
+    c = {}
+    for r in reps:
+        c[r] = c.get(r, 0) + 1
+    return ",".join("%sx%d" % (k, v) for k, v in sorted(c.items()))
+
+
+def g_heartbeat(prog, only=None):
+    """Pentest SB2: the status file is a liveness signal under the consumer
+    contract; a hung (SIGSTOP) or dead front reads down within 3 s."""
+    out = {}
+    tok_open()
+    scope()
+    h = stub()
+    f = front(prog, master_pid=h.pid)
+    time.sleep(0.6)
+    st0 = status()
+    time.sleep(4.0)                                        # idle: nothing changes
+    st1 = status()
+    out["idle_live"] = ("idle4s=%s beat_rose=%s pid=%s" % (
+        consumer(), "yes" if st1.get("beat", 0) > st0.get("beat", 0) else "no",
+        "front" if st1.get("pid") == f.pid else "other"), "idle4s=up beat_rose=yes pid=front")
+
+    def until(want, limit):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < limit:
+            if consumer() == want:
+                return time.monotonic() - t0
+            time.sleep(0.05)
+        return None
+    os.kill(f.pid, signal.SIGSTOP)
+    t = until("down", 6.0)
+    out["stopped"] = ("stopped=%s" % ("up" if t is None else "down_in_time" if t <= 3.2 else
+                                     "down_late(%.1f)" % t), "stopped=down_in_time")
+    os.kill(f.pid, signal.SIGCONT)
+    t = until("up", 3.0)
+    out["resumed"] = ("resumed=%s" % ("down" if t is None else "up"), "resumed=up")
+    os.kill(f.pid, signal.SIGKILL)
+    t = until("down", 3.0)
+    out["killed"] = ("killed=%s" % ("up" if t is None else "down_at_once" if t <= 0.5 else
+                                   "down_late(%.1f)" % t), "killed=down_at_once")
+    stop_all()
+    return out
+
+
+def g_parse(prog, only=None):
+    """Pentest F1 = Shielding FL3: a parse exception on scope.json or the
+    token is invalid scope / MISSING token, and the front stays alive."""
+    out = {}
+    tok_open()
+    scope()
+    h = stub()
+    f = front(prog, master_pid=h.pid)
+    put(SCOPE, "[" * 200000)                               # RecursionError in json
+    time.sleep(2.0)
+    rep = safe_ask("198.51.100.10", 8080)
+    st = status()
+    out["deep_scope"] = ("scope=%s alive=%s rep=%s front=%s" % (
+        st.get("scope", {}).get("state"), "yes" if f.poll() is None else "no", rep, consumer()),
+        "scope=invalid alive=yes rep=02 front=up")
+    scope()
+    tok_open()
+    time.sleep(1.5)
+    # A token valid_token accepts whose evaluation RAISES (int([1]) is a
+    # TypeError). Deep nesting cannot reach this path on Python 3.14: its json
+    # parses more than TOKEN_MAX levels without a RecursionError.
+    now = int(time.time())
+    t = W.mint("/run/w", (now - 60, now + 3600))
+    t["skew_s"] = [1]
+    put(TOKEN, json.dumps(t))
+    time.sleep(1.5)
+    rep = safe_ask("198.51.100.10", 8081)                 # a dst no earlier entry has
+    e = ring_dst("198.51.100.10:8081")
+    st = status()
+    out["token_raises"] = ("window=%s alive=%s rep=%s reason=%s parse_error=%s" % (
+        st.get("window", {}).get("state"), "yes" if f.poll() is None else "no", rep, e.get("reason"),
+        "counted" if st.get("counts", {}).get("token_parse_error", 0) >= 1 else "0"),
+        "window=CLOSED alive=yes rep=02 reason=window parse_error=counted")
+    stop_all()
+    return out
+
+
+def g_fifo(prog, only=None):
+    """Shielding FL2 = Pentest F6: a FIFO at the status temp path never
+    freezes the front. In the front's own directory it is unlinked and the
+    heartbeat goes on; in a sticky root directory (the front cannot unlink
+    it) O_EXCL fails, the write is counted unwritable, and serving goes on."""
+    out = {}
+    tok_open()
+    scope()
+    h = stub()
+    f = front(prog, master_pid=h.pid)
+    time.sleep(0.7)
+    tmp = "/run/st/.status.json.tmp"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    os.mkfifo(tmp)
+    os.chmod(tmp, 0o666)                                   # mkfifo is cut by the umask
+    time.sleep(1.5)
+    rep = safe_ask("198.51.100.10", 8080, timeout=3.0)
+    out["own_dir"] = ("served=%s front=%s" % ("yes" if rep == "00" else "no(%s)" % rep, consumer()),
+                      "served=yes front=up")
+    _unblock(tmp)
+    stop_all()
+    d2 = "/run/st2"
+    os.makedirs(d2, exist_ok=True)
+    os.chown(d2, 0, 0)
+    os.chmod(d2, 0o1777)
+    sp = os.path.join(d2, "status.json")
+    h = stub()
+    f = front(prog, master_pid=h.pid, status=sp)
+    time.sleep(0.7)
+    tmp = os.path.join(d2, ".status.json.tmp")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    os.mkfifo(tmp)
+    os.chmod(tmp, 0o666)                                   # root-owned: the front cannot unlink it
+    time.sleep(1.5)
+    rep = safe_ask("198.51.100.10", 8080, timeout=3.0)
+    _unblock(tmp)
+    st = wait_status(lambda x: x.get("counts", {}).get("status_unwritable", 0) >= 1, 3.0, sp)
+    out["sticky_dir"] = ("served=%s unwritable=%s" % (
+        "yes" if rep == "00" else "no(%s)" % rep,
+        "counted" if st.get("counts", {}).get("status_unwritable", 0) >= 1 else "0"),
+        "served=yes unwritable=counted")
+    stop_all()
+    return out
+
+
+def _unblock(fifo):
+    """Open the FIFO for reading (releasing any writer blocked on it), then
+    remove it."""
+    try:
+        fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        time.sleep(0.3)
+        os.close(fd)
+    except OSError:
+        pass
+    try:
+        os.unlink(fifo)
+    except OSError:
+        pass
+
+
+def g_pending(prog, only=None):
+    """Shielding FL4 (probes A and B): a request still waiting on the helper
+    is refused when the window expires (02 window) or the scope narrows
+    (02 scope_changed), BEFORE the helper replies."""
+    out = {}
+    scope()
+    h = stub(mode="delay:6")
+    tok_open(end_in=2)
+    f = front(prog, master_pid=h.pid)
+    t0 = time.monotonic()
+    rep = safe_ask("198.51.100.10", 8080, timeout=9.0)
+    dt = time.monotonic() - t0
+    e = ring_dst("198.51.100.10:8080")
+    out["window"] = ("rep=%s before_helper=%s reason=%s" % (
+        rep, "yes" if dt < 4.0 else "no(%.1f)" % dt, e.get("reason")), "rep=02 before_helper=yes reason=window")
+    stop(f)
+    tok_open()
+    scope()
+    f = front(prog, master_pid=h.pid, poll_s=0.5)
+    th = threading.Timer(0.6, lambda: scope(deny=DEFAULT_SCOPE["deny"] + ["198.51.100.30/32"], gen="g2"))
+    th.start()
+    t0 = time.monotonic()
+    rep = safe_ask("198.51.100.30", 9100, timeout=9.0)
+    dt = time.monotonic() - t0
+    th.join()
+    e = ring_dst("198.51.100.30:9100")
+    out["scope"] = ("rep=%s before_helper=%s reason=%s" % (
+        rep, "yes" if dt < 4.0 else "no(%.1f)" % dt, e.get("reason")),
+        "rep=02 before_helper=yes reason=scope_changed")
+    stop_all()
+    return out
+
+
+ACCOUNTING_CASES = [
+    ("error", True, [("error:KeyError:x", "rep=02")]),
+    ("absent", True, [("absent", "window")]),
+    ("absent_token", True, [("rep=02 reason=absent", "rep=02 reason=window")]),
+    ("real", True, [("rep=00 frames=1", "rep=02 frames=0")]),
+    ("unlanded", False, [("rep=00", "rep=02")]),
+    ("mixed", True, [("rep=00", "rep=02"), ("error:OSError:y", "rep=02")]),
+]
+
+
+def accounting_reading(fn):
+    return " ".join("%s=%s" % (n, "bite" if fn(landed, pairs) else "no-bite")
+                    for n, landed, pairs in ACCOUNTING_CASES)
+
+
+def g_accounting(prog, only=None, fn=None):
+    """Shielding FL5: the go-red accounting itself, on fixed inputs."""
+    return {"selftest": (accounting_reading(fn or gored_bites),
+                         "error=no-bite absent=no-bite absent_token=no-bite real=bite unlanded=no-bite "
+                         "mixed=no-bite")}
+
+
 GROUPS = {"layer1": g_layer1, "expired": g_expired, "impostor": g_impostor, "early": g_early,
           "corpus": g_corpus, "slowloris": g_slowloris, "exhaust": g_exhaust, "scope": g_scope,
-          "tierb": g_tierb, "reply": g_reply, "status": g_status, "noknob": g_noknob}
+          "tierb": g_tierb, "reply": g_reply, "status": g_status, "noknob": g_noknob,
+          "ring": g_ring, "heartbeat": g_heartbeat, "parse": g_parse, "fifo": g_fifo,
+          "pending": g_pending, "accounting": g_accounting}
 
 # (mutant, group.sub that must flip, [(old, new, count)])
 MUTANTS = [
@@ -847,9 +1151,9 @@ MUTANTS = [
      [('        if ev["expired"]:\n            return self.fail(c, 0x02, "window")',
        "        if False:\n            pass", 2)]),
     ("read_fail_not_expired", "expired.missing,expired.garbage,expired.unreadable,expired.group_writable",
-     [('        tok = read_token_checked(self.cfg["window_token"])\n',
-       '        tok = read_token_checked(self.cfg["window_token"])\n'
-       '        if tok is None:\n            tok = {"state": "ABSENT", "boot_id": ""}\n', 1)]),
+     [('            tok = read_token_checked(self.cfg["window_token"])\n',
+       '            tok = read_token_checked(self.cfg["window_token"])\n'
+       '            if tok is None:\n                tok = {"state": "ABSENT", "boot_id": ""}\n', 1)]),
     ("no_owner_check", "expired.not_root_owned",
      [("    if not stat.S_ISREG(st.st_mode) or st.st_uid != ROOT_UID or st.st_mode & 0o022:\n        return None\n"
        "    tok = W.read_token(path=path)",
@@ -900,8 +1204,8 @@ MUTANTS = [
      [('        """Tier B: every relay and every request waiting on the helper ends."""\n',
        '        """Tier B: every relay and every request waiting on the helper ends."""\n        return\n', 1)]),
     ("leak_resolved", "reply.refused",
-     [('            return self.fail(c, STATUS_TO_SOCKS[status],\n'
-       '                             STATUS_NAMES[status] + ("" if reason == 0 else "/" + rname))',
+     [("            return self.fail(c, STATUS_TO_SOCKS[status], STATUS_NAMES[status] + sfx,\n"
+       "                             ckey=STATUS_NAMES[status] + ksfx)",
        "            return self.fail(c, STATUS_TO_SOCKS[status], STATUS_NAMES[status],\n"
        "                             raw=socks_reply(STATUS_TO_SOCKS[status], resolved, c.port))", 1)]),
     ("map_swapped", "reply.timeout", [("ST_TIMEOUT: 0x06,", "ST_TIMEOUT: 0x05,", 1)]),
@@ -913,6 +1217,61 @@ MUTANTS = [
     ("knob_accepted", "noknob.tier_b_key",
      [('            "max_conns", "poll_s", "handshake_s", "reply_s"}',
        '            "max_conns", "poll_s", "handshake_s", "reply_s", "tier_b"}', 1)]),
+    # Pentest SB1: one shared ring (target outcomes evict guard refusals)
+    ("shared_ring", "ring.guard_kept",
+     [("        if base not in TARGET_OUTCOMES:\n            self.note(",
+       "        if True:\n            self.note(", 1)]),
+    # Pentest F2: the ring cuts a name to its first 64 characters again
+    ("name_cut64", "ring.long_name",
+     [('            shown = rawname.decode("ascii", "replace") if kind != "bad"',
+       '            shown = rawname.decode("ascii", "replace")[:64] if kind != "bad"', 1)]),
+    # Pentest F3: one count key per unknown reason byte again
+    ("reason_keys_unbounded", "ring.reason_keys",
+     [('            ksfx = "" if reason == 0 else "/" + REASONS.get(reason, "r_other")',
+       "            ksfx = sfx", 1)]),
+    # Pentest SB2: status written only when something changed
+    ("write_on_change", "heartbeat.idle_live",
+     [("        if not force and now < self.status_next:\n            return\n        self.status_next, self.dirty",
+       "        if not force and (not self.dirty or now < self.status_next):\n            return\n"
+       "        self.status_next, self.dirty", 1)]),
+    # Pentest F1 = Shielding FL3: the scope parse's catch-all removed (the tick
+    # guard still fails closed, so the state reads `error`, not `invalid`)
+    ("scope_catch_removed", "parse.deep_scope",
+     [('        except Exception:                    # RecursionError, MemoryError, anything: no scope\n'
+       '            self.counts["scope_parse_error"] += 1\n'
+       '            self.scope, self.scope_state = None, "invalid"\n', "", 1)]),
+    # ... and with the tick guard removed as well, the front dies
+    ("no_tick_guard", "parse.deep_scope",
+     [('        except Exception:                    # RecursionError, MemoryError, anything: no scope\n'
+       '            self.counts["scope_parse_error"] += 1\n'
+       '            self.scope, self.scope_state = None, "invalid"\n', "", 1),
+      ("        try:\n            fn()\n            return\n",
+       "        if True:\n            fn()\n            return\n        try:\n            pass\n", 1)]),
+    # the token read's catch-all removed
+    ("token_catch_removed", "parse.token_raises",
+     [('        try:\n            tok = read_token_checked(self.cfg["window_token"])\n'
+       '            ev = W.evaluate(tok, run_dir, persist=False)\n'
+       '        except Exception:\n'
+       '            self.counts["token_parse_error"] += 1\n'
+       '            tok = None\n'
+       '            ev = W.evaluate(None, run_dir, persist=False)\n',
+       '        tok = read_token_checked(self.cfg["window_token"])\n'
+       '        ev = W.evaluate(tok, run_dir, persist=False)\n', 1)]),
+    # Shielding FL2 = Pentest F6: the old status temp-file open
+    ("status_old_open", "fifo.own_dir,fifo.sticky_dir",
+     [("            try:\n                os.unlink(tmp)\n            except OSError:\n                pass\n"
+       "            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK\n"
+       "                         | os.O_CLOEXEC, 0o644)\n",
+       "            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)\n",
+       1)]),
+    # Shielding FL4 probe A: Tier B skips requests waiting on the helper
+    ("expiry_skips_pending", "pending.window",
+     [("            elif c.st == FWD:\n                self.fail(c, 0x02, reason)",
+       "            elif False:\n                self.fail(c, 0x02, reason)", 1)]),
+    # Shielding FL4 probe B: the scope re-check skips requests waiting on the helper
+    ("recheck_skips_pending", "pending.scope",
+     [("            if c.st not in (RELAY, FWD):\n                continue",
+       "            if c.st != RELAY:\n                continue", 1)]),
 ]
 
 
@@ -977,12 +1336,30 @@ def main():
         builds = [b for b in STATE["builds"] if b is not None]
         landed = bool(builds) and all(b == msha for b in builds) and msha != CLEAN_SHA
         pairs = [res.get(x, ("absent", "")) for x in subs]
-        bites = landed and all(got != want for got, want in pairs)
+        bites = gored_bites(landed, pairs)
         mism += 0 if bites else 1
         print('GORED %s arm=%s landed=%s clean="%s" mutant="%s" %s' % (
             name, arm, "yes" if landed else "NO",
             " | ".join(clean.get("%s.%s" % (g, x), "?") for x in subs),
             " | ".join(got for got, _w in pairs), "bites" if bites else "DOES-NOT-BITE"))
+        sys.stdout.flush()
+    # Shielding FL5, go-red of the accounting itself: the pre-FL5 rule (a
+    # flip is any reading != want, so `error:` and `absent` counted as bites)
+    # substituted in process. It lands when its code differs from the shipped
+    # rule's; it bites when the accounting arm reads differently under it.
+    if not ONLY or "accounting" in ONLY:
+        arms += 1
+
+        def old_rule(landed, pairs):
+            return landed and all(got != want for got, want in pairs)
+        landed = old_rule.__code__.co_code != gored_bites.__code__.co_code
+        want = g_accounting(None)["selftest"][1]
+        got = g_accounting(None, fn=old_rule)["selftest"][0]
+        bites = gored_bites(landed, [(got, want)])
+        mism += 0 if bites else 1
+        print('GORED pre_fl5_accounting arm=accounting.selftest landed=%s clean="%s" mutant="%s" %s' % (
+            "yes" if landed else "NO", clean.get("accounting.selftest", "?"), got,
+            "bites" if bites else "DOES-NOT-BITE"))
         sys.stdout.flush()
     print("SOCKS-SMOKE verdict=%s arms=%d mismatches=%d" % ("PASS" if mism == 0 else "FAIL", arms, mism))
     sys.stdout.flush()
