@@ -1305,12 +1305,13 @@ def watchdog_tick(c, acc, state):
     # only while the window is not expired), so the tick counts its elements
     # from a fresh kernel read (dns_left, verify's dns_comp_elements) and a
     # refill after the close is MISMATCH. Not read while the token is OPEN,
-    # ABSENT or missing: dns_left=n/a and the open-window reading is unchanged
+    # ABSENT or missing: dns_left=n/a and the open-window reading is unchanged.
+    # s4e7 FL-1: a CLOSED read that failed is dns_left=unreadable, MISMATCH
     tok = W.read_token(c.P.run)
     dleft = "n/a"
     if tok is not None and tok.get("state") == "CLOSED":
-        dleft = dns_left()
-        if dleft:
+        dleft = dns_left_or_unreadable()
+        if dleft == "unreadable" or dleft:
             dig = "MISMATCH"
     # s4e5 F1: the digest covers the DNS egress fence (inet swarnam_dns)
     # whenever DNS instances are recorded: a missing table, chain or set, or
@@ -1501,20 +1502,34 @@ def dns_comp_names():
         return ("inet", "swarnam_dns", "exec_comp_dns4")
 
 
+def _dns_comp_read():
+    """(rc, sets): the `nft -j list ruleset` status (non-zero also when its
+    JSON does not parse) and dns_comp_sets' list from that one read."""
+    fam, table, name = dns_comp_names()
+    rc, items = _nft_json(["list", "ruleset"])
+    return rc, [(fam, table, name, len(x["set"].get("elem", []) or [])) for x in items
+                if "set" in x and x["set"].get("family") == fam and x["set"].get("table") == table
+                and x["set"].get("name") == name]
+
+
 def dns_comp_sets():
     """[(family, table, set, n_elements)] for exec's competition-resolver set
     as the KERNEL holds it (0 or 1 entries). Kernel only: no file input."""
-    fam, table, name = dns_comp_names()
-    _rc, items = _nft_json(["list", "ruleset"])
-    return [(fam, table, name, len(x["set"].get("elem", []) or [])) for x in items
-            if "set" in x and x["set"].get("family") == fam and x["set"].get("table") == table
-            and x["set"].get("name") == name]
+    return _dns_comp_read()[1]
 
 
 def dns_left():
     """Elements left in exec's competition-resolver set, from a FRESH kernel
     read (FBA-10; verify's `dns_comp_elements`)."""
     return sum(n for _f, _t, _s, n in dns_comp_sets())
+
+
+def dns_left_or_unreadable():
+    """dns_left, or "unreadable" when the kernel read failed (nft non-zero,
+    or JSON that does not parse): the watchdog's CLOSED read never counts a
+    read it could not make as 0 (s4e7, Shielding FL-1; F1's missing set)."""
+    rc, sets = _dns_comp_read()
+    return "unreadable" if rc else sum(n for _f, _t, _s, n in sets)
 
 
 def expected_close_sets():

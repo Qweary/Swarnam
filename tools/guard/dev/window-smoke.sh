@@ -478,6 +478,9 @@ setup_net
 rm -f "$T/hbA" "$T/hbB"
 spawn_req "$CG/req/rA" "$T/hbA"; spawn_req "$CG/req/rB" "$T/hbB"; wait_hb "$T/hbA" "$T/hbB"; WH2=$?
 arm close_onereq.fixture_writers_started 0 "$WH2"
+# Shielding s4e7 observation: both writers beat BEFORE the one-request close,
+# so named_request_killed cannot pass on a writer that died on its own
+arm close_onereq.fixture_alive "1 1" "$(hbgot $WH2 "$T/hbA" "$T/hbB")"
 sed 's#req = os.path.join("/sys/fs/cgroup", c.a.runner_cgroup.lstrip("/"))#req = os.path.join("/sys/fs/cgroup", c.a.runner_cgroup.lstrip("/"), "rA")#' "$G/sw-guard" > "$G/sw-guard.onereq"
 arm close_onereq.mutation_applied 1 "$(grep -c '"rA")$' "$G/sw-guard.onereq")"
 python3 -I "$G/sw-guard.onereq" window-close "${GO[@]}" --by timer >/dev/null
@@ -725,6 +728,10 @@ st = M.watchdog_tick(c, {"swexec": (2000, 2000), "swarnam": (2100, 2100), "swrel
 t = W.read_token(c.P.run)
 arm("watchdog.closes_expired_open_window", "CLOSED watchdog 0 CLOSED", "%s %s %s %s" % (
     t["state"], t["close"]["by"], st.get("window_close_rc"), st.get("window_state")))
+# s4e7 FL-2 (Shielding): the tick in which the belt closes re-reads the token
+# AFTER its close, so that same tick counts the set (0: the close flushed
+# it). A build re-using the token read before the close reads n/a here
+arm("watchdog.closing_tick_reads_dns", "0", str(st.get("dns_left")))
 st2 = M.watchdog_tick(c, {"swexec": (2000, 2000)}, {})
 arm("watchdog.closes_once", "None", str(st2.get("window_close_rc")))
 # s4e5 S4 (LOW): the tick reads dns_left only while the token is CLOSED. Open
@@ -740,6 +747,27 @@ st3 = M.watchdog_tick(c, {"swexec": (2000, 2000)}, {})
 arm("watchdog.closed_refill_mismatch", "CLOSED 2 2 MISMATCH", "%s %s %s %s" % (
     st3.get("window_state"), kern_dns(), st3.get("dns_left"), st3["digest"]))
 subprocess.run(["nft", "flush", "set", "inet", "swarnam_dns", "exec_comp_dns4"], check=True)
+# s4e7 FL-1 (Shielding): while CLOSED, a kernel read that FAILED is named,
+# never counted 0: nft exits non-zero, or exits 0 with JSON that does not
+# parse. Only the S4 read (`nft -j list ruleset` through sw-guard's run) is
+# stubbed, and each arm asserts the stub served exactly that one read; the
+# fence status makes its own call (dns_fence shown, so the MISMATCH is S4's)
+real_run = M.run
+for nm, out_ in (("rc", types.SimpleNamespace(returncode=1, stdout="", stderr="nft: fixture failure")),
+                 ("json", types.SimpleNamespace(returncode=0, stdout="{not json", stderr=""))):
+    hits = []
+    def fake_run(cmd, check=True, _o=out_, **kw):
+        if list(cmd) == ["nft", "-j", "list", "ruleset"]:
+            hits.append(1)
+            return _o
+        return real_run(cmd, check=check, **kw)
+    M.run = fake_run
+    try:
+        stf = M.watchdog_tick(c, {"swexec": (2000, 2000)}, {})
+    finally:
+        M.run = real_run
+    arm("watchdog.closed_unreadable_%s_mismatch" % nm, "CLOSED 0 unreadable MISMATCH n/a 1", "%s %s %s %s %s %d" % (
+        stf.get("window_state"), kern_dns(), stf.get("dns_left"), stf["digest"], stf.get("dns_fence"), len(hits)))
 # Geiger O14: verify's facts count the KERNEL, not the close record's claim
 subprocess.run(["nft", "add", "element", "netdev", "sw_p_swexec", "allow4", "{ 192.0.2.10/32 }"], check=True)
 wfx = M.window_facts(c)
@@ -1919,7 +1947,7 @@ for p in $(cat "$CG/other/cgroup.procs"); do kill -9 "$p" 2>/dev/null; done
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=365
+PINNED_ARMS=369
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1
