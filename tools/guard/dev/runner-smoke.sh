@@ -18,7 +18,8 @@
 # (PASS needs mismatches=0 AND arms equal to the pinned total: Geiger F1)
 # Exit status = mismatches (capped at 100); 3 = harness could not start.
 # KEEP=1 prints the runner and sink logs at the end. SW_RUNNER=<mutated copy of
-# sw-runner.py> runs every arm against it (dev/runner-mutants.sh).
+# sw-runner.py> runs every arm against it (dev/runner-mutants.sh); SW_NS=<mutated
+# copy of sw-ns.py> likewise, and prints the sha256 of the copy that landed.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$(cd "$HERE/.." && pwd)
@@ -49,7 +50,11 @@ mount -t tmpfs -o size=96m swstore "$STORE"
 for f in sw sw-runner.py swcommon.py swwindow.py sw-ns.py sw-sinkd.py sw-verify.py sw-mcp-relay.py; do cp "$SRC/$f" "$G/"; done
 [ -n "${SW_RUNNER:-}" ] && cp "$SW_RUNNER" "$G/sw-runner.py"   # mutated copy: proves the arms bite
 [ -n "${SW_CLIENT:-}" ] && cp "$SW_CLIENT" "$G/sw"               # mutated client copy
-[ -n "${SW_COMMON:-}" ] && cp "$SW_COMMON" "$G/swcommon.py"      # a schema registry under test
+if [ -n "${SW_COMMON:-}" ]; then cp "$SW_COMMON" "$G/swcommon.py"   # a schema registry under test, or a mutant
+  echo "SW-COMMON-OVERRIDE landed_sha256=$(sha256sum < "$G/swcommon.py" | cut -c1-64)"; fi
+# a mutated sw-ns.py (the exec-join wrapper every request runs under); the line
+# printed is what LANDED in the harness, read back from the copy the runner uses
+if [ -n "${SW_NS:-}" ]; then cp "$SW_NS" "$G/sw-ns.py"; echo "SW-NS-OVERRIDE landed_sha256=$(sha256sum < "$G/sw-ns.py" | cut -c1-64)"; fi
 cp "$SRC/dev/synthetic-ruleset.nft" "$G/dev/"
 chmod -R a+rX "$G"; chmod 711 "$SOCKD"
 mkdir -p "$WS/tools"; cp "$SRC/dev/stub-kali-mcp.py" "$WS/tools/"
@@ -211,6 +216,11 @@ arm exec.mapped_root 0 "$(sed -n 2p <<<"$out")"
 arm exec.mnt_ns_is_holders "$(stat -L -c %i "$RUN/ns/swexec/mnt")" "$(sed -n 3p <<<"$out")"
 arm exec.log_fs_absent 0 "$(asw run -- "test -e $LOG && echo 1 || echo 0" 2>/dev/null)"
 arm exec.store_absent 0 "$(asw run -- "test -e $STORE && echo 1 || echo 0" 2>/dev/null)"
+# the command gets the kernel's signal dispositions, not the wrapper interpreter's
+# (Python ignores SIGPIPE and SIGXFSZ, and an ignore survives exec): a writer
+# into a closed pipe dies of SIGPIPE (141), and neither signal reads ignored
+# in the command's own shell (read with builtins: awk ignores SIGPIPE itself)
+arm exec.sigpipe_sigxfsz_default "141 0" "$(asw run -- 'yes | head -1 >/dev/null; p=${PIPESTATUS[0]}; while read -r k v; do [ "$k" = SigIgn: ] && echo "$p $(( 0x$v & 0x1001000 ))"; done < /proc/$$/status' 2>/dev/null)"
 
 echo "== r2 client ergonomics: quoting (F5), env (F7), reasons (F8), exit source (N1), early id and jobs (F3)"
 arm f5.one_arg_is_shell_string "[a][b]" "$(asw run -- "printf '[%s]' a b" 2>/dev/null)"
@@ -442,6 +452,11 @@ asw fetch ../../etc/passwd -o "$T/x" 2>/dev/null; arm k5.fetch_dotdot_refused 70
 asw run --cwd spl -- pwd >/dev/null 2>&1; arm k5.cwd_through_symlink_refused 3 "$?"
 asw run -- 'mkdir -p sub/dir' >/dev/null 2>&1
 arm run.cwd_beneath "$WS/sub/dir" "$(asw run --cwd sub/dir -- pwd 2>/dev/null)"
+# a request WITH a cwd gets the same dispositions as one without: exec-join
+# resolves the directory itself, so no second interpreter (which ignores
+# SIGPIPE and SIGXFSZ again) runs between it and the command. Read from the
+# command shell's own /proc/$$/status with builtins, with the directory it is in
+arm exec.sigpipe_sigxfsz_default_cwd "141 0 dir" "$(asw run --cwd sub/dir -- 'yes | head -1 >/dev/null; p=${PIPESTATUS[0]}; while read -r k v; do [ "$k" = SigIgn: ] && echo "$p $(( 0x$v & 0x1001000 )) ${PWD##*/}"; done < /proc/$$/status' 2>/dev/null)"
 asw run -- 'mkfifo ff' >/dev/null 2>&1; asw fetch ff -o "$T/x" 2>/dev/null; arm fetch.fifo_refused 70 "$?"
 
 echo "== framing (R18, N12) and admission"
@@ -853,7 +868,7 @@ arm final.verify_degraded_not_pass "2 DEGRADED none" "$vrc $(vtok verdict "$v") 
 # Geiger F1: the arm total is PINNED (a block that dies part-way, or an arm
 # skipped or deleted, is a FAIL on its own; adding an arm means raising the
 # pin, which is the point).
-PINNED_ARMS=245
+PINNED_ARMS=247
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "RUNNER-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1

@@ -295,9 +295,20 @@ def join_argv(cfg, principal, tail):
     row = pr.get(principal) if isinstance(pr, dict) and isinstance(principal, str) else None
     if not isinstance(row, dict):
         raise PlacementUnderivable("record", "principal")
+    tail, beneath = list(tail), []
+    if len(tail) > 3 and tail[0] == CWD_TAIL and tail[2] == "--":
+        beneath, tail = ["--cwd-beneath=" + tail[1]], tail[3:]
     return [_cfg(cfg, "python"), "-I", _cfg(cfg, "ns_tool"), "exec-join", "--run", _cfg(cfg, "ns_run"),
             "--principal", principal, "--uid", str(row["uid"]), "--gid", str(row["gid"]),
-            "--cwd", _cfg(cfg, "workspace"), "--"] + list(tail)
+            "--cwd", _cfg(cfg, "workspace")] + beneath + ["--"] + tail
+
+
+# A START tail that begins [CWD_TAIL, <dir>, "--"] asks join_argv for
+# `exec-join --cwd-beneath=<dir>`: exec-join's own dropped child resolves the
+# directory (beneath the workspace, no symlinks) and execs the command itself.
+# No second interpreter runs between exec-join and the command. (The `cd` op
+# of WSOP did this step before; it stays in WSOP, unused by any constructor.)
+CWD_TAIL = "sw:cwd-beneath"
 
 
 def shell_argv(cfg, cmd, cwd):
@@ -306,7 +317,7 @@ def shell_argv(cfg, cmd, cwd):
     sh = ["bash", "--norc", "--noprofile", "-c", os.fsdecode(cmd)]
     if cwd in (b".", b""):
         return sh
-    return ["python3", "-I", "-c", WSOP, "cd", _cfg(cfg, "workspace"), os.fsdecode(cwd), "--"] + sh
+    return [CWD_TAIL, os.fsdecode(cwd), "--"] + sh          # START cwd: resolved inside exec-join
 
 
 def ws_argv(cfg, op, *args):

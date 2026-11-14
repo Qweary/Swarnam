@@ -1,270 +1,305 @@
 #!/usr/bin/env python3
-"""dns-invariant: a COMPLETE structural check over the rendered DNS egress
-fence (s4e4 R6-A, Geiger outsider round 5 M1uid M2tcp M3v6 M4pfx M5agent).
+"""dns-invariant: is the live `inet swarnam_dns` table the one sw-ns renders?
 
-usage: nft -j list table inet swarnam_dns | dns-invariant.py STATE_JSON PREFIX...
+usage: dns-invariant.py STATE_JSON
 
-STATE_JSON is sw-ns's state file (dns.accounts gives each DNS instance's own
-uid); PREFIX... are the competition prefixes, IPv4 and IPv6. At least one
-of EACH family is required: none at all, or a family with none, is a FAIL
-(reason unknown_input:no_prefix | no_v4_prefix | no_v6_prefix), never a PASS.
+This checker judges NO leak. Its one question is canonical equality between
+the live table and sw-ns's own rendered ruleset (Claim A of
+DNS-LEAK-CONTRACT.md). Whether the rendered shape satisfies the leak contract
+(Claim B) is carried by the real-packet reach arms of dev/window-smoke.sh,
+never by this file. Build rules: DNS-LEAK-CONTRACT.md section 4.
 
-The invariant, over EVERY rule in EVERY chain of the table, any uid, any
-l4proto, ip and ip6:
-  (1) no accept rule can admit a packet whose destination is inside a
-      competition prefix, except a rule whose daddr match is the named set
-      @exec_comp_dns4 and whose skuid match is exactly exec's own uid; and
-  (2) each DNS uid (agent, exec) has a drop rule keyed on it with no other
-      match (every protocol, both families), so the chain policy can never
-      admit that uid's packet.
-A chain's accept policy is the fall-through for uids this table does not
-fence; (2) is what makes it unreachable for the two it does.
+  live side       `nft -j list table inet swarnam_dns`, read by this process.
+  reference side  sw-ns.py `dns_egress_ruleset` over STATE_JSON's dns record
+                  and sw-ns.py `dns_comp_fill` (the window predicate) as
+                  evaluated NOW, loaded by the same nft binary into an empty
+                  scratch network namespace (`unshare --net`) and read back
+                  with the same `nft -j list table`. Before it loads anything
+                  the child proves it is NOT in this process's network
+                  namespace and that the scratch ruleset is empty; otherwise
+                  nothing is loaded (reason reference_not_isolated). A load
+                  that does not return in time is killed with its whole
+                  process group, so no nft is left behind in the scratch
+                  namespace. There is
+                  no text-to-JSON translator here and the reference is never
+                  derived from the live table or a recorded digest.
 
-FAIL CLOSED: an object, chain, expression, match key, operator or value shape
-this checker does not model is a FAIL (reason unknown_*), never a skip. An
-`oifname "lo"` match is the one destination-free confinement it accepts (a
-packet out of lo is delivered on this host, never to an off-host resolver).
-The one ct match it models is `ct state established` (s4e5 S2, the shipped
-lo shape); it confines no destination. What lo then reaches on this host
-(a local relay) is outside this checker's premise: the reach arms own it.
+STATE_JSON is sw-ns's state file; its directory is the run directory the
+window token is read from. Any further argument is refused (the old CLI took
+competition prefixes; nothing here checks them, so they FAIL:
+usage:prefix_args_removed). Standard input is never read.
 
-prints one VIOL line per violation, then
-  DNS-INVARIANT verdict=PASS|FAIL rules=<n> chains=<n> violations=<n> reason=<first|none>
+PASS only on full equality after the CLOSED erasure list below. Everything
+else is FAIL: any difference, a read that failed or timed out, a reference
+that could not be produced (no unshare, no isolated scratch netns, nft
+refused), a predicate that could not be evaluated, a predicate that changed
+between the render and the end of the live read (never retried), an object
+kind, member name or statement this file does not name (even when both sides
+carry it), a member name given twice, and any exception at all, SystemExit
+and KeyboardInterrupt included.
+
+Erased, each at ONE fixed path, nowhere else:
+  metainfo.version, metainfo.release_name      (json_schema_version compared)
+  <table|chain|set|rule>.handle                (top of the object only)
+  rule.expr[i].counter.packets / .bytes        (the statement and its place stay)
+  element order of set.elem and of rule.expr[i].match.right.set
+  set.elem missing == set.elem []
+  the order of non-rule objects in the listing (rule order is compared)
+
+prints DIFF lines on a difference, then exactly one
+  DNS-INVARIANT verdict=PASS|FAIL reason=<r> fill=<open|closed|unknown|n/a> live=read rules=<n> diffs=<n>
+exit status 0 only with verdict=PASS. No token holds a space.
 """
-import ipaddress
+import collections
+import importlib.util
 import json
+import os
+import shutil
+import signal
+import subprocess
 import sys
 
-COMP_SET = "exec_comp_dns4"
-RULE_KEYS = {"family", "table", "chain", "handle", "expr", "comment", "index"}
+# every member name this file knows, per object kind; any other is unknown
+KEYS = {
+    "metainfo": ("version", "release_name", "json_schema_version"),
+    "table": ("family", "name", "handle", "flags", "comment"),
+    "chain": ("family", "table", "name", "handle", "type", "hook", "prio", "policy", "dev", "flags", "comment"),
+    "set": ("family", "table", "name", "handle", "type", "flags", "elem", "timeout", "gc-interval", "size", "policy",
+            "auto-merge", "comment"),
+    "rule": ("family", "table", "chain", "handle", "expr", "comment", "index"),
+}
+# the expressions the rendered fence is made of, each with exactly these members
+LEAVES = {"meta": ("key",), "payload": ("protocol", "field"), "ct": ("key",), "prefix": ("addr", "len")}
+TIMEOUT = 10
+NOT_ISOLATED = 97
+# $0 nft, $1 $2 the table, $3 the caller's network namespace
+LOAD_AND_LIST = ('n=$(readlink /proc/self/ns/net) && [ -n "$n" ] && [ "$n" != "$3" ] '
+                 '&& r=$("$0" list ruleset) && [ -z "$r" ] || exit %d\n'
+                 '"$0" -f - && exec "$0" -j list table "$1" "$2"' % NOT_ISOLATED)
 
 
-class Unknown(Exception):
+class Fail(Exception):
     pass
 
 
-def nets(v, sets):
-    """a daddr right-hand side as (named_set_or_None, [ip_network])"""
-    if isinstance(v, str):
-        if v.startswith("@"):
-            name = v[1:]
-            if name == COMP_SET:
-                return name, None
-            if name not in sets:
-                raise Unknown("unknown_set:" + name)
-            return name, [n for e in sets[name] for n in nets(e, sets)[1]]
-        return None, [ipaddress.ip_network(v, strict=False)]
-    if isinstance(v, dict) and set(v) == {"prefix"}:
-        p = v["prefix"]
-        return None, [ipaddress.ip_network("%s/%d" % (p["addr"], p["len"]), strict=False)]
-    if isinstance(v, dict) and set(v) == {"range"}:
-        a, b = (ipaddress.ip_address(x) for x in v["range"])
-        return None, list(ipaddress.summarize_address_range(a, b))
-    if isinstance(v, dict) and set(v) == {"set"}:
-        out = []
-        for e in v["set"]:
-            n, l = nets(e, sets)
-            if n is not None:
-                raise Unknown("unknown_value:set_in_set")
-            out += l
-        return None, out
-    raise Unknown("unknown_value:daddr")
+def dumps(v):
+    return json.dumps(v, sort_keys=True)
 
 
-def uids(v):
-    if isinstance(v, int) and not isinstance(v, bool):
-        return frozenset([v])
-    if isinstance(v, dict) and set(v) == {"set"} and all(isinstance(x, int) and not isinstance(x, bool) for x in v["set"]):
-        return frozenset(v["set"])
-    raise Unknown("unknown_value:skuid")
+def members(pairs):
+    """one JSON object; a member name given twice is no listing"""
+    d = dict(pairs)
+    if len(d) != len(pairs):
+        raise Fail("duplicate_key")
+    return d
 
 
-def fams(v):
-    m = {"ipv4": "ipv4", "ipv6": "ipv6"}
-    vs = v["set"] if isinstance(v, dict) and set(v) == {"set"} else [v]
-    if not all(isinstance(x, str) and x in m for x in vs):
-        raise Unknown("unknown_value:nfproto")
-    return frozenset(vs)
+def scalar(v):
+    return not isinstance(v, (dict, list))
 
 
-def parse_rule(expr, sets):
-    r = {"uids": None, "fam": None, "d4": None, "d6": None, "lo": False, "other": False, "verdict": None}
-    for e in expr:
-        if r["verdict"] is not None:
-            raise Unknown("unknown_expr:after_verdict")
-        if not isinstance(e, dict) or len(e) != 1:
-            raise Unknown("unknown_expr:shape")
-        (k, body), = e.items()
-        if k in ("accept", "drop"):
-            if body is not None:
-                raise Unknown("unknown_expr:" + k)
-            r["verdict"] = k
-            continue
-        if k == "counter":
-            continue
-        if k != "match":
-            raise Unknown("unknown_expr:" + k)
-        if set(body) != {"op", "left", "right"}:
-            raise Unknown("unknown_op:%s" % body.get("op"))
-        L, R = body["left"], body["right"]
-        if isinstance(L, dict) and set(L) == {"ct"}:
-            # s4e5 S2: the ONE ct match modelled is the shipped lo shape's
-            # `ct state established` (op in, that single value). It confines
-            # no destination and narrows a drop, so it counts as `other`;
-            # any other ct key, operator or state value fails closed.
-            if L["ct"] != {"key": "state"}:
-                raise Unknown("unknown_match:ct")
-            if body["op"] != "in":
-                raise Unknown("unknown_op:ct:%s" % body["op"])
-            if R != "established":
-                raise Unknown("unknown_value:ct_state")
-            r["other"] = True
-            continue
-        if body["op"] != "==":
-            raise Unknown("unknown_op:%s" % body.get("op"))
-        if isinstance(L, dict) and set(L) == {"meta"} and set(L["meta"]) == {"key"}:
-            key = L["meta"]["key"]
-            if key == "skuid":
-                u = uids(R)
-                r["uids"] = u if r["uids"] is None else r["uids"] & u
-            elif key == "nfproto":
-                f = fams(R)
-                r["fam"] = f if r["fam"] is None else r["fam"] & f
-            elif key == "l4proto":
-                r["other"] = True
-            elif key == "oifname":
-                if R == "lo":
-                    r["lo"] = True
-                elif isinstance(R, str):
-                    r["other"] = True        # any other interface confines nothing
-                else:
-                    raise Unknown("unknown_value:oifname")
-            else:
-                raise Unknown("unknown_match:meta." + str(key))
-        elif isinstance(L, dict) and set(L) == {"payload"}:
-            p = L["payload"]
-            proto, field = p.get("protocol"), p.get("field")
-            if set(p) != {"protocol", "field"}:
-                raise Unknown("unknown_match:payload")
-            if field == "daddr" and proto in ("ip", "ip6"):
-                n, l = nets(R, sets)
-                fam = "ipv4" if proto == "ip" else "ipv6"
-                if l is not None and any(x.version != (4 if proto == "ip" else 6) for x in l):
-                    raise Unknown("unknown_value:daddr_family")
-                slot = "d4" if proto == "ip" else "d6"
-                if r[slot] is not None:
-                    raise Unknown("unknown_match:two_daddr")
-                r[slot] = (n, l)
-                r["fam"] = frozenset([fam]) if r["fam"] is None else r["fam"] & {fam}
-            elif field == "dport" and proto in ("th", "udp", "tcp"):
-                r["other"] = True
-            else:
-                raise Unknown("unknown_match:payload.%s.%s" % (proto, field))
-        else:
-            raise Unknown("unknown_match:left")
-    if r["verdict"] is None:
-        raise Unknown("unknown_expr:no_verdict")
-    return r
+def plain(v):
+    """a member value with no object in it: a scalar or a list of scalars"""
+    return scalar(v) or (isinstance(v, list) and all(scalar(x) for x in v))
 
 
-def check(doc, state, prefixes):
-    acct = state["dns"]["accounts"]
-    dns_uids = {k: int(acct[k]["uid"]) for k in ("agent", "exec")}
-    comp = [ipaddress.ip_network(p, strict=False) for p in prefixes]
-    comp4 = [n for n in comp if n.version == 4]
-    comp6 = [n for n in comp if n.version == 6]
-    # s4e5 D1-B: a family with no declared prefix would make every accept of
-    # that family read clean (fail open on the documented CLI): FAIL closed
-    if not comp:
-        raise Unknown("unknown_input:no_prefix")
-    if not comp4:
-        raise Unknown("unknown_input:no_v4_prefix")
-    if not comp6:
-        raise Unknown("unknown_input:no_v6_prefix")
-    viol, sets, chains, rules = [], {}, {}, []
-    for o in doc.get("nftables", []):
+def expression(v):
+    """a value inside a statement or a set: every object in it is one this file names"""
+    if isinstance(v, list):
+        raise Fail("shape:expression")
+    if scalar(v):
+        return
+    if len(v) != 1:
+        raise Fail("unknown_key:" + "+".join(sorted(str(k) for k in v)))
+    (k, b), = v.items()
+    if k == "set" and isinstance(b, list):
+        for x in b:
+            expression(x)
+    elif not (k in LEAVES and isinstance(b, dict) and sorted(b) == sorted(LEAVES[k]) and all(scalar(b[x]) for x in b)):
+        raise Fail("unknown_key:" + str(k))
+
+
+def statement(s):
+    """one rule statement, known, with its erasures applied"""
+    if not isinstance(s, dict) or len(s) != 1:
+        raise Fail("shape:statement")
+    (k, b), = s.items()
+    if k in ("accept", "drop") and b is None:
+        return s
+    if k == "counter" and isinstance(b, dict) and all(x in ("packets", "bytes") for x in b):
+        return {k: {}}                           # the statement and its place stay; its values go
+    if k == "match" and isinstance(b, dict) and sorted(b) == ["left", "op", "right"] and scalar(b["op"]):
+        expression(b["left"])
+        expression(b["right"])
+        if isinstance(b["right"], dict) and "set" in b["right"]:
+            return {k: dict(b, right={"set": sorted(dumps(e) for e in b["right"]["set"])})}
+        return s
+    raise Fail("unknown_key:" + str(k))
+
+
+def canon(text):
+    """(sorted non-rule objects, rules in listing order) of one listing"""
+    doc = json.loads(text, object_pairs_hook=members)
+    if not isinstance(doc, dict) or set(doc) != {"nftables"} or not isinstance(doc["nftables"], list):
+        raise Fail("shape:document")
+    objs, rules = [], []
+    for o in doc["nftables"]:
         if not isinstance(o, dict) or len(o) != 1:
-            raise Unknown("unknown_object:shape")
-        (k, b), = o.items()
-        if k in ("metainfo", "table"):
+            raise Fail("shape:object")
+        (kind, body), = o.items()
+        if kind not in KEYS:
+            raise Fail("unknown_kind:" + str(kind))
+        if not isinstance(body, dict):
+            raise Fail("shape:" + kind)
+        for k in body:
+            if k not in KEYS[kind]:
+                raise Fail("unknown_key:" + str(k))
+            if k not in ("expr", "elem") and not plain(body[k]):
+                raise Fail("shape:" + k)
+        erased = ("version", "release_name") if kind == "metainfo" else ("handle",)
+        body = {k: body[k] for k in body if k not in erased}
+        if kind == "rule":
+            if not isinstance(body.get("expr"), list):
+                raise Fail("shape:rule_expr")
+            body["expr"] = [statement(s) for s in body["expr"]]
+            rules.append(dumps(body))
             continue
-        if k == "set":
-            if b.get("name") == COMP_SET and b.get("type") != "ipv4_addr":
-                raise Unknown("unknown_value:comp_set_type")
-            if set(b.get("flags", [])) - {"interval", "constant"}:
-                raise Unknown("unknown_value:set_flags")
-            sets[b["name"]] = b.get("elem", [])
-        elif k == "chain":
-            if b.get("hook") != "output" or b.get("type") != "filter":
-                raise Unknown("unknown_chain:%s" % b.get("name"))
-            if b.get("policy") not in ("accept", "drop"):
-                raise Unknown("unknown_chain:policy")
-            chains[b["name"]] = b
-        elif k == "rule":
-            if set(b) - RULE_KEYS:
-                raise Unknown("unknown_rule_key:" + ",".join(sorted(set(b) - RULE_KEYS)))
-            rules.append(b)
-        else:
-            raise Unknown("unknown_object:" + k)
-    if COMP_SET not in sets:
-        viol.append(("-", "comp_set_missing"))
-    final = {k: False for k in dns_uids}
-    for b in rules:
-        if b.get("chain") not in chains:
-            raise Unknown("unknown_chain:%s" % b.get("chain"))
-        r = parse_rule(b["expr"], sets)
-        h = b.get("handle")
-        if r["uids"] is not None and not r["uids"]:
-            continue                                  # matches no uid at all
-        if r["fam"] is not None and not r["fam"]:
-            continue                                  # ip and ip6 at once: matches nothing
-        if r["verdict"] == "drop":
-            if r["fam"] is None and r["d4"] is None and r["d6"] is None and not r["lo"] and not r["other"]:
-                for k, u in dns_uids.items():
-                    if r["uids"] is None or u in r["uids"]:
-                        final[k] = True
-            continue
-        if r["lo"]:
-            continue                                  # local delivery only
-        fam = r["fam"] or frozenset(["ipv4", "ipv6"])
-        if "ipv4" in fam:
-            if r["d4"] is None:
-                viol.append((h, "v4_any_destination"))
-            elif r["d4"][0] == COMP_SET:
-                if r["uids"] != frozenset([dns_uids["exec"]]):
-                    viol.append((h, "comp_set_not_exec_uid:%s" % (sorted(r["uids"]) if r["uids"] else "any")))
-            elif any(a.overlaps(c) for a in r["d4"][1] for c in comp4):
-                viol.append((h, "comp_v4_destination"))
-        if "ipv6" in fam:
-            if r["d6"] is None:
-                viol.append((h, "v6_any_destination"))
-            elif any(a.overlaps(c) for a in r["d6"][1] for c in comp6):
-                viol.append((h, "comp_v6_destination"))
-    for k, ok in final.items():
-        if not ok:
-            viol.append(("-", "no_final_drop:" + k))
-    return viol, len(rules), len(chains)
+        if kind == "set":
+            elem = body.get("elem", [])
+            if not isinstance(elem, list):
+                raise Fail("shape:set_elem")
+            for e in elem:
+                expression(e)
+            body["elem"] = sorted(dumps(e) for e in elem)
+        objs.append(dumps({kind: body}))
+    return sorted(objs), rules
 
 
-def main():
-    state = json.load(open(sys.argv[1]))
+def diff(ref, live):
+    """DIFF lines for two canonical forms (a summary: it decides nothing)"""
+    out = []
+    ro, lo = collections.Counter(ref[0]), collections.Counter(live[0])
+    for tag, d in (("ref_only", ro - lo), ("live_only", lo - ro)):
+        for o in d.elements():
+            out.append("DIFF object %s %s" % (tag, o[:240]))
+    if ref[1] != live[1]:
+        n = 0
+        while n < len(ref[1]) and n < len(live[1]) and ref[1][n] == live[1][n]:
+            n += 1
+        out.append("DIFF rules ref=%d live=%d first_diff=%d" % (len(ref[1]), len(live[1]), n))
+        for tag, side in (("ref", ref[1]), ("live", live[1])):
+            out.append("DIFF rule %s %s" % (tag, side[n][:240] if n < len(side) else "<none>"))
+    return out
+
+
+def sw_ns():
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "sw-ns.py")
+    spec = importlib.util.spec_from_file_location("sw_ns_reference", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def tool(name):
+    path = shutil.which(name)
+    if path is None:
+        raise Fail("no_" + name)
+    return path
+
+
+def run_group(argv, data):
+    """subprocess.run(argv, input=data, capture_output=True, timeout=TIMEOUT),
+    except that the child leads its own session and a timeout kills its whole
+    process group. Killing the shell alone leaves the nft it was waiting for
+    running in the scratch netns. The group is killed before the child is
+    reaped, so the group id is still the child's own."""
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True) as p:
+        try:
+            out, err = p.communicate(data, timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            raise
+    return subprocess.CompletedProcess(argv, p.returncode, out, err)
+
+
+def reference(nft, table, text):
+    """the rendered text as nft and the kernel hold it, from an EMPTY scratch
+    netns that is proven not to be this process's own before anything loads"""
     try:
-        doc = json.loads(sys.stdin.read())
-        viol, nr, nc = check(doc, state, sys.argv[2:])
-    except Unknown as e:
-        print("DNS-INVARIANT verdict=FAIL rules=0 chains=0 violations=1 reason=%s" % e)
-        return 1
-    except (ValueError, KeyError, TypeError, AttributeError) as e:
-        print("DNS-INVARIANT verdict=FAIL rules=0 chains=0 violations=1 reason=unknown_input:%s" % type(e).__name__)
-        return 1
-    if nr == 0 or nc == 0:
-        viol.append(("-", "empty_table"))
-    for h, why in viol:
-        print("VIOL handle=%s why=%s" % (h, why))
-    print("DNS-INVARIANT verdict=%s rules=%d chains=%d violations=%d reason=%s" % (
-        "FAIL" if viol else "PASS", nr, nc, len(viol), viol[0][1] if viol else "none"))
-    return 1 if viol else 0
+        r = run_group([tool("unshare"), "--net", "/bin/sh", "-c", LOAD_AND_LIST, nft, "inet", table,
+                       os.readlink("/proc/self/ns/net")], text.encode())
+    except subprocess.TimeoutExpired:
+        raise Fail("timeout:reference")
+    if r.returncode == NOT_ISOLATED:
+        raise Fail("reference_not_isolated")
+    if r.returncode != 0:
+        raise Fail("reference_unavailable:rc=%d" % r.returncode)
+    return r.stdout
+
+
+def read_live(nft, table):
+    try:
+        r = subprocess.run([nft, "-j", "list", "table", "inet", table], capture_output=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Fail("timeout:live")
+    if r.returncode != 0:
+        raise Fail("live_unreadable:rc=%d" % r.returncode)
+    return r.stdout
+
+
+def judge(ref, live, info):
+    """True only when the live listing canonically equals the reference one"""
+    cl = canon(live)
+    info["rules"] = len(cl[1])
+    cr = canon(ref)
+    if not cr[1]:
+        raise Fail("reference_empty")           # a fence with no rule is no reference
+    if cr == cl:
+        return True
+    info["diff"] = diff(cr, cl)
+    return False
+
+
+def check(state_path, info):
+    ns = sw_ns()
+    nft = tool("nft")
+    run = os.path.dirname(os.path.abspath(state_path))
+    with open(state_path) as f:
+        st = json.load(f)
+    d = st["dns"]
+    fill = ns.dns_comp_fill(run)
+    info["fill"] = str(fill[1])
+    if fill[1] not in ("open", "closed"):
+        raise Fail("fill_unknown")              # no predicate, no reference
+    text = ns.dns_egress_ruleset(d["accounts"], st.get("links", {}), d["upstreams"], d["zones"], fill[0])
+    ref = reference(nft, ns.DNS_EGRESS_TABLE, text)
+    live = read_live(nft, ns.DNS_EGRESS_TABLE)
+    if ns.dns_comp_fill(run) != fill:
+        raise Fail("fill_flipped")              # never retried
+    return judge(ref, live, info)
+
+
+def main(argv):
+    info = {"fill": "n/a", "rules": 0, "diff": []}
+    try:
+        if not argv:
+            raise Fail("usage")
+        if len(argv) != 1:
+            raise Fail("usage:prefix_args_removed")
+        reason = "none" if check(argv[0], info) is True else "differs"
+    except Fail as e:
+        reason = str(e)
+    except BaseException as e:  # noqa: BLE001 -- anything at all, an exit included, is a FAIL, never a PASS
+        reason = "internal:" + type(e).__name__
+    reason = "_".join(reason.split())
+    verdict = "PASS" if reason == "none" else "FAIL"
+    for line in info["diff"]:
+        print(line)
+    print("DNS-INVARIANT verdict=%s reason=%s fill=%s live=read rules=%d diffs=%d" % (
+        verdict, reason, info["fill"], info["rules"], len(info["diff"])))
+    return 0 if verdict == "PASS" else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

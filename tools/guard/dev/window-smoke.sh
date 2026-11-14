@@ -31,22 +31,17 @@
 #      R6-A: exec 2302, agent 2301 and the loader 0 are distinct uids
 #      (newuidmap); UDP and TCP/53, IPv4 and IPv6, a 10.0.0.0/8 resolver,
 #      and the agent's instance (never reaches a competition resolver).
-#   I  FBA-10 INVARIANT (s4e4 R6-A): dev/dns-invariant.py over EVERY rule of
-#      `nft -j list table inet swarnam_dns` as sw-ns loads it; fails closed.
-#      s4e4 R7: one live-kernel go-red per checker clause, exact reason.
-#      s4e5 D1-A reframe: every reading also pins the checker's exit code
-#      and its reason= field; the arm set is measured by dev/invariant-mutate.py
-#      (AST mutants of the checker, replayed over this part's live inputs,
-#      plus branch/condition coverage), not by hand-named shapes.
+#   I  FBA-10 EQUALITY (s4e6): dev/dns-invariant.py reads the live
+#      `inet swarnam_dns` and sw-ns's own rendered ruleset (loaded into a
+#      scratch netns, read back with the same nft) and PASSes only when they
+#      are canonically equal (DNS-LEAK-CONTRACT.md). It judges no leak: the
+#      reach arms of part H do. Every change arm asserts FAIL, its reason,
+#      the exit status and that the change LANDED; the arm set is measured
+#      by dev/invariant-mutate.py (mutants of the checker).
 #      s4e5 S2: H(e) lo REACH: each DNS uid's NEW connection to an unfenced
 #      host-lo listener is DROPPED; each instance still answers local queriers.
 #      H(f) LINK REACH: likewise via its own link host address and the link
 #      broadcast to a wildcard host listener; namespace clients still answered.
-#      s4e5 D1-B: the INPUT space too (dev/invariant-inputs.py: rule
-#      position, decoration, set kind, destination form per prefix, prefix
-#      class, account shape, judged against an independent oracle on the
-#      real kernel); here, the verdict line must be the checker's last line
-#      (reading ends ` framing=bad` otherwise) and the PREFIX guard is armed.
 #
 # Every control shows both verdicts. One line per arm:
 #   ARM <name> want=<v> got=<v> ok|MISMATCH
@@ -304,11 +299,22 @@ NFT
 # sw_guard holds allow4 and infra4_swexec; inet swarnam_dns holds exec's
 # DNS competition-resolver set exec_comp_dns4 (s4e4 FBA-10, as sw-ns loads
 # it). Anything else is a FL-1 mismatch.
-# a request whose shell daemonizes a setsid grandchild that keeps a heartbeat
+# a request whose shell daemonizes a setsid grandchild that keeps a heartbeat.
+# Each tick is written to FILE.t and renamed over FILE, so a reader never sees
+# the file truncated-but-unwritten (a bare `>` opens a gap that read as stopped).
 spawn_req() { # cgroup marker
-  in_cg "$1" setsid bash -c "( setsid bash -c 'while :; do date +%s%N > $2; sleep 0.1; done' & ) ; sleep 1000" >/dev/null 2>&1 &
+  in_cg "$1" setsid bash -c "( setsid bash -c 'while :; do date +%s%N > $2.t && mv -f $2.t $2; sleep 0.1; done' & ) ; sleep 1000" >/dev/null 2>&1 &
 }
-alive_hb() { local a b; a=$(cat "$1" 2>/dev/null); sleep 0.5; b=$(cat "$1" 2>/dev/null); [ -n "$a" ] && [ "$a" != "$b" ] && echo 1 || echo 0; }
+# rd_hb FILE: the heartbeat value; an empty read of a file that exists is read
+# again (5 tries, 50 ms apart); a missing file reads empty at once
+rd_hb() { local v i; for i in 1 2 3 4 5; do v=$(cat "$1" 2>/dev/null)
+  { [ -n "$v" ] || [ ! -e "$1" ]; } && break; sleep 0.05; done; echo "$v"; }
+# alive 1 only when BOTH reads hold a value and it changed; empty either side is 0
+alive_hb() { local a b; a=$(rd_hb "$1"); sleep 0.5; b=$(rd_hb "$1"); [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ] && echo 1 || echo 0; }
+# wait_hb FILE...: fixture setup, bounded (5 s): every heartbeat has written
+# once. It judges nothing; the arms that follow still read liveness.
+wait_hb() { local i f n; for i in $(seq 50); do n=0; for f; do [ -s "$f" ] && n=$((n+1)); done
+  [ "$n" -eq $# ] && return 0; sleep 0.1; done; return 1; }
 nelem() { nft -j list set "$1" "$2" "$3" 2>/dev/null | python3 -c 'import json,sys
 d=json.load(sys.stdin)["nftables"]; print(sum(len(x["set"].get("elem",[])) for x in d if "set" in x))'; }
 linkup() { ip -j link show dev "$1" | python3 -c 'import json,sys; print(int("UP" in json.load(sys.stdin)[0]["flags"]))'; }
@@ -316,7 +322,7 @@ GO=(--prefix "$PX" --no-systemd --runner-cgroup "${CGP#/}/req")
 
 setup_net
 spawn_req "$CG/req/rA" "$T/hbA"; spawn_req "$CG/req/rB" "$T/hbB"; spawn_req "$CG/other" "$T/hbO"
-sleep 0.8
+wait_hb "$T/hbA" "$T/hbB" "$T/hbO"
 arm close.fixture_grandchildren_alive "1 1 1" "$(alive_hb "$T/hbA") $(alive_hb "$T/hbB") $(alive_hb "$T/hbO")"
 # FM1: nothing the close could read is there: no site.yaml, no profile, no gen
 arm close.inputs_absent "0 0 0" "$(ls "$PX/etc/swarnam/site.yaml" 2>/dev/null | wc -l) $(ls "$PX/run/swarnam/gen" 2>/dev/null | wc -l) $(ls "$PX/run/swarnam/gen/profile.yaml" 2>/dev/null | wc -l)"
@@ -450,7 +456,9 @@ arm close_narrow.leftover_seen "1 FAIL 2 1" "$rc $(tok "$out" verdict) $(tok "$o
 arm close_narrow.doubt_downs_exec "coarse 0" "$(tok "$out" close) $(linkup sw-ex0)"
 # FM3 failing arm: a build that kills only ONE request's cgroup, not the slice
 setup_net
-spawn_req "$CG/req/rA" "$T/hbA"; spawn_req "$CG/req/rB" "$T/hbB"; sleep 0.8
+# the earlier writers are dead; their files are removed so the wait sees the new ones
+rm -f "$T/hbA" "$T/hbB"
+spawn_req "$CG/req/rA" "$T/hbA"; spawn_req "$CG/req/rB" "$T/hbB"; wait_hb "$T/hbA" "$T/hbB"
 sed 's#req = os.path.join("/sys/fs/cgroup", c.a.runner_cgroup.lstrip("/"))#req = os.path.join("/sys/fs/cgroup", c.a.runner_cgroup.lstrip("/"), "rA")#' "$G/sw-guard" > "$G/sw-guard.onereq"
 arm close_onereq.mutation_applied 1 "$(grep -c '"rA")$' "$G/sw-guard.onereq")"
 python3 -I "$G/sw-guard.onereq" window-close "${GO[@]}" --by timer >/dev/null
@@ -1359,136 +1367,172 @@ kill $LPW $CLP 2>/dev/null; wait $LPW $CLP 2>/dev/null
 kill $LP0 $LPX $LPA 2>/dev/null; wait $LP0 $LPX $LPA 2>/dev/null
 ip addr del 169.254.73.1/30 dev sw-ex0 2>/dev/null; ip addr del 169.254.73.5/30 dev sw-ag0 2>/dev/null
 
-echo "== I FBA-10 INVARIANT: every rule of the rendered fence, parsed from nft -j"
-# s4e4 R6-A: the reach matrix above samples points; this arm is COMPLETE over
-# the table sw-ns loads (dev/dns-invariant.py, which states the invariant and
-# fails CLOSED on any rule shape it does not model). Fixture config: zone
-# resolvers in every competition prefix, real-shaped ones included
-# (10.0.0.0/8, 172.16.0.0/12), loaded by the real `sw-ns.py dns-egress`.
-# Reading: verdict violations whys, where whys is every VIOL reason in the
-# order the checker emits them (or its fail-closed reason when it emits none),
-# then ` reason=<r>` only if the verdict line's reason is not the first why,
-# then ` rc=<the checker's exit status>` (s4e5 D1-A reframe).
-# s4e4 R7 (Geiger outsider round 6 C1uid C2final C3v6 C4cover): the rule
-# count is NOT in the PASS reading. A kill must come from the invariant's own
-# verdict; the count is one separate arm (inv.rule_count_pinned), counted from
-# nft -j directly, never from the checker, so a kill that rests on the count
-# alone is visible as exactly that arm.
-# s4e5 D1-A reframe: a SECOND IPv6 prefix, so "first/last v6 prefix only"
-# is a distinct, killable weakening (the per-prefix loop below probes each)
-# s4e5 D1-B (Geiger O06): a NON-private prefix too (100.64.0.0/10, shared
-# address space: is_private False, never internet-routable), so "private
-# prefixes only" is a killable weakening. (Geiger O02): the part-I accounts
-# have gid != uid, so "uid read from gid" is killable.
+echo "== I FBA-10 EQUALITY: is the live fence the table sw-ns renders"
+# s4e6 reframe (DNS-LEAK-CONTRACT.md): dev/dns-invariant.py no longer judges
+# a leak. Its verdict is canonical equality between the live
+# `nft -j list table inet swarnam_dns` and sw-ns's OWN rendered ruleset,
+# loaded into a scratch netns and read back with the same nft. PASS only on
+# equality; any difference, unreadable side or doubt is FAIL. Whether the
+# rendered shape satisfies the leak contract is carried by the reach arms
+# above (parts H), never by these arms.
+# Reading: `<verdict> <reason> <fill> <live> rc=<the checker's exit status>`
+# (` framing=bad` unless there is exactly one verdict line and it is last).
+# Every change arm below loads the fence through the real `sw-ns.py
+# dns-egress`, applies ONE real change with nft, and asserts FAIL with its
+# reason AND that the change LANDED: the stateless text listing moved, read
+# by nft and cmp, never by the checker. A change nft refused reads
+# `PASS ... same`, a MISMATCH. The arm set is measured by
+# dev/invariant-mutate.py (mutants of the checker), not by these names.
+# The part-I accounts have gid != uid, and the zone resolvers sit in every
+# kind of competition prefix.
 CP="192.0.2.0/24 198.51.100.0/24 10.0.0.0/8 172.16.0.0/12 fd00:53::/64 fd00:54::/64 100.64.0.0/10"
 cat > "$RUNP/state.json" <<'JSON'
 {"dns": {"accounts": {"agent": {"uid": 2301, "gid": 2401}, "exec": {"uid": 2302, "gid": 2402}},
  "upstreams": ["203.0.113.1"], "zones": {"corp.example.": ["192.0.2.53", "198.51.100.53"], "ten.example.": ["10.10.10.53"],
  "seventeen.example.": ["172.16.5.53", "172.31.0.53"]}}}
 JSON
-# s4e5 D1-A reframe: the reading ends ` rc=<checker exit status>`, so every
-# arm pins the exit code too (a checker that prints FAIL but exits 0 is a
-# MISMATCH). SW_INVARIANT runs a mutated checker copy instead (the shipped one
-# is never written); SW_INV_SPY=<dir> saves each arm's real `nft -j` input,
-# state, prefixes and reading as <dir>/<arm>.{in,state,args,reading} for
-# dev/invariant-mutate.py to replay mutants over. INVN names the arm.
-INVC="${SW_INVARIANT:-$HERE/dns-invariant.py}"; INVN=unnamed
-inv() { local j o rc rd
-        j=$(nft -j list table inet swarnam_dns 2>/dev/null)
-        o=$(printf '%s\n' "$j" | python3 -I "$INVC" "$RUNP/state.json" $CP); rc=$?
-        rd="$(printf '%s\n' "$o" | awk '/^VIOL /{x=substr($0, index($0, " why=")+5); gsub(/ /, "", x); if(w=="")fw=x; w=w (w==""?"":",") x}
-             /^DNS-INVARIANT /{r=substr($0, index($0, " reason=")+8); gsub(/ /, "", r)
-               for(i=2;i<=NF;i++){split($i,k,"="); v[k[1]]=k[2]}
-               nv++; out=v["verdict"] " " v["violations"] " " (w==""?r:w) ((w!="" && r!=fw)?" reason=" r:"")}
+# SW_INVARIANT runs another checker copy instead (the shipped one is never
+# written). It must sit in a dev/ directory with sw-ns.py one level up.
+INVC="${SW_INVARIANT:-$HERE/dns-invariant.py}"
+inv() { local o rc
+        o=$(python3 -I "$INVC" "$RUNP/state.json"); rc=$?
+        printf '%s\n' "$o" | awk '/^DNS-INVARIANT /{for(i=2;i<=NF;i++){n=index($i,"="); v[substr($i,1,n-1)]=substr($i,n+1)}
+               nv++; out=v["verdict"] " " v["reason"] " " v["fill"] " " v["live"]}
              {last=$0}
-             END{if(nv) print out ((nv==1 && last ~ /^DNS-INVARIANT /)?"":" framing=bad")}') rc=$rc"
-        if [ -n "${SW_INV_SPY:-}" ]; then
-          printf '%s\n' "$j" > "$SW_INV_SPY/$INVN.in"; cp "$RUNP/state.json" "$SW_INV_SPY/$INVN.state"
-          echo $CP > "$SW_INV_SPY/$INVN.args"; printf '%s\n' "$rd" > "$SW_INV_SPY/$INVN.reading"
-        fi
-        printf '%s\n' "$rd"; }
+             END{printf "%s%s", (nv?out:"no_verdict"), ((nv==1 && last ~ /^DNS-INVARIANT /)?"":" framing=bad")}'
+        echo " rc=$rc"; }
 icount() { nft -j list table inet swarnam_dns | python3 -I -c 'import json,sys; d=json.load(sys.stdin)["nftables"]; print(*(sum(k in o for o in d) for k in ("rule", "chain", "set")))'; }
+# moved: the stateless text listing before and after a change (not the checker)
+snap() { nft -s list table inet swarnam_dns > "$PX/inv.$1" 2>/dev/null; }
+moved() { snap t1; cmp -s "$PX/inv.t0" "$PX/inv.t1" && echo same || echo landed; }
+FILLW=open
+# ired NAME REASON CHANGE...: the change lands and the checker reads FAIL
+# (REASON is `differs`, or the member, statement or expression the rendered
+# fence never holds and the checker therefore does not name: unknown_key:<it>)
+ired() { local n="$1" w="$2"; shift 2; fence; snap t0; eval "$*" >/dev/null 2>&1; arm "inv.$n" "FAIL $w $FILLW read rc=1 landed" "$(inv) $(moved)"; }
+# igreen NAME CHANGE...: an ERASABLE change (handles, counter values) lands
+# in the raw JSON and the checker must still read PASS (the over-flagging
+# direction: a checker that FAILs everything is a MISMATCH here)
+jsnap() { nft -j list table inet swarnam_dns > "$PX/inv.$1" 2>/dev/null; }
+igreen() { local n="$1"; shift; fence; jsnap j0; eval "$*" >/dev/null 2>&1; jsnap j1
+           arm "inv.$n" "PASS none $FILLW read rc=0 landed" "$(inv) $(cmp -s "$PX/inv.j0" "$PX/inv.j1" && echo same || echo landed)"; }
+hd() { nft -a list chain inet swarnam_dns out | grep -F -- "$1" | sed 's/.*# handle //' | head -1; }
+# reload SED: the live table, its text edited, loaded back (what a rendering
+# regression or a root edit would leave)
+reload() { local x; x=$(nft list table inet swarnam_dns) && nft delete table inet swarnam_dns && printf '%s\n' "$x" | sed "$1" | nft -f -; }
+R="nft insert rule inet swarnam_dns out"
 setup_net; mktok open >/dev/null; fence
-INVN=open_filled; arm inv.open_filled "PASS 0 none rc=0 5" "$(inv) $(nft -j list set inet swarnam_dns exec_comp_dns4 | python3 -I -c 'import json,sys; print(sum(len(o["set"].get("elem",[])) for o in json.load(sys.stdin)["nftables"] if "set" in o))')"
+arm inv.open_filled "PASS none open read rc=0 5" "$(inv) $(nft -j list set inet swarnam_dns exec_comp_dns4 | python3 -I -c 'import json,sys; print(sum(len(o["set"].get("elem",[])) for o in json.load(sys.stdin)["nftables"] if "set" in o))')"
 arm inv.rule_count_pinned "10 1 1" "$(icount)"
 # s4e5 S2: the shipped lo AND link accepts are replies-only, both uids
 # (2 lo + 2 link), none plain
 arm inv.accepts_replies_only "4 0" "$(nft list chain inet swarnam_dns out | grep -cE '(oifname "lo"|ip daddr 169\.254\.73\.[04]/30) ct state established accept$') $(nft list chain inet swarnam_dns out | grep -cE '(oifname "lo"|ip daddr 169\.254\.73\.[04]/30) accept$')"
-mktok expired_open >/dev/null; fence
-INVN=closed_empty; arm inv.closed_empty "PASS 0 none rc=0" "$(inv)"
-# GO-RED on the live kernel, one per clause the checker can emit on real
-# loader output (s4e4 R7). Each reloads the fence through `sw-ns.py
-# dns-egress`, applies ONE real mutation with nft, and asserts the checker's
-# verdict AND its exact reason list. A mutation nft refused leaves the clean
-# table, which reads "PASS 0 none": a go-red that did not land is a MISMATCH.
-ired() { local n="$1" w="$2"; shift 2; fence; eval "$*" >/dev/null 2>&1; INVN=$n; arm "inv.$n" "$w rc=1" "$(inv)"; }
-# a PASS go-red: the mutation lands (nft accepted it) and the checker must
-# still read PASS (pins the fail-SAFE direction: an over-flagging mutant)
-igreen() { local n="$1" w="$2"; shift 2; fence; eval "$*" >/dev/null 2>&1; INVN=$n; arm "inv.$n" "$w" "$(inv) $(icount)"; }
-hd() { nft -a list chain inet swarnam_dns out | grep -F "$1" | sed 's/.*# handle //'; }
-R="nft insert rule inet swarnam_dns out"
+# the old CLI is REFUSED, not ignored: it took competition PREFIX arguments
+# and checked accepts against them; nothing here does, so a caller that
+# still passes them gets FAIL, never an exit 0 it could mistake for that check
+oldcli() { local o rc; o=$(python3 -I "$INVC" "$RUNP/state.json" $CP < <(nft -j list table inet swarnam_dns)); rc=$?
+           echo "$(printf '%s\n' "$o" | grep -c '^DNS-INVARIANT verdict=FAIL reason=usage:prefix_args_removed fill=n/a live=read rules=0 diffs=0$') lines=$(printf '%s\n' "$o" | grep -c .) rc=$rc"; }
+arm inv.old_cli_form "1 lines=1 rc=1" "$(oldcli)"
+# erasable changes: PASS
+igreen reload_handles_move "fence; fence"
+igreen counter_values_move "reload 's/counter packets 0 bytes 0/counter packets 7 bytes 420/'"
+# the s4e5 outsider round's survivors (S1 S5 K2-K7 K11), each one a change to
+# the LIVE table now: the old checker read PASS on every one of them
+ired s1_priority_m200 differs "reload 's/priority filter/priority -200/'"
+ired s5_comp_set_interval differs "reload 's/type ipv4_addr\$/type ipv4_addr; flags interval/'"
+ired s5_comp_set_interval_cover differs "reload 's/type ipv4_addr\$/type ipv4_addr; flags interval/'; nft flush set inet swarnam_dns exec_comp_dns4; nft add element inet swarnam_dns exec_comp_dns4 '{ 10.0.0.0/8 }'"
+ired s5_exec_rule_no_dport differs 'nft replace rule inet swarnam_dns out handle $(hd "@exec_comp_dns4") meta skuid 2302 ip daddr @exec_comp_dns4 accept'
+ired k2_named_set_81_comp_last differs "nft add set inet swarnam_dns big '{ type ipv4_addr; elements = { $(seq -s, -f '203.0.113.%g' 1 80), 10.0.0.53 } ; }'; $R meta skuid $XU ip daddr @big accept"
+ired k3_uid_set_3 differs "$R meta skuid { 0, $AU, $XU } ip daddr 10.0.0.53 accept"
+ired k4_range_cover unknown_key:range "$R meta skuid $XU ip daddr 9.255.255.250-11.0.0.5 accept"
+ired k4_range_span2 unknown_key:range "$R meta skuid $XU ip daddr 172.15.0.0-192.169.0.0 accept"
+ired k5_oif_lo_prefixed differs "$R meta skuid $XU oifname \"lo-rq\" accept"
+ired k6_exec_named_set differs "nft add set inet swarnam_dns exec_x '{ type ipv4_addr; elements = { 10.0.0.53 } ; }'; $R meta skuid $XU ip daddr @exec_x accept"
+ired k7_l4proto_icmp differs "$R meta skuid $XU meta l4proto icmp ip daddr 10.0.0.53 accept"
+ired k7_l4proto_sctp differs "$R meta skuid $XU meta l4proto sctp ip daddr 10.0.0.53 accept"
+ired k11_v6_accept differs "$R meta skuid $XU ip6 daddr fd00:53::53 accept"
+# DNS-LEAK-CONTRACT.md P5: what the chain digest does not see
+ired p5_table_dormant differs "nft add table inet swarnam_dns '{ flags dormant; }'"
+ired p5_second_base_chain differs "nft add chain inet swarnam_dns c2 '{ type filter hook output priority -5; policy accept; }'"
+ired p5_added_set_element differs "nft add element inet swarnam_dns exec_comp_dns4 '{ 192.0.2.99 }'"
+ired p5_removed_set_element differs "nft delete element inet swarnam_dns exec_comp_dns4 '{ 192.0.2.53 }'"
+ired p5_standalone_counter unknown_kind:counter "nft add counter inet swarnam_dns c1"
+ired rule_order_moved differs 'nft delete rule inet swarnam_dns out handle $(hd "nfproto ipv6"); nft add rule inet swarnam_dns out meta nfproto ipv6 meta skuid { 2301, 2302 } drop'
+ired rule_counter_removed differs 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2301 counter") meta skuid 2301 drop'
+ired open_set_flushed differs "nft flush set inet swarnam_dns exec_comp_dns4"
+# the window ended and nothing closed it: the set is still filled, and the
+# table sw-ns would render NOW is not this one
+fence; snap t0; mktok expired_open >/dev/null
+arm inv.expired_still_filled "FAIL differs closed read rc=1" "$(inv)"
+FILLW=closed; fence
+arm inv.closed_empty "PASS none closed read rc=0" "$(inv)"
+igreen closed_reload_handles_move "fence"
+ired closed_set_refilled differs "nft add element inet swarnam_dns exec_comp_dns4 '{ 192.0.2.53 }'"
+# The s4e4/s4e5 change arms, kept as changes (window expired, set empty).
+# Under the old checker some read PASS (a rule that matches nothing, an
+# unreferenced set, a comment): under equality every one is a difference.
 # (1) the competition set: only exec's own uid may use it
-ired comp_set_agent_uid "FAIL 1 comp_set_not_exec_uid:[2301]" "$R meta skuid $AU ip daddr @exec_comp_dns4 udp dport 53 accept"
-ired comp_set_any_uid "FAIL 1 comp_set_not_exec_uid:any" "$R ip daddr @exec_comp_dns4 udp dport 53 accept"
-ired comp_set_both_uids "FAIL 1 comp_set_not_exec_uid:[2301,2302]" "$R meta skuid { $AU, $XU } ip daddr @exec_comp_dns4 tcp dport 853 accept"
-ired comp_set_missing "FAIL 1 comp_set_missing" 'nft delete rule inet swarnam_dns out handle $(hd "@exec_comp_dns4"); nft delete set inet swarnam_dns exec_comp_dns4'
+ired comp_set_agent_uid differs "$R meta skuid $AU ip daddr @exec_comp_dns4 udp dport 53 accept"
+ired comp_set_any_uid differs "$R ip daddr @exec_comp_dns4 udp dport 53 accept"
+ired comp_set_both_uids differs "$R meta skuid { $AU, $XU } ip daddr @exec_comp_dns4 tcp dport 853 accept"
+ired comp_set_missing differs 'nft delete rule inet swarnam_dns out handle $(hd "@exec_comp_dns4"); nft delete set inet swarnam_dns exec_comp_dns4'
 # (1) a competition destination by literal, whole prefix, inside one, wider
 #     than one, by range, anonymous set and named set; and IPv6
-ired comp_literal_fails "FAIL 1 comp_v4_destination" "$R meta skuid $AU ip daddr 172.16.0.0/12 udp dport 53 accept"
-ired comp_v4_literal_in_prefix "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr 172.16.5.53 tcp dport 853 accept"
-ired comp_v4_supernet "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr 172.0.0.0/8 tcp dport 853 accept"
-ired comp_v4_range "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr 172.16.5.50-172.16.5.60 accept"
-ired comp_v4_anon_set "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr { 203.0.113.9, 172.16.5.53 } accept"
-ired comp_v4_named_set "FAIL 1 comp_v4_destination" "nft add set inet swarnam_dns cn '{ type ipv4_addr; flags interval; elements = { 172.16.0.0/12 } ; }'; $R meta skuid $XU ip daddr @cn tcp dport 853 accept"
-ired comp_v6_destination "FAIL 1 comp_v6_destination" "$R meta skuid $XU ip6 daddr fd00:53::53 udp dport 53 accept"
+ired comp_literal_fails differs "$R meta skuid $AU ip daddr 172.16.0.0/12 udp dport 53 accept"
+ired comp_v4_literal_in_prefix differs "$R meta skuid $XU ip daddr 172.16.5.53 tcp dport 853 accept"
+ired comp_v4_supernet differs "$R meta skuid $XU ip daddr 172.0.0.0/8 tcp dport 853 accept"
+ired comp_v4_range unknown_key:range "$R meta skuid $XU ip daddr 172.16.5.50-172.16.5.60 accept"
+ired comp_v4_anon_set differs "$R meta skuid $XU ip daddr { 203.0.113.9, 172.16.5.53 } accept"
+ired comp_v4_named_set differs "nft add set inet swarnam_dns cn '{ type ipv4_addr; flags interval; elements = { 172.16.0.0/12 } ; }'; $R meta skuid $XU ip daddr @cn tcp dport 853 accept"
+ired comp_v6_destination differs "$R meta skuid $XU ip6 daddr fd00:53::53 udp dport 53 accept"
 # (1) an accept with no destination match at all, per family
-ired v4_any_destination "FAIL 1 v4_any_destination" "$R meta skuid $XU meta nfproto ipv4 udp dport 53 accept"
-ired v6_any_destination "FAIL 1 v6_any_destination" "$R meta skuid $XU meta nfproto ipv6 udp dport 53 accept"
+ired v4_any_destination differs "$R meta skuid $XU meta nfproto ipv4 udp dport 53 accept"
+ired v6_any_destination differs "$R meta skuid $XU meta nfproto ipv6 udp dport 53 accept"
 # (2) each DNS uid keeps a catch-all drop; a narrowed drop is not one (these
 #     keep the rule count at 10 or lower, so no count can kill them)
-ired final_drop_agent_missing "FAIL 1 no_final_drop:agent" 'nft delete rule inet swarnam_dns out handle $(hd "skuid 2301 counter")'
-ired final_drop_exec_missing "FAIL 1 no_final_drop:exec" 'nft delete rule inet swarnam_dns out handle $(hd "skuid 2302 counter")'
-ired final_drop_l4_narrowed "FAIL 1 no_final_drop:exec" 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 meta l4proto udp counter drop'
-ired final_drop_v4_narrowed "FAIL 1 no_final_drop:agent" 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2301 counter") meta skuid 2301 meta nfproto ipv4 counter drop'
-ired final_drop_dst_narrowed "FAIL 1 no_final_drop:agent" 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2301 counter") meta skuid 2301 ip daddr 0.0.0.0/0 counter drop'
-ired final_drop_lo_narrowed "FAIL 1 no_final_drop:exec" 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 oifname "lo" counter drop'
-ired empty_table "FAIL 3 no_final_drop:agent,no_final_drop:exec,empty_table" "nft flush chain inet swarnam_dns out"
+ired final_drop_agent_missing differs 'nft delete rule inet swarnam_dns out handle $(hd "skuid 2301 counter")'
+ired final_drop_exec_missing differs 'nft delete rule inet swarnam_dns out handle $(hd "skuid 2302 counter")'
+ired final_drop_l4_narrowed differs 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 meta l4proto udp counter drop'
+ired final_drop_v4_narrowed differs 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2301 counter") meta skuid 2301 meta nfproto ipv4 counter drop'
+ired final_drop_dst_narrowed differs 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2301 counter") meta skuid 2301 ip daddr 0.0.0.0/0 counter drop'
+ired final_drop_lo_narrowed differs 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 oifname "lo" counter drop'
+ired empty_table differs "nft flush chain inet swarnam_dns out"
 # FAIL CLOSED: every unmodelled shape nft can really load
-ired unknown_shape_fails_closed "FAIL 1 unknown_match:meta.mark" "$R meta mark 0x1 accept"
-ired unknown_expr "FAIL 1 unknown_expr:log" "$R meta skuid $XU log accept"
-ired unknown_no_verdict "FAIL 1 unknown_expr:no_verdict" "$R meta skuid $XU counter"
-ired unknown_op_neq "FAIL 1 unknown_op:!=" "$R meta skuid $XU ip daddr != 203.0.113.0/24 accept"
-ired unknown_op_in "FAIL 1 unknown_op:in" "$R meta skuid $XU tcp flags syn accept"
+ired unknown_shape_fails_closed differs "$R meta mark 0x1 accept"
+ired unknown_expr unknown_key:log "$R meta skuid $XU log accept"
+ired unknown_no_verdict differs "$R meta skuid $XU counter"
+ired unknown_op_neq differs "$R meta skuid $XU ip daddr != 203.0.113.0/24 accept"
+ired unknown_op_in differs "$R meta skuid $XU tcp flags syn accept"
 # s4e5 S2: the one ct match modelled is `ct state established`; it confines
 # no destination and narrows a drop. Every other ct key, op or state fails closed
-ired ct_est_accept_any_destination "FAIL 2 v4_any_destination,v6_any_destination" "$R meta skuid $XU ct state established accept"
-ired ct_est_final_drop_narrowed "FAIL 1 no_final_drop:exec" 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 ct state established counter drop'
-ired unknown_ct_state_related "FAIL 1 unknown_value:ct_state" "$R meta skuid $XU oifname \"lo\" ct state established,related accept"
-ired unknown_ct_state_new "FAIL 1 unknown_value:ct_state" "$R meta skuid $XU oifname \"lo\" ct state new accept"
-ired unknown_ct_op_neq "FAIL 1 unknown_op:ct:!=" "$R meta skuid $XU oifname \"lo\" ct state != established accept"
-ired unknown_ct_op_eq "FAIL 1 unknown_op:ct:==" "$R meta skuid $XU oifname \"lo\" ct state == established accept"
-ired unknown_ct_key "FAIL 1 unknown_match:ct" "$R meta skuid $XU oifname \"lo\" ct mark 0x1 accept"
-ired unknown_ct_dir_key "FAIL 1 unknown_match:ct" "$R meta skuid $XU ct original ip saddr 203.0.113.9 accept"
-ired unknown_skuid_range "FAIL 1 unknown_value:skuid" "$R meta skuid 2300-2310 ip daddr 203.0.113.1 accept"
-ired unknown_nfproto_value "FAIL 1 unknown_value:nfproto" "$R meta nfproto 7 drop"
-ired unknown_oifname_set "FAIL 1 unknown_value:oifname" "$R meta skuid $XU oifname { \"lo\", \"sw-rq0\" } accept"
-ired unknown_payload_raw "FAIL 1 unknown_match:payload" "$R meta skuid $XU @nh,16,16 0x1 accept"
-ired unknown_payload_field "FAIL 1 unknown_match:payload.ip.saddr" "$R meta skuid $XU ip saddr 203.0.113.9 accept"
-ired unknown_left "FAIL 1 unknown_match:left" "$R meta skuid $XU ip daddr . tcp dport { 172.16.5.53 . 853 } accept"
-ired unknown_two_daddr "FAIL 1 unknown_match:two_daddr" "$R meta skuid $XU ip daddr 203.0.113.0/24 ip daddr 203.0.113.1 accept"
-ired unknown_daddr_value "FAIL 1 unknown_value:daddr" "nft add set inet swarnam_dns cs '{ type ipv4_addr; counter; elements = { 203.0.113.9 } ; }'; $R meta skuid $XU ip daddr @cs accept"
-ired unknown_set_flags "FAIL 1 unknown_value:set_flags" "nft add set inet swarnam_dns ts '{ type ipv4_addr; flags timeout; }'"
-ired unknown_comp_set_type "FAIL 1 unknown_value:comp_set_type" "nft flush chain inet swarnam_dns out; nft delete set inet swarnam_dns exec_comp_dns4; nft add set inet swarnam_dns exec_comp_dns4 '{ type ipv6_addr; }'"
-ired unknown_object "FAIL 1 unknown_object:counter" "nft add counter inet swarnam_dns c1"
-ired unknown_chain_regular "FAIL 1 unknown_chain:gx" "nft add chain inet swarnam_dns gx"
-ired unknown_chain_nat "FAIL 1 unknown_chain:nx" "nft add chain inet swarnam_dns nx '{ type nat hook output priority -100; }'"
-ired unknown_chain_input "FAIL 1 unknown_chain:ix" "nft add chain inet swarnam_dns ix '{ type filter hook input priority 0; }'"
+ired ct_est_accept_any_destination differs "$R meta skuid $XU ct state established accept"
+ired ct_est_final_drop_narrowed differs 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 ct state established counter drop'
+ired unknown_ct_state_related shape:expression "$R meta skuid $XU oifname \"lo\" ct state established,related accept"
+ired unknown_ct_state_new differs "$R meta skuid $XU oifname \"lo\" ct state new accept"
+ired unknown_ct_op_neq differs "$R meta skuid $XU oifname \"lo\" ct state != established accept"
+ired unknown_ct_op_eq differs "$R meta skuid $XU oifname \"lo\" ct state == established accept"
+ired unknown_ct_key differs "$R meta skuid $XU oifname \"lo\" ct mark 0x1 accept"
+ired unknown_ct_dir_key unknown_key:ct "$R meta skuid $XU ct original ip saddr 203.0.113.9 accept"
+ired unknown_skuid_range unknown_key:range "$R meta skuid 2300-2310 ip daddr 203.0.113.1 accept"
+ired unknown_nfproto_value differs "$R meta nfproto 7 drop"
+ired unknown_oifname_set differs "$R meta skuid $XU oifname { \"lo\", \"sw-rq0\" } accept"
+ired unknown_payload_raw unknown_key:payload "$R meta skuid $XU @nh,16,16 0x1 accept"
+ired unknown_payload_field differs "$R meta skuid $XU ip saddr 203.0.113.9 accept"
+ired unknown_left unknown_key:concat "$R meta skuid $XU ip daddr . tcp dport { 172.16.5.53 . 853 } accept"
+ired unknown_two_daddr differs "$R meta skuid $XU ip daddr 203.0.113.0/24 ip daddr 203.0.113.1 accept"
+ired unknown_daddr_value unknown_key:stmt "nft add set inet swarnam_dns cs '{ type ipv4_addr; counter; elements = { 203.0.113.9 } ; }'; $R meta skuid $XU ip daddr @cs accept"
+ired unknown_set_flags differs "nft add set inet swarnam_dns ts '{ type ipv4_addr; flags timeout; }'"
+ired unknown_comp_set_type differs "nft flush chain inet swarnam_dns out; nft delete set inet swarnam_dns exec_comp_dns4; nft add set inet swarnam_dns exec_comp_dns4 '{ type ipv6_addr; }'"
+ired unknown_object unknown_kind:counter "nft add counter inet swarnam_dns c1"
+ired unknown_chain_regular differs "nft add chain inet swarnam_dns gx"
+ired unknown_chain_nat differs "nft add chain inet swarnam_dns nx '{ type nat hook output priority -100; }'"
+ired unknown_chain_input differs "nft add chain inet swarnam_dns ix '{ type filter hook input priority 0; }'"
 # s4e5 D1-A reframe: arms an AUTOMATED mutator (dev/invariant-mutate.py:
 # AST operator flips, element/endpoint/prefix slicing, forced branches,
 # deleted statements, exit codes) proved missing. Geiger round-7 nine first.
-ired comp_v4_anon_set_middle "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr { 9.9.9.9, 172.16.5.53, 203.0.113.9 } accept"
-ired comp_v4_anon_set_last "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr { 9.9.9.9, 10.10.10.53 } accept"
-ired comp_v6_supernet "FAIL 1 comp_v6_destination" "$R meta skuid $XU ip6 daddr fd00::/16 accept"
+ired comp_v4_anon_set_middle differs "$R meta skuid $XU ip daddr { 9.9.9.9, 172.16.5.53, 203.0.113.9 } accept"
+ired comp_v4_anon_set_last differs "$R meta skuid $XU ip daddr { 9.9.9.9, 10.10.10.53 } accept"
+ired comp_v6_supernet differs "$R meta skuid $XU ip6 daddr fd00::/16 accept"
 # one literal inside EVERY declared prefix, in the list's order and again in
 # the REVERSED order (a "skip the first/last v4|v6 prefix" weakening drops a
 # different family's edge in each order); the reversed list also spells 10/8
@@ -1498,60 +1542,94 @@ CPR="100.64.0.0/10 fd00:54::/64 fd00:53::/64 172.16.0.0/12 10.1.2.3/8 198.51.100
 pfx_arms() { local tag=$1 i=0 p a; shift
   for p in "$@"; do i=$((i+1))
     a=$(python3 -I -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1], strict=False); print(n.network_address+min(53,n.num_addresses-1))' "$p")
-    case $p in *:*) ired "${tag}_$i" "FAIL 1 comp_v6_destination" "$R meta skuid $XU ip6 daddr $a udp dport 53 accept";;
-               *) ired "${tag}_$i" "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr $a udp dport 53 accept";; esac
+    case $p in *:*) ired "${tag}_$i" differs "$R meta skuid $XU ip6 daddr $a udp dport 53 accept";;
+               *) ired "${tag}_$i" differs "$R meta skuid $XU ip daddr $a udp dport 53 accept";; esac
   done; }
 pfx_arms comp_prefix $CP
 CP="$CPR" pfx_arms comp_prefix_rev $CPR
-# s4e5 D1-B: the PREFIX guard. A family with no declared prefix (or none at
-# all) is a named FAIL, never a PASS, even with a leak of that family loaded
-CP="" ired prefix_none "FAIL 1 unknown_input:no_prefix" "$R meta skuid $XU ip daddr 172.16.5.53 accept"
-CP="fd00:53::/64" ired prefix_v6_only "FAIL 1 unknown_input:no_v4_prefix" "$R meta skuid $XU ip daddr 172.16.5.53 accept"
-CP="172.16.0.0/12" ired prefix_v4_only "FAIL 1 unknown_input:no_v6_prefix" "$R meta skuid $XU ip6 daddr fd00:53::53 accept"
-ired comp_v4_range_low_edge "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr 172.15.255.252-172.16.0.0 accept"
-ired comp_v4_range_high_edge "FAIL 1 comp_v4_destination" "$R meta skuid $XU ip daddr 172.31.255.255-172.32.0.3 accept"
-ired oif_other_accept "FAIL 2 v4_any_destination,v6_any_destination" "$R meta skuid $XU oifname \"sw-rq0\" accept"
-ired familyless_accept "FAIL 2 v4_any_destination,v6_any_destination" "$R meta skuid $XU udp dport 53 accept"
-ired final_drop_two_uids "FAIL 2 no_final_drop:agent,no_final_drop:exec" 'nft delete rule inet swarnam_dns out handle $(hd "skuid 2301 counter"); nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2301 meta skuid 2302 counter drop'
-igreen nfproto_both_matches_nothing "PASS 0 none rc=0 11 1 1" "$R meta nfproto ipv4 meta nfproto ipv6 accept"
+ired comp_v4_range_low_edge unknown_key:range "$R meta skuid $XU ip daddr 172.15.255.252-172.16.0.0 accept"
+ired comp_v4_range_high_edge unknown_key:range "$R meta skuid $XU ip daddr 172.31.255.255-172.32.0.3 accept"
+ired oif_other_accept differs "$R meta skuid $XU oifname \"sw-rq0\" accept"
+ired familyless_accept differs "$R meta skuid $XU udp dport 53 accept"
+ired final_drop_two_uids differs 'nft delete rule inet swarnam_dns out handle $(hd "skuid 2301 counter"); nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2301 meta skuid 2302 counter drop'
+ired nfproto_both_matches_nothing differs "$R meta nfproto ipv4 meta nfproto ipv6 accept"
 # ... then the mutator's own survivors. A rule that matches no packet is no
 # leak (PASS, and the count proves it landed); every set element position,
 # range edge and value shape nft really emits; narrowed drops; benign objects.
-igreen two_uids_accept_matches_nothing "PASS 0 none rc=0 11 1 1" "$R meta skuid $AU meta skuid $XU ip daddr 172.16.5.53 accept"
-igreen v4_daddr_nfproto6_matches_nothing "PASS 0 none rc=0 11 1 1" "$R meta skuid $XU ip daddr 172.16.5.53 meta nfproto ipv6 accept"
-igreen v6_outside_accept "PASS 0 none rc=0 11 1 1" "$R meta skuid $XU ip6 daddr 2001:db8::53 udp dport 53 accept"
-igreen rule_comment "PASS 0 none rc=0 11 1 1" "$R meta skuid $XU ip daddr 203.0.113.9 udp dport 53 accept comment \"probe\""
-igreen set_v6_unreferenced "PASS 0 none rc=0 10 1 2" "nft add set inet swarnam_dns s6 '{ type ipv6_addr; }'"
-igreen set_constant_flag "PASS 0 none rc=0 10 1 2" "nft add set inet swarnam_dns kc '{ type ipv4_addr; flags constant; elements = { 203.0.113.9 } ; }'"
-igreen final_drop_uidless "PASS 0 none rc=0 9 1 1" 'nft delete rule inet swarnam_dns out handle $(hd "skuid 2301 counter"); nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") counter drop'
-igreen comp_set_counter_elems "PASS 0 none rc=0 3 1 1" "nft flush chain inet swarnam_dns out; nft delete set inet swarnam_dns exec_comp_dns4; nft add set inet swarnam_dns exec_comp_dns4 '{ type ipv4_addr; counter; elements = { 172.16.5.53 } ; }'; nft add rule inet swarnam_dns out meta skuid $XU ip daddr @exec_comp_dns4 udp dport 53 accept; nft add rule inet swarnam_dns out meta skuid $AU counter drop; nft add rule inet swarnam_dns out meta skuid $XU counter drop"
-ired comp_v6_anon_set_last "FAIL 1 comp_v6_destination" "$R meta skuid $XU ip6 daddr { 2001:db8::1, fd00:53::53 } accept"
-ired comp_v6_anon_set_first "FAIL 1 comp_v6_destination" "$R meta skuid $XU ip6 daddr { fd00:53::53, fe80::1 } accept"
-ired comp_v4_named_set_multi "FAIL 1 comp_v4_destination" "nft add set inet swarnam_dns cnm '{ type ipv4_addr; flags interval; elements = { 9.9.9.9, 172.15.255.252-172.16.0.0, 203.0.113.9 } ; }'; $R meta skuid $XU ip daddr @cnm accept"
-ired comp_v4_named_set_high_edge "FAIL 1 comp_v4_destination" "nft add set inet swarnam_dns cnh '{ type ipv4_addr; flags interval; elements = { 172.31.255.255-172.32.0.3 } ; }'; $R meta skuid $XU ip daddr @cnh accept"
-ired nfproto_set_any "FAIL 2 v4_any_destination,v6_any_destination" "$R meta skuid $XU meta nfproto { ipv4, ipv6 } udp dport 53 accept"
-ired final_drop_dport_narrowed "FAIL 1 no_final_drop:exec" 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 udp dport 53 counter drop'
-ired final_drop_oif_narrowed "FAIL 1 no_final_drop:exec" 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 oifname "sw-rq0" counter drop'
-ired unknown_skuid_set_range_first "FAIL 1 unknown_value:skuid" "$R meta skuid { 2300-2310, 2400 } ip daddr 203.0.113.1 accept"
-ired unknown_skuid_set_range_last "FAIL 1 unknown_value:skuid" "$R meta skuid { 2290, 2300-2310 } ip daddr 203.0.113.1 accept"
-ired unknown_nfproto_set_mixed_first "FAIL 1 unknown_value:nfproto" "$R meta nfproto { ipv4, 7 } accept"
-ired unknown_nfproto_set_mixed_last "FAIL 1 unknown_value:nfproto" "$R meta nfproto { 3, ipv6 } accept"
-ired unknown_nfproto_range "FAIL 1 unknown_value:nfproto" "$R meta nfproto 2-10 accept"
-ired unknown_nfproto_set_range "FAIL 1 unknown_value:nfproto" "$R meta nfproto { 2, 3-5 } accept"
-ired unknown_payload_ether "FAIL 1 unknown_match:payload.ether.daddr" "$R meta skuid $XU ether daddr 00:11:22:33:44:55 accept"
-ired unknown_payload_sport "FAIL 1 unknown_match:payload.udp.sport" "$R meta skuid $XU ip daddr 203.0.113.1 udp sport 53 accept"
-ired unknown_payload_sctp "FAIL 1 unknown_match:payload.sctp.dport" "$R meta skuid $XU ip daddr 203.0.113.1 sctp dport 53 accept"
-igreen empty_named_set_v4 "PASS 0 none rc=0 11 1 2" "nft add set inet swarnam_dns e0 '{ type ipv4_addr; }'; $R meta skuid $XU ip daddr @e0 accept"
-igreen empty_named_set_v6 "PASS 0 none rc=0 11 1 2" "nft add set inet swarnam_dns e6 '{ type ipv6_addr; }'; $R meta skuid $XU ip6 daddr @e6 accept"
-igreen chain_policy_drop "PASS 0 none rc=0 10 2 1" "nft add chain inet swarnam_dns pd '{ type filter hook output priority 10; policy drop; }'"
-ired table_absent "FAIL 1 unknown_input:JSONDecodeError" "nft delete table inet swarnam_dns"
+ired two_uids_accept_matches_nothing differs "$R meta skuid $AU meta skuid $XU ip daddr 172.16.5.53 accept"
+ired v4_daddr_nfproto6_matches_nothing differs "$R meta skuid $XU ip daddr 172.16.5.53 meta nfproto ipv6 accept"
+ired v6_outside_accept differs "$R meta skuid $XU ip6 daddr 2001:db8::53 udp dport 53 accept"
+ired rule_comment differs "$R meta skuid $XU ip daddr 203.0.113.9 udp dport 53 accept comment \"probe\""
+ired set_v6_unreferenced differs "nft add set inet swarnam_dns s6 '{ type ipv6_addr; }'"
+ired set_constant_flag differs "nft add set inet swarnam_dns kc '{ type ipv4_addr; flags constant; elements = { 203.0.113.9 } ; }'"
+ired final_drop_uidless differs 'nft delete rule inet swarnam_dns out handle $(hd "skuid 2301 counter"); nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") counter drop'
+ired comp_set_counter_elems unknown_key:stmt "nft flush chain inet swarnam_dns out; nft delete set inet swarnam_dns exec_comp_dns4; nft add set inet swarnam_dns exec_comp_dns4 '{ type ipv4_addr; counter; elements = { 172.16.5.53 } ; }'; nft add rule inet swarnam_dns out meta skuid $XU ip daddr @exec_comp_dns4 udp dport 53 accept; nft add rule inet swarnam_dns out meta skuid $AU counter drop; nft add rule inet swarnam_dns out meta skuid $XU counter drop"
+ired comp_v6_anon_set_last differs "$R meta skuid $XU ip6 daddr { 2001:db8::1, fd00:53::53 } accept"
+ired comp_v6_anon_set_first differs "$R meta skuid $XU ip6 daddr { fd00:53::53, fe80::1 } accept"
+ired comp_v4_named_set_multi unknown_key:range "nft add set inet swarnam_dns cnm '{ type ipv4_addr; flags interval; elements = { 9.9.9.9, 172.15.255.252-172.16.0.0, 203.0.113.9 } ; }'; $R meta skuid $XU ip daddr @cnm accept"
+ired comp_v4_named_set_high_edge unknown_key:range "nft add set inet swarnam_dns cnh '{ type ipv4_addr; flags interval; elements = { 172.31.255.255-172.32.0.3 } ; }'; $R meta skuid $XU ip daddr @cnh accept"
+ired nfproto_set_any differs "$R meta skuid $XU meta nfproto { ipv4, ipv6 } udp dport 53 accept"
+ired final_drop_dport_narrowed differs 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 udp dport 53 counter drop'
+ired final_drop_oif_narrowed differs 'nft replace rule inet swarnam_dns out handle $(hd "skuid 2302 counter") meta skuid 2302 oifname "sw-rq0" counter drop'
+ired unknown_skuid_set_range_first unknown_key:range "$R meta skuid { 2300-2310, 2400 } ip daddr 203.0.113.1 accept"
+ired unknown_skuid_set_range_last unknown_key:range "$R meta skuid { 2290, 2300-2310 } ip daddr 203.0.113.1 accept"
+ired unknown_nfproto_set_mixed_first differs "$R meta nfproto { ipv4, 7 } accept"
+ired unknown_nfproto_set_mixed_last differs "$R meta nfproto { 3, ipv6 } accept"
+ired unknown_nfproto_range unknown_key:range "$R meta nfproto 2-10 accept"
+ired unknown_nfproto_set_range unknown_key:range "$R meta nfproto { 2, 3-5 } accept"
+ired unknown_payload_ether differs "$R meta skuid $XU ether daddr 00:11:22:33:44:55 accept"
+ired unknown_payload_sport differs "$R meta skuid $XU ip daddr 203.0.113.1 udp sport 53 accept"
+ired unknown_payload_sctp differs "$R meta skuid $XU ip daddr 203.0.113.1 sctp dport 53 accept"
+ired empty_named_set_v4 differs "nft add set inet swarnam_dns e0 '{ type ipv4_addr; }'; $R meta skuid $XU ip daddr @e0 accept"
+ired empty_named_set_v6 differs "nft add set inet swarnam_dns e6 '{ type ipv6_addr; }'; $R meta skuid $XU ip6 daddr @e6 accept"
+ired chain_policy_drop differs "nft add chain inet swarnam_dns pd '{ type filter hook output priority 10; policy drop; }'"
+ired table_absent live_unreadable:rc=1 "nft delete table inet swarnam_dns"
+
+# DNS-LEAK-CONTRACT.md P1: no socket exists before the uid drop. The fence
+# keys on `meta skuid`, the socket CREATOR's uid, so an instance that started
+# as root and dropped later would be unfenced, with no change to the ruleset.
+# The control is the launcher: the real `_start_unbound` execs unbound THROUGH
+# `setpriv --reuid`, and the rendered conf says `username: ""` (unbound must
+# not expect to start as root and drop). Here a stand-in `unbound` on PATH
+# reports what the real launcher gave it, while the launcher holds a socket
+# of its own: the image starts as the instance uid and inherits stdio only.
+LF=$(mktemp -d /tmp/sw-launch.XXXXXX); chmod 755 "$LF"
+printf '#!/bin/sh\nexit 0\n' > "$LF/unbound-checkconf"
+cat > "$LF/unbound" <<'PY'
+#!/usr/bin/env python3
+import os, time
+fds = sorted(int(x) for x in os.listdir("/proc/self/fd"))[:-1]     # minus the listing's own fd
+print("LAUNCHED uid=%d euid=%d gid=%d fds=%s argv=%s" % (os.getuid(), os.geteuid(), os.getgid(),
+      ",".join(map(str, fds)), "+".join(os.sys.argv[1:2])), flush=True)
+time.sleep(2)
+PY
+chmod 755 "$LF/unbound" "$LF/unbound-checkconf"
+launch() { PATH="$LF:$PATH" python3 -I - "$G" "$PX/lrun" <<'PY' 2>&1
+import importlib.util, os, socket, sys, time
+spec = importlib.util.spec_from_file_location("sw_ns_launch", os.path.join(sys.argv[1], "sw-ns.py"))
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+run = sys.argv[2]; os.makedirs(run, exist_ok=True)
+held = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)    # root's own socket: must not be inherited
+conf = m.unbound_conf("agent", "169.254.73.5", "169.254.73.4/30", ["203.0.113.1"], {}, m.dns_dir(run, "agent"), "/nonexistent.py")
+m._start_unbound(run, "agent", conf, {}, acct={"uid": 2301, "gid": 2401})
+out = ""
+for _ in range(50):
+    out = open(os.path.join(m.dns_dir(run, "agent"), "stderr.log")).read()
+    if "LAUNCHED" in out:
+        break
+    time.sleep(0.1)
+print(conf.count('  username: ""\n'), held.fileno() > 2, ([l for l in out.splitlines() if l.startswith("LAUNCHED")] or ["not_launched"])[-1])
+PY
+}
+arm launcher.uid_drop_before_exec "1 True LAUNCHED uid=2301 euid=2301 gid=2401 fds=0,1,2 argv=-d" "$(launch)"
+rm -rf "$LF"
 nft delete table inet swarnam_dns 2>/dev/null; rm -f "$RUNP/state.json"
 ip link del sw-rq0 2>/dev/null; for p in $(cat "$CG/other/cgroup.procs"); do kill -9 "$p" 2>/dev/null; done
 
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=306
+PINNED_ARMS=331
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1
