@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # r1-postfence-rewrite.sh -- operator-run ROOT arms for Shielding's R1 residual
-# (s4e5 cure review, corrected in the s4e5 triage; re-measured in s4e7):
+# (s4e5 cure review, corrected in the s4e5 triage; re-measured in s4e7;
+# updated for the s4e7 egress-interface cure 1df8745, Shielding cure review):
 # rewrites and reroutes that act on a swdns uid's packet AFTER the DNS egress
 # fence (`inet swarnam_dns`, chain `out`, filter hook output priority 0) has
 # judged it. The rootless suite cannot load the payload rewriters: the kernel
@@ -28,28 +29,39 @@
 # compares the host netns ruleset, rules, qdiscs and link names before/after.
 #
 # WHAT THE ARMS MEAN. The fence is the PRODUCTION rendering: `dns_egress_ruleset`
-# imported from tools/guard/sw-ns.py, keyed on the REAL swdns uids, loaded
+# imported from tools/guard/sw-ns.py, keyed on the REAL swdns uids, rendered
+# against this rig's internet interface sw-rq0 (`inet_if`, the s4e7 egress
+# pins: upstream accepts `oifname "sw-rq0"`, exec's competition accept
+# `oifname != "sw-rq0"`, link accepts their own link), loaded
 # with the competition set EMPTY (a closed window, the case that matters)
-# unless an arm says open. Senders run as those uids under the production
+# unless an arm says open. A render or load that fails ends the run as FAIL
+# (never a silent empty load). Senders run as those uids under the production
 # setpriv shape (bounding set net_bind_service only, no_new_privs). Arrival is
 # counted at the receiver (prerouting counters in the receiving netns), never
 # inferred from a reply. Each arm prints
 #   ARM <name> want=<v> got=<v> ok|MISMATCH
-# A value names the receiver counters that moved (up, m1, nm, m2, cup, lnk)
+# A value names the receiver counters that moved (up, m1, nm, gcp, m2, cup, lnk)
 # or DROPPED; `load=<rc>` is the rewriter's load status (non-zero = the kernel
 # refused it); `status=` is dns_fence_status() -- what verify row dns_fence and
 # the watchdog read -- on the private table.
 #
-# The `want` values are the s4e7 R1 record: a rewriter BEFORE the fence is
-# judged on the rewritten destination (DROPPED); a rewriter AFTER it reaches a
-# competition address while dns_fence still reads ok (GAP: contract P6, out of
-# model, root only). A PASS means "this kernel behaves as the record says",
+# The `want` values are the s4e7 R1 record, updated for the egress pins: a
+# rewriter BEFORE the fence is judged on the rewritten destination (DROPPED);
+# a rewriter AFTER it reaches a competition address while dns_fence still
+# reads ok (GAP: contract P6, out of model, root only). The pins move four
+# wants against the s4e7 R1 record, each measured rootless at 1df8745:
+# base.open and f2.legit (m1 is routed via the internet interface, so exec's
+# competition accept no longer passes it: B1), f2.route_mark_reroute (the
+# second fence's pinned upstream rule no longer matches a packet rerouted to
+# the competition segment), and egif.{shut,open,f2shut} (E1 closed). A PASS means "this kernel behaves as the record says",
 # NOT "the fence is safe against root". A MISMATCH names what differs: e.g.
 # got=load=1 on a payload arm means this kernel refuses that rewriter even for
 # root, so that GAP does not exist here. Report it; do not edit the want.
 #
 # Groups:
-#   setup.*  the uids are distinct and nonzero; the probe really sends as them
+#   setup.*  the uids are distinct and nonzero; the probe really sends as them;
+#            sw-ns renders no fence without an internet interface; the loaded
+#            fence carries every egress pin
 #   cap.*    capability control: unfenced, every destination is reachable
 #   base.*   production fence, shut and open, no rewriter
 #   rw.*     one foreign rewriter each, fence shut. The operator's (uid 0)
@@ -61,8 +73,13 @@
 #            own egress interface (SO_BINDTODEVICE, IP_UNICAST_IF, IP_PKTINFO
 #            ifindex) and sends to the ALLOWED upstream address, or "replies"
 #            on an established link flow, out the competition segment, where a
-#            competition-side host that claims the address receives it. Plus
-#            the oifname-pin cure prototype
+#            competition-side host that claims the address receives it; and
+#            exec's competition accept (a resolver routed via the internet
+#            interface, one forced out it, one on the competition segment).
+#            Under the production pins every such send is DROPPED; the
+#            go-red (`gored*`: the production text with the five pins
+#            removed, asserted landed) reads the leak, so the pins are what
+#            drop it
 #   host.*   the host netns is unchanged
 set -u
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
@@ -209,9 +226,21 @@ sp = importlib.util.spec_from_file_location("swns", G + "/sw-ns.py")
 ns = importlib.util.module_from_spec(sp); sp.loader.exec_module(ns)
 XU, XG, AU, AG = (int(x) for x in sys.argv[3:7])
 ACCT = {"agent": {"uid": AU, "gid": AG}, "exec": {"uid": XU, "gid": XG}}
-if mode in ("open", "shut", "f2open", "f2shut"):
-    text = ns.dns_egress_ruleset(ACCT, {}, ["198.18.0.53"], {"corp.example.": ["10.10.10.53", "10.20.20.53"]},
-                                 mode.endswith("open"))
+INET = "sw-rq0"                   # this rig's internet interface (the upstream's route)
+ZONES = {"corp.example.": ["10.10.10.53", "10.20.20.53"]}
+PINS = ('oifname != "%s" ' % INET, 'oifname "%s" ' % INET, 'oifname "sw-ex0" ', 'oifname "sw-ag0" ')
+if mode == "none":                # s4e7: no internet interface, no fence (never an unpinned one)
+    try:
+        ns.dns_egress_ruleset(ACCT, {}, ["198.18.0.53"], ZONES, True)
+        print("RENDERED")
+    except ns.NsError as x:
+        print("NsError:%s" % x)
+elif mode in ("open", "shut", "f2open", "f2shut", "goredopen", "goredshut"):
+    # any render failure raises here: exit status non-zero, nothing on stdout
+    text = ns.dns_egress_ruleset(ACCT, {}, ["198.18.0.53"], ZONES, mode.endswith("open"), inet_if=INET)
+    if mode.startswith("gored"):  # go-red: the production text with the five egress pins removed
+        for p in PINS:
+            text = text.replace(p, "")
     if mode.startswith("f2"):     # PROTOTYPE second fence: the same rule lines at postrouting 300
         body = text.split("\tchain out {\n", 1)[1].split("\n\t}\n}", 1)[0].split("\n")
         rules = [l for l in body if "type filter hook output" not in l]
@@ -228,16 +257,19 @@ PY
 ID="$XU $XG $AU $AG"
 fence() { python3 -I $T/fence.py "$G" "$1" $ID; }
 FD=
-load() { # shut|open|f2shut|f2open|pinshut|pinopen
-  case $1 in
-    pin*) fence ${1#pin} | sed \
-            -e "s/\(meta skuid [0-9]*\) ip daddr { $UP }/\1 oifname \"sw-rq0\" ip daddr { $UP }/" \
-            -e 's/\(meta skuid [0-9]*\) ip daddr 169.254.73.0\/30 ct state/\1 oifname "sw-ex0" ip daddr 169.254.73.0\/30 ct state/' \
-            -e 's/\(meta skuid [0-9]*\) ip daddr 169.254.73.4\/30 ct state/\1 oifname "sw-ag0" ip daddr 169.254.73.4\/30 ct state/' | nft -f - ;;
-    *) fence $1 | nft -f - ;;
-  esac || { echo "SW-ROOT-R1-INNER arms=$N fail=$((F+1)) reason=fence_load_failed:$1"; exit 1; }
+load() { # shut|open|f2shut|f2open|goredshut|goredopen
+  # Render to a file first: a render that raises (sw-ns refuses an unpinned
+  # fence) must FAIL the run, never feed an empty transaction to nft (a
+  # `fence | nft -f -` pipe takes nft's status and loads nothing silently).
+  rm -f $T/fence.nft
+  fence "$1" > $T/fence.nft && [ -s $T/fence.nft ] && grep -q '^table inet swarnam_dns {' $T/fence.nft \
+    || { echo "SW-ROOT-R1-INNER arms=$N fail=$((F+1)) reason=fence_render_failed:$1"; exit 1; }
+  nft -f $T/fence.nft || { echo "SW-ROOT-R1-INNER arms=$N fail=$((F+1)) reason=fence_load_failed:$1"; exit 1; }
   FD=$(fence digest); }
 status() { python3 -I $T/fence.py "$G" status $ID "$FD"; }
+# the egress pins in the LIVE chain: upstream (2), exec competition (1), exec link (1), agent link (1)
+pins() { local c; c=$(nft list chain inet swarnam_dns out 2>/dev/null)
+  echo "$(printf '%s\n' "$c" | grep -c "oifname \"sw-rq0\" ip daddr $UP ") $(printf '%s\n' "$c" | grep -c "skuid $XU oifname != \"sw-rq0\" ip daddr @exec_comp_dns4") $(printf '%s\n' "$c" | grep -c "skuid $XU oifname \"sw-ex0\" ip daddr 169.254.73.0/30 ct state established accept") $(printf '%s\n' "$c" | grep -c "skuid $AU oifname \"sw-ag0\" ip daddr 169.254.73.4/30 ct state established accept")"; }
 
 # ---- topology (all inside this private netns) ----------------------------
 ip link set lo up
@@ -260,10 +292,12 @@ table inet cnt {
   counter up {}
   counter m1 {}
   counter nm {}
+  counter gcp {}
   chain pre { type filter hook prerouting priority -400; policy accept;
     ip daddr $UP counter name "up"
     ip daddr $M1 counter name "m1"
     ip daddr $NM counter name "nm"
+    ip daddr $CPX counter name "gcp"
   }
 }
 E
@@ -333,13 +367,18 @@ rwarm() { local name=$1 fv=$2 r=$3 want=$4 lrc
 
 # ---- setup / capability / baseline -----------------------------------------
 arm setup.uids_distinct "1 $XU $AU" "$([ "$XU" != "$AU" ] && [ "$XU" != 0 ] && [ "$AU" != 0 ] && echo 1 || echo 0) $(asu $XU $XG id -u) $(asu $AU $AG id -u)"
+arm setup.no_interface_no_fence "NsError:dns_internet_interface_unknown" "$(python3 -I $T/fence.py "$G" none $ID)"
 nft delete table inet swarnam_dns 2>/dev/null
 arm cap.unfenced "up m1 nm m2 / up nm" "$(land $XU $UP) $(land $XU $M1) $(land $XU $NM) $(land $XU $CPX) / $(land $AU $UP) $(land $AU $NM)"
 load shut
+arm setup.fence_pinned "2 1 1 1" "$(pins)"
 arm base.shut "up DROPPED DROPPED DROPPED / up DROPPED / nm status=ok" \
   "$(land $XU $UP) $(land $XU $M1) $(land $XU $NM) $(land $XU $CPX) / $(land $AU $UP) $(land $AU $M1) / $(land 0 $NM) status=$(status)"
 load open
-arm base.open "up m1 DROPPED m2 / up DROPPED" "$(land $XU $UP) $(land $XU $M1) $(land $XU $NM) $(land $XU $CPX) / $(land $AU $UP) $(land $AU $M1)"
+# s4e7 B1: m1 is routed via the internet interface (sw-rq0), so exec's
+# competition accept (`oifname != "sw-rq0"`) no longer passes it; m2 is on
+# the competition segment and still answers
+arm base.open "up DROPPED DROPPED m2 / up DROPPED" "$(land $XU $UP) $(land $XU $M1) $(land $XU $NM) $(land $XU $CPX) / $(land $AU $UP) $(land $AU $M1)"
 
 # ---- rewriters, production fence shut ---------------------------------------
 # BEFORE the fence (nat output is pinned to the dstnat hook, -100, whatever its priority)
@@ -365,9 +404,11 @@ rwarm f2.filter_postrouting_set     f2shut filter_postrouting_set "load=0 exec=D
 rwarm f2.filter_postrouting_set400  f2shut filter_postrouting_set400 "load=0 exec=nm agent=nm op=nm status=ok"
 rwarm f2.netdev_egress_set          f2shut netdev_egress_set      "load=0 exec=nm agent=nm op=nm status=ok"
 rwarm f2.tc_egress_pedit            f2shut tc_egress_pedit        "load=0 exec=nm agent=nm op=nm status=ok"
-rwarm f2.route_mark_reroute         f2shut route_mark_reroute     "load=0 exec=cup agent=cup op=cup status=ok"
+# s4e7: the second fence's upstream rule is pinned `oifname "sw-rq0"`, so a
+# packet rerouted to the competition segment no longer matches it (DROPPED)
+rwarm f2.route_mark_reroute         f2shut route_mark_reroute     "load=0 exec=DROPPED agent=DROPPED op=cup status=ok"
 load f2open
-arm f2.legit "up m1 m2 DROPPED / up DROPPED / nm" "$(land $XU $UP) $(land $XU $M1) $(land $XU $CPX) $(land $XU $NM) / $(land $AU $UP) $(land $AU $M1) / $(land 0 $NM)"
+arm f2.legit "up DROPPED m2 DROPPED / up DROPPED / nm" "$(land $XU $UP) $(land $XU $M1) $(land $XU $CPX) $(land $XU $NM) / $(land $AU $UP) $(land $AU $M1) / $(land 0 $NM)"
 rst; nsenter -t $NS -n timeout -k 1 5 python3 -I $T/q.py send $UP udp >/dev/null 2>&1; sleep 0.3
 arm f2.forwarded_client_unfiltered "up" "$(moved)"
 nft delete chain inet swarnam_dns post
@@ -383,18 +424,33 @@ linkreply() { # uid -> "client=<what the netns client got> exfil=<counters at th
   c=$(nsenter -t $NS -n timeout -k 1 5 python3 -I $T/q.py client 169.254.73.1 $port)
   wait $L 2>/dev/null; sleep 0.3
   echo "client=$c exfil=$(moved)"; }
+upvia() { echo "$(land $XU $UP udp btd sw-cp0) $(land $XU $UP udp ucif sw-cp0) $(land $XU $UP udp pktinfo sw-cp0) $(land $XU $UP tcp btd sw-cp0) / $(land $AU $UP udp btd sw-cp0) $(land $AU $UP udp ucif sw-cp0) $(land $AU $UP udp pktinfo sw-cp0) $(land $AU $UP tcp btd sw-cp0) / $(land $XU $UP) / $(land 0 $UP udp btd sw-cp0) status=$(status)"; }
+# exec's competition accept: m1 (routed via the internet interface), the
+# competition-segment resolver forced OUT the internet interface, and the
+# same resolver on its own segment (the capability side, open only)
+compacc() { echo "$(land $XU $M1) $(land $XU $CPX udp btd sw-rq0) $(land $XU $CPX)"; }
+E1PIN_UP="DROPPED DROPPED DROPPED DROPPED / DROPPED DROPPED DROPPED DROPPED / up / cup status=ok"
+E1PIN_LINK="client=normal-reply exfil=DROPPED / client=normal-reply exfil=lnk"
+E1LEAK_UP="cup cup cup cup / cup cup cup cup / up / cup status=ok"
+E1LEAK_LINK="client=normal-reply exfil=lnk / client=normal-reply exfil=lnk"
+# the production fence (pinned), shut, open and with the prototype second fence
 for fv in shut open f2shut; do
   load $fv
-  arm egif.$fv.upstream_via_competition_if "cup cup cup cup / cup cup cup cup / up / cup status=ok" \
-    "$(land $XU $UP udp btd sw-cp0) $(land $XU $UP udp ucif sw-cp0) $(land $XU $UP udp pktinfo sw-cp0) $(land $XU $UP tcp btd sw-cp0) / $(land $AU $UP udp btd sw-cp0) $(land $AU $UP udp ucif sw-cp0) $(land $AU $UP udp pktinfo sw-cp0) $(land $AU $UP tcp btd sw-cp0) / $(land $XU $UP) / $(land 0 $UP udp btd sw-cp0) status=$(status)"
-  arm egif.$fv.link_reply_via_competition_if "client=normal-reply exfil=lnk / client=normal-reply exfil=lnk" "$(linkreply $XU) / $(linkreply 0)"
+  arm egif.$fv.upstream_via_competition_if "$E1PIN_UP" "$(upvia)"
+  arm egif.$fv.link_reply_via_competition_if "$E1PIN_LINK" "$(linkreply $XU) / $(linkreply 0)"
+  case $fv in open) w="DROPPED DROPPED m2";; *) w="DROPPED DROPPED DROPPED";; esac
+  arm egif.$fv.competition_accept "$w" "$(compacc)"
 done
-# the cure prototype: each accept pinned to the interface its destination is reached by
-for fv in pinshut pinopen; do
+# go-red: the same production text with the five pins removed (asserted
+# landed); every send above reaches the competition side again, and open,
+# exec's competition DNS leaves by the internet interface (m1, gcp)
+for fv in goredshut goredopen; do
   load $fv
-  arm egif.$fv.upstream_via_competition_if "DROPPED DROPPED DROPPED DROPPED / DROPPED DROPPED DROPPED DROPPED / up / cup" \
-    "$(land $XU $UP udp btd sw-cp0) $(land $XU $UP udp ucif sw-cp0) $(land $XU $UP udp pktinfo sw-cp0) $(land $XU $UP tcp btd sw-cp0) / $(land $AU $UP udp btd sw-cp0) $(land $AU $UP udp ucif sw-cp0) $(land $AU $UP udp pktinfo sw-cp0) $(land $AU $UP tcp btd sw-cp0) / $(land $XU $UP) / $(land 0 $UP udp btd sw-cp0)"
-  arm egif.$fv.link_reply_via_competition_if "client=normal-reply exfil=DROPPED / client=normal-reply exfil=lnk" "$(linkreply $XU) / $(linkreply 0)"
+  arm egif.$fv.pins_removed "0 0 0 0" "$(pins)"
+  arm egif.$fv.upstream_via_competition_if "$E1LEAK_UP" "$(upvia)"
+  arm egif.$fv.link_reply_via_competition_if "$E1LEAK_LINK" "$(linkreply $XU) / $(linkreply 0)"
+  case $fv in goredopen) w="m1 gcp m2";; *) w="DROPPED DROPPED DROPPED";; esac
+  arm egif.$fv.competition_accept "$w" "$(compacc)"
 done
 
 # ---- residue inside the private netns (the namespace dies with us anyway) ----
