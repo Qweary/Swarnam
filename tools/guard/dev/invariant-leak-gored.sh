@@ -6,6 +6,11 @@
 #   planted  a copy with the teardown removed:     -> must read leaked>=1,
 #            the process-group kill in run_group      verdict=FAIL, rc 1
 #            and the per-case reap in sh_case
+#   foreign  the shipped gate, with a process      -> must read leaked>=1 on a
+#            this script started OUTSIDE it that      FOREIGN line naming that
+#            has a path of the run in its arguments   pid, and the process must
+#                                                     still be ALIVE afterwards
+# The gate never kills a process it did not start; it still counts it.
 # (--only and --drop-case make BOTH runs FAIL whatever else they read, so the
 # number that decides here is leaked=, not the verdict word.)
 # The plant must have LANDED: each anchor occurs exactly once, the copy's
@@ -15,7 +20,9 @@
 # mutant on a timeout, or the comparison is not like for like.
 # Both gates are copies in a scratch tree (the gate finds the checker beside
 # itself), so the source tree is never written. About four minutes.
-#   INVARIANT-LEAK-GORED verdict=PASS|FAIL control_leaked=<n> planted_leaked=<n> landed=<0|1> left_running=<n>
+# This script kills only what it started itself, by pid: the gates (SIGTERM,
+# which they handle by reaping their own children) and its foreign process.
+#   INVARIANT-LEAK-GORED verdict=PASS|FAIL control_leaked=<n> planted_leaked=<n> landed=<0|1> foreign_reported=<n> foreign_survived=<0|1> left_running=<n>
 # Exit status 0 only with verdict=PASS.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -40,8 +47,9 @@ for d in os.listdir("/proc"):
 print(n)
 PY
 }
-trap 'pkill -KILL -f "$W/" 2>/dev/null; rm -rf "$W"' EXIT
-for t in c p; do
+GP=(); FP=
+trap 'for g in "${GP[@]}"; do kill -TERM "$g" 2>/dev/null; done; [ -n "$FP" ] && kill -KILL "$FP" 2>/dev/null; wait 2>/dev/null; rm -rf "$W"' EXIT
+for t in c p f; do
   mkdir -p "$W/$t/g/dev"
   cp "$HERE"/../*.py "$W/$t/g/"
   cp "$HERE/dns-invariant.py" "$HERE/invariant-mutate.py" "$W/$t/g/dev/"
@@ -62,21 +70,32 @@ SC=$(sha256sum < "$W/c/g/dev/invariant-mutate.py" | cut -c1-64)
 SP=$(sha256sum < "$W/p/g/dev/invariant-mutate.py" | cut -c1-64)
 SPIN=$(python3 -I "$HERE/invariant-mutate.py" --list | awk '$2=="del" && $3 ~ /^diff:/ && /  n \+= 1  ->  <deleted>$/ {print $1}')
 if [ "$(wc -w <<<"$SPIN")" != 1 ]; then echo "INVARIANT-LEAK-GORED verdict=FAIL reason=spin_mutant_not_unique:$(wc -w <<<"$SPIN")"; exit 1; fi
-for t in c p; do
+# not started by any gate: only its argument looks like a mutant of run f
+python3 -I -c 'import time; time.sleep(100000)' "$W/f/out/m/not-started-by-the-gate" &
+FP=$!
+for t in c p f; do
   python3 -I "$W/$t/g/dev/invariant-mutate.py" --only "$SPIN" --drop-case '^(json|pair|live)\.' --out "$W/$t/out" > "$W/$t.out" 2>&1 &
+  GP+=($!)
 done
-wait
+wait "${GP[@]}"
+GP=()
 tok() { grep '^INVARIANT-MUTATE ' "$W/$1.out" | tail -1 | tr ' ' '\n' | sed -n "s/^$2=//p" | head -1; }
 CL=$(tok c leaked); PL=$(tok p leaked); PV=$(tok p verdict); PR=$(tok p rc)
 TO=$(cat "$W/c/out/invariant-mutate.log" "$W/p/out/invariant-mutate.log" 2>/dev/null | grep -c "^MUT $SPIN KILLED .*(timeout)$")
 NAMED=$(grep -c "^LEAKED pid=[0-9]* .*$W/p/out/m/$SPIN/dev/dns-invariant.py" "$W/p.out")
 LANDED=0
 [ "$SC" = "$S0" ] && [ "$SP" != "$S0" ] && [ "$TO" = 2 ] && [ "$NAMED" -ge 1 ] && LANDED=1
+FL=$(tok f leaked)
+FR=$(grep -c "^FOREIGN pid=$FP " "$W/f.out")     # by pid: the gate prints 200 bytes of the arguments
+FS=0; kill -0 "$FP" 2>/dev/null && [ "$(cut -d' ' -f3 "/proc/$FP/stat" 2>/dev/null)" != Z ] && FS=1
+kill -KILL "$FP" 2>/dev/null; wait "$FP" 2>/dev/null; FP=
 LEFT=$(left)
 sed 's/^/  control: /' "$W/c.out" | grep "LEAKED\|INVARIANT-MUTATE"
 sed 's/^/  planted: /' "$W/p.out" | grep "LEAKED\|INVARIANT-MUTATE"
+sed 's/^/  foreign: /' "$W/f.out" | grep "LEAKED\|FOREIGN\|STALE\|INVARIANT-MUTATE"
 echo "  shipped_sha256=${S0:0:16} control_sha256=${SC:0:16} planted_sha256=${SP:0:16} spin=$SPIN timeout_kills=$TO/2 leaked_line_names_mutant=$NAMED"
 V=FAIL
-[ "$CL" = 0 ] && [ -n "$PL" ] && [ "$PL" -ge 1 ] && [ "$PV" = FAIL ] && [ "$PR" = 1 ] && [ "$LANDED" = 1 ] && [ "$LEFT" = 0 ] && V=PASS
-echo "INVARIANT-LEAK-GORED verdict=$V control_leaked=${CL:-absent} planted_leaked=${PL:-absent} landed=$LANDED left_running=$LEFT"
+[ "$CL" = 0 ] && [ -n "$PL" ] && [ "$PL" -ge 1 ] && [ "$PV" = FAIL ] && [ "$PR" = 1 ] && [ "$LANDED" = 1 ] && [ "$LEFT" = 0 ] \
+  && [ "$FR" = 1 ] && [ "$FL" = 1 ] && [ "$FS" = 1 ] && V=PASS
+echo "INVARIANT-LEAK-GORED verdict=$V control_leaked=${CL:-absent} planted_leaked=${PL:-absent} landed=$LANDED foreign_reported=$FR foreign_survived=$FS left_running=$LEFT"
 [ "$V" = PASS ]

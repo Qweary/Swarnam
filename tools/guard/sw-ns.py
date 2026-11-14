@@ -892,6 +892,16 @@ def cmd_exec_join(a):
         try:
             if chld == signal.SIG_IGN:
                 signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+            # The command gets the kernel's dispositions, not this interpreter's.
+            # Python's SIGINT handler would raise KeyboardInterrupt in this
+            # forked copy (a traceback in the stream); an inherited ignore is
+            # left alone. Python ignores SIGPIPE and SIGXFSZ at startup, and
+            # an ignore survives exec: `yes | head -1` would then end in EPIPE
+            # and a "Broken pipe" line instead of dying of the signal.
+            if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.signal(signal.SIGPIPE, signal.SIG_DFL)             # exec-join child: SIGPIPE default
+            signal.signal(signal.SIGXFSZ, signal.SIG_DFL)             # exec-join child: SIGXFSZ default
             signal.pthread_sigmask(signal.SIG_UNBLOCK, EXEC_JOIN_FWD)  # the mask survives exec
             prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL)
             if "skip_bset_drop" not in knobs:
@@ -902,7 +912,7 @@ def cmd_exec_join(a):
             if "skip_seccomp" not in knobs:
                 install_seccomp()                                     # D13-A, AF4
             os.execvp(argv[0], argv)
-        except (Exception, KeyboardInterrupt) as e:   # SIGINT before exec: one line, never a traceback
+        except Exception as e:       # SIGINT here is the default action now (see above), not an exception
             print(f"SW-NS exec-join failed: {e}", file=sys.stderr, flush=True)
             os._exit(127)
 

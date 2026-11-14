@@ -82,8 +82,12 @@ its own); a case's teardown also kills whatever left that group (the checker
 runs its reference load in a session of its own). That is the cure; the check is separate and does not trust it: at
 the end of the run every live process that carries this run's token in its
 environment, or a path this run created in its arguments or as its working
-directory, is counted, named on a LEAKED line and killed. `leaked=<n>` is in
-the verdict line and anything but 0 fails the run. A gate killed with SIGKILL
+directory, is counted and named. One this run started (it carries the token,
+or it is in this run's own user namespace) is a LEAKED line and is killed; a
+path match alone is a FOREIGN line and is NOT killed, because the gate never
+kills a process it did not start. `leaked=<n>` counts both, is in the verdict
+line, and anything but 0 fails the run. A process already running with a path
+of this --out when the run starts is named STALE and left alone. A gate killed with SIGKILL
 cannot do any of this (SIGTERM is handled).
 
   INVARIANT-MUTATE verdict=PASS|FAIL generated=<n> killed=<n> verdict_killed=<n> reading_only=<n> survived=<n> equivalent=<n> stale_equiv=<n> ast=<killed>/<n> hand=<killed>/<n> stale_hand=<n> must_verdict=<n>/<n> cases=<n> json=<n> pair=<n> live=<n> cli=<n> landed=<n>/<n> fidelity=ok|bad dropped=<n> leaked=<n> checker_sha=ok|CHANGED rc=<n>
@@ -1021,11 +1025,21 @@ def run_group(argv, env, timeout, work):
 
 
 def survivors(token, work):
-    """[(pid, argv text)] of every live process this run started: the run
-    token in the environment it was started with, or a path this run created
-    in its arguments or as its working directory. Read from /proc, with no
-    reference to the process groups run_group kills. This process and its
-    ancestors are never counted; a zombie has neither and is not alive."""
+    """[(pid, argv text, ours)] of every live process that looks like this
+    run's: the run token in the environment it was started with, or a path
+    this run created in its arguments or as its working directory. Read from
+    /proc, with no reference to the process groups run_group kills. This
+    process and its ancestors are never counted; a zombie has neither mark and
+    is not alive.
+    `ours` is True only when this run STARTED it: it carries the token, or it
+    lives in this run's own user namespace (the gate re-executes under
+    `unshare --user`, so nothing else is in there). A path match alone is not
+    proof (an editor or a pager opened on a mutant has the path in its
+    arguments): such a process is counted and named, and never killed."""
+    try:
+        userns = os.readlink("/proc/self/ns/user")
+    except OSError:
+        userns = None
     tok = ("%s=%s" % (TOKEN, token)).encode()
     made = [os.path.join(work, d).encode() for d in MADE]
     skip, pid = set(), os.getpid()
@@ -1057,22 +1071,33 @@ def survivors(token, work):
             cwd = os.readlink("/proc/%s/cwd" % d).encode() + b"/"
         except OSError:
             pass
-        if tok in env.split(b"\0") or any(m in cmd or m in cwd for m in made):
-            found.append((int(d), cmd.replace(b"\0", b" ").decode(errors="replace").strip()[:200]))
+        has_tok = tok in env.split(b"\0")
+        if has_tok or any(m in cmd or m in cwd for m in made):
+            ours = has_tok
+            if not ours and userns is not None:
+                try:
+                    ours = os.readlink("/proc/%s/ns/user" % d) == userns
+                except OSError:
+                    pass                         # not readable from here: not ours
+            found.append((int(d), cmd.replace(b"\0", b" ").decode(errors="replace").strip()[:200], ours))
     return sorted(found)
 
 
 def leak_check(token, work, say):
     """the number of survivors once every child has had time to die (a group
-    kill is not instant); each is named and then killed, so a run that fails
-    on a leak does not also leave the leak behind"""
+    kill is not instant). Each is named. What this run started is then killed
+    (LEAKED), so a run that fails on a leak does not also leave it behind;
+    anything else is counted and left alone (FOREIGN)."""
     end = time.monotonic() + 3
     while True:
         left = survivors(token, work)
         if not left or time.monotonic() >= end:
             break
         time.sleep(0.1)
-    for pid, cmd in left:
+    for pid, cmd, ours in left:
+        if not ours:
+            say("FOREIGN pid=%d %s (a path of this run, not started by it: counted, not killed)" % (pid, cmd))
+            continue
         say("LEAKED pid=%d %s" % (pid, cmd))
         try:
             os.kill(pid, signal.SIGKILL)
@@ -1087,12 +1112,14 @@ def reap_case(w):
     that group on a timeout leaves it beyond run_group's reach; every process
     of a case carries the case's own W=<directory> in its environment."""
     mark = b"W=" + w.encode()
+    tok = ("%s=%s" % (TOKEN, os.environ.get(TOKEN, ""))).encode()
     for d in os.listdir("/proc"):
         if d.isdigit():
             try:
                 with open("/proc/%s/environ" % d, "rb") as f:
-                    if mark in f.read().split(b"\0"):
-                        os.kill(int(d), signal.SIGKILL)
+                    env = f.read().split(b"\0")
+                if mark in env and tok in env:   # this run's, and this case's
+                    os.kill(int(d), signal.SIGKILL)
             except OSError:
                 pass
 
@@ -1258,23 +1285,21 @@ def main():
     token = os.urandom(8).hex()
     os.environ[TOKEN] = token                    # inherited by every child; the leak check reads it back
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # so a terminated run still unwinds (workers too)
-    for pid, cmd in survivors(token, work):      # left by an earlier run on this --out: not this run's leak
-        print("STALE pid=%d %s (from an earlier run on this directory; killed)" % (pid, cmd))
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+    for pid, cmd, _ in survivors(token, work):   # nothing of this run exists yet: none of these is its own
+        print("STALE pid=%d %s (already running with a path of this --out; not killed, and counted at the end if still there)"
+              % (pid, cmd))
     try:
         return gate(a, src, sha0, base, muts, stale_hand, work, token)
     finally:
         for p in POOLS:
             p.terminate()
             p.join()
-        for pid, _ in survivors(token, work):    # an aborted run leaves nothing behind either
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+        for pid, _, ours in survivors(token, work):   # an aborted run leaves nothing of its own behind either
+            if ours:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
 
 
 POOLS = []

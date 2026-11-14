@@ -215,6 +215,10 @@ arm exec.mapped_root 0 "$(sed -n 2p <<<"$out")"
 arm exec.mnt_ns_is_holders "$(stat -L -c %i "$RUN/ns/swexec/mnt")" "$(sed -n 3p <<<"$out")"
 arm exec.log_fs_absent 0 "$(asw run -- "test -e $LOG && echo 1 || echo 0" 2>/dev/null)"
 arm exec.store_absent 0 "$(asw run -- "test -e $STORE && echo 1 || echo 0" 2>/dev/null)"
+# the command gets the kernel's signal dispositions, not the wrapper interpreter's
+# (Python ignores SIGPIPE and SIGXFSZ, and an ignore survives exec): a writer
+# into a closed pipe dies of SIGPIPE (141), and neither signal reads ignored
+arm exec.sigpipe_sigxfsz_default "141 0" "$(asw run -- 'yes | head -1 >/dev/null; echo "${PIPESTATUS[0]} $(( 0x$(awk "/^SigIgn/{print \$2}" /proc/self/status) & 0x1001000 ))"' 2>/dev/null)"
 
 echo "== r2 client ergonomics: quoting (F5), env (F7), reasons (F8), exit source (N1), early id and jobs (F3)"
 arm f5.one_arg_is_shell_string "[a][b]" "$(asw run -- "printf '[%s]' a b" 2>/dev/null)"
@@ -857,7 +861,7 @@ arm final.verify_degraded_not_pass "2 DEGRADED none" "$vrc $(vtok verdict "$v") 
 # Geiger F1: the arm total is PINNED (a block that dies part-way, or an arm
 # skipped or deleted, is a FAIL on its own; adding an arm means raising the
 # pin, which is the point).
-PINNED_ARMS=245
+PINNED_ARMS=246
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "RUNNER-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1

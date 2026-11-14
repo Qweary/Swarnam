@@ -79,6 +79,10 @@ mkn ns_fwd_traceback \
   $'        except OSError:              # exec-join forward: never raised into the stream\n            raise' \
   $'    signal.pthread_sigmask(signal.SIG_UNBLOCK, EXEC_JOIN_FWD)\n    os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)\n    signal.pthread_sigmask(signal.SIG_BLOCK, EXEC_JOIN_FWD)\n    _, status = os.waitpid(child, 0)' \
   $'    _, status = os.waitpid(child, 0)\n    signal.pthread_sigmask(signal.SIG_UNBLOCK, EXEC_JOIN_FWD)\n    time.sleep(0.5)'
+# the command must not inherit the interpreter's ignored SIGPIPE / SIGXFSZ
+mkn ns_sigpipe_ignored \
+  '            signal.signal(signal.SIGPIPE, signal.SIG_DFL)             # exec-join child: SIGPIPE default' '            pass' \
+  '            signal.signal(signal.SIGXFSZ, signal.SIG_DFL)             # exec-join child: SIGXFSZ default' '            pass'
 NS_SHIPPED=$(sha256sum < "$HERE/../sw-ns.py" | cut -c1-64)
 N=0; B=0
 for pair in no_refusal:refused.run_exit no_beneath:k5.put_symlink_escape_refused \
@@ -90,7 +94,7 @@ for pair in no_refusal:refused.run_exit no_beneath:k5.put_symlink_escape_refused
             spawn_error_escapes:sf4.spawn_failed_end limits_silent:sf6.unapplied_counted \
             ws_synchronous:n4.status_while_put_frozen_under_1s no_controller_enable:p45.runner_enables_controllers \
             call_window_until_end:nr31.sequential_calls_not_ambiguous \
-            ns_fwd_traceback:session.segments_bytes; do
+            ns_fwd_traceback:session.segments_bytes ns_sigpipe_ignored:exec.sigpipe_sigxfsz_default; do
   m=${pair%%:*}; a=${pair#*:}
   if [ -n "${ONLY:-}" ] && ! tr , '\n' <<<"$ONLY" | grep -qx "$m"; then continue; fi
   N=$((N+1))
