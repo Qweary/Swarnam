@@ -18,7 +18,8 @@
 # (PASS needs mismatches=0 AND arms equal to the pinned total: Geiger F1)
 # Exit status = mismatches (capped at 100); 3 = harness could not start.
 # KEEP=1 prints the runner and sink logs at the end. SW_RUNNER=<mutated copy of
-# sw-runner.py> runs every arm against it (dev/runner-mutants.sh).
+# sw-runner.py> runs every arm against it (dev/runner-mutants.sh); SW_NS=<mutated
+# copy of sw-ns.py> likewise, and prints the sha256 of the copy that landed.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$(cd "$HERE/.." && pwd)
@@ -50,6 +51,9 @@ for f in sw sw-runner.py swcommon.py swwindow.py sw-ns.py sw-sinkd.py sw-verify.
 [ -n "${SW_RUNNER:-}" ] && cp "$SW_RUNNER" "$G/sw-runner.py"   # mutated copy: proves the arms bite
 [ -n "${SW_CLIENT:-}" ] && cp "$SW_CLIENT" "$G/sw"               # mutated client copy
 [ -n "${SW_COMMON:-}" ] && cp "$SW_COMMON" "$G/swcommon.py"      # a schema registry under test
+# a mutated sw-ns.py (the exec-join wrapper every request runs under); the line
+# printed is what LANDED in the harness, read back from the copy the runner uses
+if [ -n "${SW_NS:-}" ]; then cp "$SW_NS" "$G/sw-ns.py"; echo "SW-NS-OVERRIDE landed_sha256=$(sha256sum < "$G/sw-ns.py" | cut -c1-64)"; fi
 cp "$SRC/dev/synthetic-ruleset.nft" "$G/dev/"
 chmod -R a+rX "$G"; chmod 711 "$SOCKD"
 mkdir -p "$WS/tools"; cp "$SRC/dev/stub-kali-mcp.py" "$WS/tools/"

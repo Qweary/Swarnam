@@ -6,6 +6,9 @@
 # Last line: RUNNER-MUTANTS verdict=PASS|FAIL mutants=<n> bite=<n>
 # SW_COMMON (optional) is passed through to the smoke (a schema registry under
 # test); ONLY=<name,...> runs a subset.
+# A sw-ns.py mutant (mkn) must also be shown to have LANDED: the smoke prints
+# the sha256 of the copy the runner used, and it must be the mutant's and not
+# the shipped file's, or the mutant reads got=NOT-LANDED and does not bite.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
@@ -19,6 +22,11 @@ mk() { # name old new [old new ...]   (each old must occur exactly once)
 mkc() {
   local n=$1; shift
   _mk "$HERE/../swcommon.py" "$W/$n.common.py" "$@"
+}
+# mkn: the same, applied to sw-ns.py (the exec-join wrapper); SW_NS
+mkn() {
+  local n=$1; shift
+  _mk "$HERE/../sw-ns.py" "$W/$n.ns.py" "$@"
 }
 _mk() {
   python3 - "$@" <<'PY'
@@ -60,6 +68,18 @@ mk limits_silent $'                except OSError:\n                    failed +
 mk ws_synchronous $'        else:\n            self._ws_start(op)' $'        else:\n            self._ws_start(op)\n            while op in self.ws_live:\n                time.sleep(0.01)\n                self._ws_event(op, "poll")'
 mk no_controller_enable '        self.limits_ctl = self._enable_controllers() if self.limits else "unset"' '        self.limits_ctl = "ok"'
 mkc call_window_until_end '        os.write(2, b"SWOP-EOF\n")      # the response is complete: the call window closes (N-R3-1)' '        pass'
+# --- s4e6: exec-join must never write its own failure into the request's stream
+# or exit with it. Two changes, because the forward only fails after the reap
+# and the shipped order never forwards then: the old order (reap, THEN let the
+# held signals in; the sleep keeps the wrapper alive for the runner's close
+# sweep) and a forward failure that is raised instead of dropped. The session
+# close then records a traceback and rc 1 on every run, not on a lost race.
+mkn ns_fwd_traceback \
+  $'        except OSError:              # exec-join forward: never raised into the stream\n            pass' \
+  $'        except OSError:              # exec-join forward: never raised into the stream\n            raise' \
+  $'    signal.pthread_sigmask(signal.SIG_UNBLOCK, EXEC_JOIN_FWD)\n    os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)\n    signal.pthread_sigmask(signal.SIG_BLOCK, EXEC_JOIN_FWD)\n    _, status = os.waitpid(child, 0)' \
+  $'    _, status = os.waitpid(child, 0)\n    signal.pthread_sigmask(signal.SIG_UNBLOCK, EXEC_JOIN_FWD)\n    time.sleep(0.5)'
+NS_SHIPPED=$(sha256sum < "$HERE/../sw-ns.py" | cut -c1-64)
 N=0; B=0
 for pair in no_refusal:refused.run_exit no_beneath:k5.put_symlink_escape_refused \
             no_hold:held.end_landed no_spool:sinkdown.command_ran no_send_mark:session.marks_at_send \
@@ -69,18 +89,27 @@ for pair in no_refusal:refused.run_exit no_beneath:k5.put_symlink_escape_refused
             no_read_owner:own.other_client_read_refused no_principal_clients:sf7.relay_run_refused \
             spawn_error_escapes:sf4.spawn_failed_end limits_silent:sf6.unapplied_counted \
             ws_synchronous:n4.status_while_put_frozen_under_1s no_controller_enable:p45.runner_enables_controllers \
-            call_window_until_end:nr31.sequential_calls_not_ambiguous; do
+            call_window_until_end:nr31.sequential_calls_not_ambiguous \
+            ns_fwd_traceback:session.segments_bytes; do
   m=${pair%%:*}; a=${pair#*:}
   if [ -n "${ONLY:-}" ] && ! tr , '\n' <<<"$ONLY" | grep -qx "$m"; then continue; fi
   N=$((N+1))
+  landed=
   if [ -f "$W/$m.common.py" ]; then
     out=$(SW_COMMON="$W/$m.common.py" timeout 900 "$HERE/runner-smoke.sh" 2>&1)
+  elif [ -f "$W/$m.ns.py" ]; then
+    out=$(SW_NS="$W/$m.ns.py" timeout 900 "$HERE/runner-smoke.sh" 2>&1)
+    want=$(sha256sum < "$W/$m.ns.py" | cut -c1-64)
+    have=$(sed -n 's/^SW-NS-OVERRIDE landed_sha256=//p' <<<"$out" | head -1)
+    if [ "$have" = "$want" ] && [ "$want" != "$NS_SHIPPED" ]; then landed=" landed_sha256=${have:0:16} shipped_sha256=${NS_SHIPPED:0:16}"
+    else landed=NOT-LANDED; fi
   else
     out=$(SW_RUNNER="$W/$m.py" timeout 900 "$HERE/runner-smoke.sh" 2>&1)
   fi
   got=$(grep "^ARM $a " <<<"$out" | head -1 | awk '{print $NF}')
+  if [ "$landed" = NOT-LANDED ]; then got=NOT-LANDED; landed=; fi
   if [ "$got" = MISMATCH ]; then B=$((B+1)); r=bites; else r=DOES-NOT-BITE; fi
-  echo "MUTANT $m arm=$a got=${got:-absent} $r ($(tail -1 <<<"$out"))"
+  echo "MUTANT $m arm=$a got=${got:-absent} $r$landed ($(tail -1 <<<"$out"))"
 done
 V=PASS; [ $B -eq $N ] || V=FAIL
 echo "RUNNER-MUTANTS verdict=$V mutants=$N bite=$B"

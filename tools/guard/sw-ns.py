@@ -841,6 +841,8 @@ def unpin(run, principal):
 # exec-join: the runner child path (A1.4 fixed order)
 # ----------------------------------------------------------------------------
 NS_ORDER = [("user", CLONE_NEWUSER), ("mnt", CLONE_NEWNS), ("net", CLONE_NEWNET), ("pid", CLONE_NEWPID)]
+# what exec-join relays to its child
+EXEC_JOIN_FWD = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2)
 
 
 def close_all_but(keep):
@@ -876,9 +878,21 @@ def cmd_exec_join(a):
     os.chdir("/")
     if a.cwd:
         os.chdir(a.cwd)
+    # From here on this process only relays: nothing of its own may reach fd 2
+    # (in a session that is the request's RECORDED stream) and its exit status
+    # is the child's, never an exception's.
+    #   - an inherited SIGCHLD=SIG_IGN makes the kernel reap the child itself
+    #     and every wait fail ECHILD; the child gets the inherited value back.
+    #   - the forwarded signals are held until the handlers exist, so none is
+    #     taken by a default action (or as KeyboardInterrupt) in between.
+    chld = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_BLOCK, EXEC_JOIN_FWD)
     child = os.fork()                                                 # FIB-9
     if child == 0:
         try:
+            if chld == signal.SIG_IGN:
+                signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, EXEC_JOIN_FWD)  # the mask survives exec
             prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL)
             if "skip_bset_drop" not in knobs:
                 drop_bounding_to_exec_set(
@@ -888,18 +902,28 @@ def cmd_exec_join(a):
             if "skip_seccomp" not in knobs:
                 install_seccomp()                                     # D13-A, AF4
             os.execvp(argv[0], argv)
-        except Exception as e:
+        except (Exception, KeyboardInterrupt) as e:   # SIGINT before exec: one line, never a traceback
             print(f"SW-NS exec-join failed: {e}", file=sys.stderr, flush=True)
             os._exit(127)
-    fwd = lambda s, _f: os.kill(child, s)
-    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2):
-        signal.signal(s, fwd)
-    while True:
+
+    def fwd(s, _f):
+        # Best effort and silent. The request cgroup is the control that ends
+        # a request; this forward is a courtesy to the command. A failure here
+        # has no channel but the recorded stream, so it is dropped.
         try:
-            _, status = os.waitpid(child, 0)
-            break
-        except InterruptedError:
-            continue
+            os.kill(child, s)
+        except OSError:              # exec-join forward: never raised into the stream
+            pass
+    for s in EXEC_JOIN_FWD:
+        signal.signal(s, fwd)
+    # A forward runs only while the child's pid is still ours: wait for the
+    # exit WITHOUT reaping (a zombie keeps its pid, and a signal to it is a
+    # no-op), hold the forwarded signals again, and only then reap. After the
+    # reap the pid may belong to anyone, and nothing is sent to it.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, EXEC_JOIN_FWD)
+    os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+    signal.pthread_sigmask(signal.SIG_BLOCK, EXEC_JOIN_FWD)
+    _, status = os.waitpid(child, 0)
     if os.WIFSIGNALED(status):
         sys.exit(128 + os.WTERMSIG(status))
     sys.exit(os.WEXITSTATUS(status))
