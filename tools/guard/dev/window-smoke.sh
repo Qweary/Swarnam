@@ -315,6 +315,12 @@ alive_hb() { local a b; a=$(rd_hb "$1"); sleep 0.5; b=$(rd_hb "$1"); [ -n "$a" ]
 # once. It judges nothing; the arms that follow still read liveness.
 wait_hb() { local i f n; for i in $(seq 50); do n=0; for f; do [ -s "$f" ] && n=$((n+1)); done
   [ "$n" -eq $# ] && return 0; sleep 0.1; done; return 1; }
+# hbgot RC FILE...: the alive_hb readings of FILE..., or fixture_not_started
+# when that fixture's wait_hb returned RC != 0. Setup that failed is named by
+# its own *.fixture_writers_started arm; an arm reading a writer that never
+# started reads MISMATCH, never a vacuous 0 and never a mislabelled cause.
+hbgot() { local rc=$1 o= f; shift; [ "$rc" -eq 0 ] || { echo fixture_not_started; return; }
+  for f; do o="$o $(alive_hb "$f")"; done; echo "${o# }"; }
 nelem() { nft -j list set "$1" "$2" "$3" 2>/dev/null | python3 -c 'import json,sys
 d=json.load(sys.stdin)["nftables"]; print(sum(len(x["set"].get("elem",[])) for x in d if "set" in x))'; }
 linkup() { ip -j link show dev "$1" | python3 -c 'import json,sys; print(int("UP" in json.load(sys.stdin)[0]["flags"]))'; }
@@ -322,7 +328,8 @@ GO=(--prefix "$PX" --no-systemd --runner-cgroup "${CGP#/}/req")
 
 setup_net
 spawn_req "$CG/req/rA" "$T/hbA"; spawn_req "$CG/req/rB" "$T/hbB"; spawn_req "$CG/other" "$T/hbO"
-wait_hb "$T/hbA" "$T/hbB" "$T/hbO"
+wait_hb "$T/hbA" "$T/hbB" "$T/hbO"; WH1=$?
+arm close.fixture_writers_started 0 "$WH1"
 arm close.fixture_grandchildren_alive "1 1 1" "$(alive_hb "$T/hbA") $(alive_hb "$T/hbB") $(alive_hb "$T/hbO")"
 # FM1: nothing the close could read is there: no site.yaml, no profile, no gen
 arm close.inputs_absent "0 0 0" "$(ls "$PX/etc/swarnam/site.yaml" 2>/dev/null | wc -l) $(ls "$PX/run/swarnam/gen" 2>/dev/null | wc -l) $(ls "$PX/run/swarnam/gen/profile.yaml" 2>/dev/null | wc -l)"
@@ -338,8 +345,8 @@ arm close.comp4_and_deny4_kept "2 1 2" "$(nelem netdev sw_p_swexec comp4) $(nele
 arm close.infra4_empty_in_kernel "0 0 2 2 0" "$(nelem netdev sw_p_swexec infra4) $(nelem inet sw_guard infra4_swexec) $(tok "$out" infra4_sets) $(tok "$out" infra4_flushed) $(tok "$out" infra4_left)"
 arm close.foreign_table_untouched "1 1" "$(nelem inet someone_else allow4) $(nelem inet someone_else infra4)"
 arm close.blackhole_confirmed 2/2 "$(tok "$out" blackhole)"
-arm close.slice_kill_reaches_setsid_grandchildren "0 0" "$(alive_hb "$T/hbA") $(alive_hb "$T/hbB")"
-arm close.process_outside_slice_survives 1 "$(alive_hb "$T/hbO")"
+arm close.slice_kill_reaches_setsid_grandchildren "0 0" "$(hbgot $WH1 "$T/hbA" "$T/hbB")"
+arm close.process_outside_slice_survives 1 "$(hbgot $WH1 "$T/hbO")"
 # D1-A capability arm: a CONFIRMED close keeps exec's link up (design 3.4)
 arm close.precise_exec_link_kept_up "1 precise 0 0/0 1" "$(linkup sw-ex0) $(tok "$out" close) $(tok "$out" sets_mismatch) $(tok "$out" veths_down) $(tok "$out" veths_kept)"
 # s4e4 FBA-10: a PRECISE close (exec's link held up) also flushes exec's DNS
@@ -458,13 +465,16 @@ arm close_narrow.doubt_downs_exec "coarse 0" "$(tok "$out" close) $(linkup sw-ex
 setup_net
 # the earlier writers are dead; their files are removed so the wait sees the new ones
 rm -f "$T/hbA" "$T/hbB"
-spawn_req "$CG/req/rA" "$T/hbA"; spawn_req "$CG/req/rB" "$T/hbB"; wait_hb "$T/hbA" "$T/hbB"
+spawn_req "$CG/req/rA" "$T/hbA"; spawn_req "$CG/req/rB" "$T/hbB"; wait_hb "$T/hbA" "$T/hbB"; WH2=$?
+arm close_onereq.fixture_writers_started 0 "$WH2"
 sed 's#req = os.path.join("/sys/fs/cgroup", c.a.runner_cgroup.lstrip("/"))#req = os.path.join("/sys/fs/cgroup", c.a.runner_cgroup.lstrip("/"), "rA")#' "$G/sw-guard" > "$G/sw-guard.onereq"
 arm close_onereq.mutation_applied 1 "$(grep -c '"rA")$' "$G/sw-guard.onereq")"
 python3 -I "$G/sw-guard.onereq" window-close "${GO[@]}" --by timer >/dev/null
-arm close_onereq.other_request_outlives 1 "$(alive_hb "$T/hbB")"
+arm close_onereq.other_request_outlives 1 "$(hbgot $WH2 "$T/hbB")"
+# the one request the build does reach is killed (else the onereq build proved nothing)
+arm close_onereq.named_request_killed 0 "$(hbgot $WH2 "$T/hbA")"
 python3 -I "$G/sw-guard" window-close "${GO[@]}" --by operator >/dev/null
-arm close.real_build_then_kills_it 0 "$(alive_hb "$T/hbB")"
+arm close.real_build_then_kills_it 0 "$(hbgot $WH2 "$T/hbB")"
 for p in $(cat "$CG/other/cgroup.procs"); do kill -9 "$p" 2>/dev/null; done
 
 echo "== C apply's window line, window-extend, the watchdog belt, status (module level, dev)"
@@ -1629,7 +1639,7 @@ ip link del sw-rq0 2>/dev/null; for p in $(cat "$CG/other/cgroup.procs"); do kil
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=331
+PINNED_ARMS=334
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1

@@ -369,11 +369,13 @@ cat > "$W/esc-inner.sh" <<'C9ESC'
 set -u
 L=$1; G=$2; PAY=$3; PIDF=$4; AGU=2100
 # every background process started here is recorded (pid + /proc start time),
-# here and in $PIDF, and killed by pid when this script or the outer one exits
+# here and in $PIDF, and killed by pid when this script or the outer one exits.
+# An entry whose start time was not readable at track time (the process had
+# already gone) is skipped: its pid cannot be identified, so it is never killed
 BGP=()
 st() { local s; s=$(cat "/proc/$1/stat" 2>/dev/null) || return 0; s=${s##*) }; set -- $s; echo "${20}"; }
 track() { local s; s=$(st "$1"); BGP+=("$1:$s"); echo "$1 $s" >> "$PIDF"; }
-trap 'for x in "${BGP[@]}"; do [ "$(st "${x%%:*}")" = "${x#*:}" ] && kill "${x%%:*}" 2>/dev/null; done' EXIT
+trap 'for x in "${BGP[@]}"; do [ -n "${x#*:}" ] && [ "$(st "${x%%:*}")" = "${x#*:}" ] && kill "${x%%:*}" 2>/dev/null; done' EXIT
 mount -t tmpfs c9run /run || { echo "ESC verdict=FAIL reason=no_tmpfs"; exit 3; }
 touch /run/HOSTMARKER
 socat UNIX-LISTEN:/run/planted.sock,mode=666,fork SYSTEM:"echo hit" >/dev/null 2>&1 &
