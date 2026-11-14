@@ -2002,8 +2002,12 @@ def dns_egress_ruleset(acct, links, upstreams, zones, fill=True, inet_if=None):
     competition accept to `oifname != inet_if` (a competition resolver with
     no competition-side route, such as one in deny or with the tunnel or the
     competition link down, falls to the default route and is DROPPED, never
-    sent to the internet), and each link accept to that link's own host
-    interface. So a uid cannot pick its own egress interface
+    sent to the internet, while that default route is `inet_if`; if the
+    default route moves to another interface, such as a VPN or wired to
+    Wi-Fi, this accept passes it out the new uplink: a pre-existing
+    open-window fail-open these pins narrow but do not close,
+    DNS-LEAK-CONTRACT.md P8, OPEN), and each link accept to that link's
+    own host interface. So a uid cannot pick its own egress interface
     (SO_BINDTODEVICE, IP_UNICAST_IF, IP_PKTINFO ifindex) to send an allowed
     destination, or a reply on an established flow, out another one.
     `inet_if` unknown or not an interface name raises NsError: no unpinned
