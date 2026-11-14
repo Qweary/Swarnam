@@ -218,7 +218,8 @@ arm exec.store_absent 0 "$(asw run -- "test -e $STORE && echo 1 || echo 0" 2>/de
 # the command gets the kernel's signal dispositions, not the wrapper interpreter's
 # (Python ignores SIGPIPE and SIGXFSZ, and an ignore survives exec): a writer
 # into a closed pipe dies of SIGPIPE (141), and neither signal reads ignored
-arm exec.sigpipe_sigxfsz_default "141 0" "$(asw run -- 'yes | head -1 >/dev/null; echo "${PIPESTATUS[0]} $(( 0x$(awk "/^SigIgn/{print \$2}" /proc/self/status) & 0x1001000 ))"' 2>/dev/null)"
+# in the command's own shell (read with builtins: awk ignores SIGPIPE itself)
+arm exec.sigpipe_sigxfsz_default "141 0" "$(asw run -- 'yes | head -1 >/dev/null; p=${PIPESTATUS[0]}; while read -r k v; do [ "$k" = SigIgn: ] && echo "$p $(( 0x$v & 0x1001000 ))"; done < /proc/$$/status' 2>/dev/null)"
 
 echo "== r2 client ergonomics: quoting (F5), env (F7), reasons (F8), exit source (N1), early id and jobs (F3)"
 arm f5.one_arg_is_shell_string "[a][b]" "$(asw run -- "printf '[%s]' a b" 2>/dev/null)"
