@@ -99,25 +99,48 @@ blocking; past CTRL_OUT_MAX it is dropped and counted ctrl_out_dropped.
      threads behind a token bucket (DNS_RATE per second, burst DNS_BURST)
      and a queue cap (DNS_QUEUE_MAX), within RESOLVE_BUDGET_S. Rate or pool
      full -> busy/rate. No A record -> no_address; a resolver error or the
-     budget spent -> no_address/resolve.
-  6. H1 on EVERY candidate (precedence: FLOOR, then jumpbox-local, then the
-     scope lists; N4 d). The jumpbox-local test asks the kernel, per
-     candidate and per request (netlink RTM_GETROUTE): a route of type local,
-     broadcast, anycast or multicast is local; "network/host unreachable" is
-     not; a blackhole or prohibit route (EINVAL, EACCES: routing POLICY) is
-     local, counted local_check_policy; any other answer, a netlink error or
-     a timeout is local too, counted local_check_error. Both fail closed.
-     Only admitted candidates are kept; none -> scope_denied (reason local
-     when every candidate was local, else scope) and NOTHING is connected.
+     budget spent -> no_address/resolve. On the resolver thread the answers
+     are deduplicated with a set, in answer order, and cut to RAW_CAP
+     distinct addresses (the cut counted cand_raw_cap; Pentest RN4): that
+     bounds the thread's work and the pure checks of step 6a.
+  6. H1, FILTER-FIRST (Shielding N6 and Pentest Part B rulings 1 and 2). In
+     this order, an atype-1 request being the same path with one candidate:
+     a. the FLOOR, then the scope lists (deny, then allow and infra_tcp, as
+        admits() does), on EVERY candidate. Both are pure: no syscall. A
+        failure is reason scope. None left -> scope_denied/scope ("nothing
+        this resolves to is yours to touch"), with NO netlink lookup, so
+        jumpbox locality is never disclosed for an out-of-scope address.
+     b. the cap: the first MAX_CANDIDATES of the SCOPE-ADMITTED list, in
+        answer order (the rest counted cand_capped). It bounds the netlink
+        lookups and the connect attempts; CONNECT_TOTAL_S bounds the time.
+     c. the jumpbox-local check on each kept candidate: the kernel is asked,
+        per candidate and per request (netlink RTM_GETROUTE): a route of type
+        local, broadcast, anycast or multicast is local; "network/host
+        unreachable" is not; a blackhole or prohibit route (EINVAL, EACCES:
+        routing POLICY) is local, counted local_check_policy; any other
+        answer, a netlink error or a timeout is local too, counted
+        local_check_error. Both fail closed. None left -> scope_denied/local
+        (every in-scope candidate is the jumpbox itself; locality is
+        disclosed only for in-scope addresses, which atype 1 can probe
+        anyway) and NOTHING is connected.
+     So an address that is floor and local (127.0.1.1) is reason scope, an
+     out-of-scope or deny-listed local address is scope, and an in-scope
+     local address is local. refusal() states this one order, and steps 7
+     and 8 and recheck_scope use it unchanged.
   7. connect the admitted candidates in order, to the checked numeric address
      itself (N4 a), CONNECT_ATTEMPT_S per attempt and CONNECT_TOTAL_S in all
      (H9). The last attempt's outcome is the reply; candidates left untried
      when the total runs out give timeout. IMMEDIATELY BEFORE EVERY connect
      (the first candidate and every retry; next_attempt holds the only
-     connect_ex): W5a and staleness again -> scope_denied/window, and H1 again
-     on that candidate (the local check asked at the SYN, not up to
-     CONNECT_TOTAL_S earlier) -> scope_denied with its reason, in the
-     precedence of step 6 (Shielding B1 = Pentest HB1).
+     connect_ex): H1 again on that candidate in step 6's order (the local
+     check asked at the SYN, not up to CONNECT_TOTAL_S earlier), and THEN,
+     LAST, W5a and staleness (Shielding B1 = Pentest HB1; Pentest RN1 =
+     Shielding R1: the clock is read after the netlink lookup, which can
+     take up to NETLINK_S, and nothing between that read and connect_ex can
+     block). Window failing -> scope_denied/window, which outranks the
+     candidate's own reason; else H1 failing -> scope_denied with its
+     reason. A denial here ends the request: the next candidate is not
+     tried (accepted, Shielding R2 = Pentest RN3).
   8. W5a and staleness again, and H1 again on the connected address (the
      scope may have changed meanwhile). Either failing -> the target leg is
      reset, scope_denied.
@@ -166,16 +189,20 @@ TIER B (s4e3 W3, as the runner, the sink and the front do it): timerfds via
 ctypes on NON-ALARM clocks (CLOCK_BOOTTIME for the boottime deadline and for
 the stale/exit deadline, CLOCK_REALTIME with TFD_TIMER_CANCEL_ON_SET for the
 wall deadline), plus a TICK_S tick that evaluates everything. Without ctypes
-or timerfd it runs tick-only and HELLO says so ("tick"). On window expiry,
+or timerfd it runs tick-only and HELLO says so ("tick"); its select then
+waits min(TICK_S, the next Tier B instant - now) (next_deadline: the two
+window deadlines and the stale, exit and grace instants), so housekeeping
+runs AT the deadline, not up to TICK_S after it (Pentest RN2: the kernel's
+own SYN retransmit of an in-window connect left after D). On window expiry,
 on staleness and on a corrupt channel every relay is FULLY closed: the data
 connection is closed and the target leg is reset (SO_LINGER 0), so no
 buffered byte reaches the target afterwards; every waiting request is
 answered scope_denied/window and its target leg reset. Tier B is NOT what
 keeps a late resolution from connecting: the loop handles resolver results
 before its housekeeping, so an answer processed after the deadline would
-reach a connect before Tier B ran (by up to TICK_S in tick mode, by the
-loop's latency with timerfds). Step 7's check at the SYN refuses it in both
-modes (Shielding B1 = Pentest HB1).
+reach a connect before Tier B ran (by the loop's latency in both modes; by
+up to TICK_S in tick mode before the RN2 clamp). Step 7's check at the SYN,
+taken last, refuses it in both modes (Shielding B1 = Pentest HB1, RN1 = R1).
 
 The soft RLIMIT_NOFILE is raised toward the hard limit (this process only)
 and DATA_MAX is clamped to what it allows (HELLO data_max).
@@ -196,8 +223,14 @@ Deferred (not this build), each with its firing condition:
     jumpbox uid can rebind its port and capture the agent's bytes).
   - The F9 PROBE frame: with apply's front=ok. LISTEN: A3.
   - Per-candidate netlink lookups block the loop for at most NETLINK_S each
-    on a hung netlink socket (twice per connected candidate: step 6 and the
-    SYN check of step 7). Fires on any local_check_error above 0 on a real
+    on a hung netlink socket. The count, read from the code (Shielding R3)
+    and pinned by the smoke's `order` arms: 0 for a candidate step 6a
+    refuses; 1 at step 6c for each of the at most MAX_CANDIDATES kept; 1
+    more at the SYN for each attempted candidate; 1 more at step 8 for the
+    connected one. So 3 for a connected candidate, 2 for one attempted that
+    failed, 1 for one never attempted, 0 for one out of scope, and at most
+    2 * MAX_CANDIDATES + 1 per request; recheck_scope adds 1 per open relay
+    per SCOPE frame. Fires on any local_check_error above 0 on a real
     jumpbox; local_check_policy (blackhole/prohibit routes) is counted apart
     and does not fire it.
 
@@ -240,7 +273,8 @@ DNS_THREADS = 8              # resolver pool (Pentest F5)
 DNS_QUEUE_MAX = 64           # resolutions waiting for a pool thread
 DNS_RATE = 20.0              # resolutions per second (token bucket)
 DNS_BURST = 40.0
-MAX_CANDIDATES = 16
+MAX_CANDIDATES = 16          # on the SCOPE-ADMITTED list, in answer order (counted cand_capped)
+RAW_CAP = 256                # distinct answers kept by resolve() (counted cand_raw_cap)
 BUF = 16384                  # per direction, per relay
 DRAIN_S = 2.0                # after a failure reply: discard, then close
 DRAIN_MAX = 65536
@@ -391,25 +425,34 @@ def parse_name(b):
 
 
 def resolve(name):
-    """('ok', [IPv4Address, ...]) | ('none', None) | ('error', None).
-    AF_INET only (H8): a non-IPv4 result is never a candidate."""
+    """('ok', [IPv4Address, ...], dropped) | ('none', None, 0) | ('error', None, 0).
+    Runs on a resolver thread (step 5 of the module docstring). AF_INET only
+    (H8): a non-IPv4 result is never a candidate. Duplicates are dropped with
+    a SET, keeping answer order, then at most RAW_CAP distinct answers are
+    kept; `dropped` (counted cand_raw_cap by the loop) is how many distinct
+    answers the raw cap cut. Linear in the answer count (Pentest RN4: the
+    list scan this replaces was quadratic, 566 ms at 4,090 answers, and the
+    thread holds the GIL against the loop). The 16-candidate cap is NOT
+    here: it applies to the scope-admitted list (check_candidates)."""
     try:
         ai = socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM)
     except socket.gaierror as e:
-        return ("none", None) if e.errno in NO_RECORD else ("error", None)
+        return ("none", None, 0) if e.errno in NO_RECORD else ("error", None, 0)
     except Exception:
-        return ("error", None)
-    out = []
+        return ("error", None, 0)
+    out, seen, dropped = [], set(), 0
     for fam, _t, _p, _c, sa in ai:
-        if fam != socket.AF_INET:
+        if fam != socket.AF_INET or sa[0] in seen:
+            continue
+        seen.add(sa[0])
+        if len(out) >= RAW_CAP:                  # the raw cap: counted, never parsed
+            dropped += 1
             continue
         try:
-            a = ipaddress.IPv4Address(sa[0])
+            out.append(ipaddress.IPv4Address(sa[0]))
         except ValueError:
             continue
-        if a not in out:
-            out.append(a)
-    return ("ok", out[:MAX_CANDIDATES]) if out else ("none", None)
+    return ("ok", out, dropped) if out else ("none", None, 0)
 
 
 # ───────────────────────── jumpbox-local check (H1) ───────────────────────
@@ -924,16 +967,23 @@ class Helper:
         boot, wall = now(), time.time()
         return self.window.expired(boot, wall) or self.window.stale(boot)
 
-    def refusal(self, a, port):
-        """None when (a, port) is admitted, else its reason. H1, precedence
-        N4 d: FLOOR, then jumpbox-local (asked now, per request), then the
-        scope lists."""
+    def refusal(self, a, port, local=True):
+        """None when (a, port) is admitted, else its reason. H1, in the order
+        FLOOR, then the scope lists (deny, then allow and infra_tcp, as
+        admits() does), then jumpbox-local: the first two are pure (no
+        syscall) and give scope; the last asks the kernel NOW (one netlink
+        lookup) and gives local. So locality is asked, and disclosed, only
+        for an address that is in scope (Shielding N6, Pentest Part B ruling
+        1): an out-of-scope or deny-listed jumpbox address is reason scope.
+        local=False stops after the pure checks (check_candidates' step 6a).
+        Every caller uses this one order: check time, the SYN (step 7), step
+        8 and recheck_scope."""
         if in_floor(a):
             return R_SCOPE
-        if self.local.is_local(a):
-            return R_LOCAL
         if self.scope is None or not self.scope.admits(a, port):
             return R_SCOPE
+        if local and self.local.is_local(a):
+            return R_LOCAL
         return None
 
     def close_all(self, why):
@@ -1188,7 +1238,9 @@ class Helper:
         if c is None or c.closed or c.st != RESOLVE:
             self.counts["resolve_late"] += 1
             return
-        kind, addrs = res
+        kind, addrs, dropped = res
+        if dropped:
+            self.counts["cand_raw_cap"] += dropped
         if kind == "none":
             return self.reply_fail(c, ST_NOADDR, R_NONE, "no_address")
         if kind != "ok":
@@ -1196,9 +1248,22 @@ class Helper:
         self.check_candidates(c, addrs)
 
     def check_candidates(self, c, cands):
-        """H1 on EVERY candidate BEFORE any connect; only admitted ones kept."""
+        """H1 BEFORE any connect (module docstring step 6, Pentest Part B
+        ruling 2, FILTER-FIRST). An atype-1 request is the same path with one
+        candidate."""
+        ins = []
+        for a in cands:                                # 6a: floor + scope lists, pure, EVERY candidate
+            if self.refusal(a, c.port, local=False) is None:
+                ins.append(a)
+            else:
+                self.counts["candidate_scope"] += 1
+        if not ins:
+            return self.reply_fail(c, ST_SCOPE, R_SCOPE, "denied_scope")
+        if len(ins) > MAX_CANDIDATES:                  # 6b: the cap, on the scope-admitted list
+            self.counts["cand_capped"] += len(ins) - MAX_CANDIDATES
+            del ins[MAX_CANDIDATES:]
         kept, reasons = [], set()
-        for a in cands:
+        for a in ins:                                  # 6c: jumpbox-local (netlink), after the cap
             r = self.refusal(a, c.port)
             if r is None:
                 kept.append(a)
@@ -1222,11 +1287,14 @@ class Helper:
             return self.reply_fail(c, ST_TIMEOUT, R_NONE, "timeout")
         a = c.cands[c.tried]
         c.tried += 1
-        if self.refusing():                            # W5a + staleness AT THE SYN (Shielding B1, Pentest HB1)
-            return self.reply_fail(c, ST_SCOPE, R_WINDOW, "window_at_syn")
         r = self.refusal(a, c.port)                    # H1 again AT THE SYN: the local check asked now
-        if r is not None:
+        if self.refusing():                            # W5a + staleness LAST before the SYN (RN1 = R1)
+            return self.reply_fail(c, ST_SCOPE, R_WINDOW, "window_at_syn")
+        if r is not None:                              # the window outranks the candidate's own reason
             return self.reply_fail(c, ST_SCOPE, r, "denied_at_syn_" + REASON_NAMES[r])
+        # nothing from refusing() to connect_ex may block: socket() and a
+        # non-blocking connect_ex only (a slow netlink answer above is read
+        # BEFORE the clock, Pentest RN1 = Shielding R1)
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
         s.setblocking(False)
         self.counts["connect_attempts"] += 1
@@ -1376,18 +1444,40 @@ class Helper:
         if why is not None:
             self.shutdown(why)
 
+    def _life(self, t):
+        """The stale, exit and grace instants (boottime)."""
+        w = self.window
+        ref = w.last_refresh if w.last_refresh is not None else self.started
+        life = [ref + EXIT_STALE_S]
+        if w.last_refresh is not None and not w.stale(t):
+            life.append(w.last_refresh + STALE_S)
+        if w.expired_at is not None:
+            life.append(w.expired_at + END_GRACE_S)
+        return life
+
     def _hk_timers(self):
         w = self.window
         live = w.latched is None and w.known
         self.timers.arm("boot", w.boot_dl if live else None)
         self.timers.arm("wall", w.wall_dl if live else None)
-        ref = w.last_refresh if w.last_refresh is not None else self.started
-        life = [ref + EXIT_STALE_S]
-        if w.last_refresh is not None and not w.stale(now()):
-            life.append(w.last_refresh + STALE_S)
-        if w.expired_at is not None:
-            life.append(w.expired_at + END_GRACE_S)
-        self.timers.arm("life", min(life))
+        self.timers.arm("life", min(self._life(now())))
+
+    def next_deadline(self, t):
+        """Tick mode's select clamp (Pentest RN2): the earliest Tier B instant
+        AFTER t on the boottime clock, or None. The window's boottime
+        deadline, its wall deadline converted at the current realtime
+        high-water (a clock set forward only brings it nearer; TICK_S still
+        bounds the wait), and the stale, exit and grace instants. A passed
+        instant is excluded: housekeeping has already acted on it, so the
+        clamp can never spin."""
+        w = self.window
+        ds = self._life(t)
+        if w.latched is None and w.known:
+            ds.append(w.boot_dl)
+            if w.wall_dl != INF:
+                ds.append(t + (w.wall_dl - max(w.high, time.time())))
+        ds = [d for d in ds if t < d < INF]
+        return min(ds) if ds else None
 
     def on_timer(self, fd):
         what = self.timers.ready(fd)
@@ -1460,8 +1550,14 @@ class Helper:
         self.emit(self.hello())
         self.housekeeping()
         while not self.stop:
+            timeout = TICK_S
+            if not self.timers.fds:                  # tick mode: wake AT the next deadline (Pentest RN2)
+                t = now()
+                nd = self.next_deadline(t)
+                if nd is not None:
+                    timeout = min(TICK_S, max(0.0, nd - t))
             try:
-                events = self.sel.select(TICK_S)
+                events = self.sel.select(timeout)
             except InterruptedError:
                 continue
             for key, mask in events:

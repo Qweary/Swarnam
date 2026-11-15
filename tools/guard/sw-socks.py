@@ -227,10 +227,12 @@ is built to these, and its smoke arms each of them. "Must" is binding.
     be applied to every atype-1 request and to EVERY candidate a name
     resolves to, and it must be applied BEFORE ANY connect(): the helper
     never sends so much as a SYN to an address that fails it. A name with no
-    admitted candidate gets status 4 scope_denied (reason scope, or local
-    when every candidate failed the local check) and the helper connects to
-    nothing. The helper connects only to an admitted candidate and reports,
-    in `resolved`, the one it connected to.
+    admitted candidate gets status 4 scope_denied and the helper connects to
+    nothing: reason scope when no candidate passed the FLOOR and the scope
+    lists; reason local when the scope-admitted list was non-empty and every
+    capped member of it failed the local check. The helper connects only to
+    an admitted candidate and reports, in `resolved`, the one it connected
+    to.
     - The jumpbox-local check is EVALUATED PER REQUEST, at the time of the
       check (Pentest F2, N4 c): an address assigned after the helper started
       (a docker bridge, a second NIC) is refused from the next request on.
@@ -240,12 +242,27 @@ is built to these, and its smoke arms each of them. "Must" is binding.
       resolution (no create_connection((name, port)), no connect by name),
       so a resolver that answers differently the second time cannot move
       the connect off the checked address.
-    - Precedence (Pentest N4 d): for each candidate the FIRST failing check,
-      in the order FLOOR, then jumpbox-local, then deny/allow/infra_tcp,
-      names that candidate's reason: FLOOR gives scope, local gives local,
-      the scope lists give scope. So an address that is both floor and local
-      (127.0.1.1) is reason scope; an in-scope address that is local is
-      reason local.
+    - Precedence (Pentest N4 d, as amended by Shielding N6 and Pentest Part
+      B ruling 1): for each candidate the FIRST failing check, in the order
+      FLOOR, then deny/allow/infra_tcp, then jumpbox-local, names that
+      candidate's reason: FLOOR gives scope, the scope lists give scope,
+      local gives local. The first two are pure; the local check is asked
+      only for an address that passed them, so jumpbox locality is never
+      disclosed for an out-of-scope address. So an address that is both
+      floor and local (127.0.1.1) is reason scope; an out-of-scope or
+      deny-listed address that is local is reason scope; an in-scope
+      address that is local is reason local. The same order holds at every
+      check: before the connect, at the SYN, after the connect, and on a
+      scope change.
+    - Truncation (Pentest Part B ruling 2, FILTER-FIRST): a name's answers
+      are deduplicated and at most 256 distinct ones are kept (the rest are
+      never candidates); the FLOOR and the scope lists run on every kept
+      answer; then at most 16 SCOPE-ADMITTED candidates are kept, in answer
+      order, and only those are given the local check and connected. So an
+      in-scope answer among the first 256 is never lost behind out-of-scope
+      ones; one past the 256th distinct answer is dropped, unseen.
+    - At the SYN the window (H6 a) is checked LAST, after H1, immediately
+      before the connect, and outranks the candidate's own reason.
  H2 The front's re-check is defence in depth ONLY (FL1 b). The front
     re-applies layer 1 to the reported `resolved` address, but it cannot see
     the jumpbox leg. It catches a BUGGY helper (one that reports what it

@@ -23,9 +23,14 @@
 # Connects are read at the target too: an AF_PACKET SYN counter on T's link
 # (and on J's lo), so a SYN that is reset before its handshake still counts.
 #
-# Usage: tcp-helper-smoke.sh [group,...]   (sb3 names w5a tierb race g1stale
-#        g1exit g1end g1eof consts frames ctrl local recheck caps timing
-#        diff; default all)
+# Connects in flight are read at the target too (inflight: a SYN never
+# answered, its kernel retransmit counted), and one group (nlslow) runs a
+# fault-injected scratch copy (a slow netlink answer), never the shipped code.
+# The fixture DNS also answers over TCP, for an answer too large for UDP.
+#
+# Usage: tcp-helper-smoke.sh [group,...]   (sb3 names w5a tierb race nlslow
+#        inflight g1stale g1exit g1end g1eof consts frames ctrl local order
+#        recheck caps timing diff; default all)
 # Last line: TCP-HELPER-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
