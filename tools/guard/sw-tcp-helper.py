@@ -96,12 +96,23 @@ blocking; past CTRL_OUT_MAX it is dropped and counted ctrl_out_dropped.
 
 ═════════════════════════ PER DATA CONNECTION ═══════════════════════════════
   1. accept, and send the SWC2 challenge at once (C_MAGIC, HELPER_NONCE, a
-     fresh per-connection nonce; L1, FL9). Past DATA_MAX live connections a
-     new one is still accepted, its frame read and verified and answered
-     status 5 busy (counted cap_busy); past BUSY_MAX of those the listener
-     pauses (counted cap_paused). Pentest F5.
+     fresh per-connection nonce; L1, FL9). Until its MAC verifies (step 2)
+     a connection is PRE-AUTH: it sits in its own pool of at most
+     PREAUTH_MAX, which takes no data or busy slot and never pauses the
+     listener. An accept with that pool full EVICTS the oldest pre-auth
+     connection (closed, no reply, counted preauth_evicted; Pentest F-C =
+     Shielding FL-7). PREAUTH_MAX is above the front's own connection cap
+     (sw-socks MAX_CONNS_DEFAULT 512), so the front alone never evicts its
+     own requests. A co-tenant without the key therefore takes no data
+     slot and cannot pause the listener, but a flood fast enough to accept
+     PREAUTH_MAX connections inside one front round trip can still evict a
+     real request: this bounds that denial of service, it does not remove
+     it (only keeping other uids off the helper's listener would).
+     Once its MAC verifies, past DATA_MAX live connections it is
+     answered status 5 busy (counted cap_busy); past BUSY_MAX of those the
+     listener pauses (counted cap_paused). Pentest F5.
   2. read EXACTLY one SWT2 by length under FRAME_S from accept (H4, Pentest
-     F3): the 4-byte magic (checked alone, so a wrong one closes at once),
+     F3; FRAME_S is also the short pre-auth deadline of F-C): the 4-byte magic (checked alone, so a wrong one closes at once),
      the rest of the T_HEAD-byte header, then alen + 2 + MAC_LEN. An unknown magic
      (H5; SWT1 is retired and counted magic_retired), an atype other than 1
      and 3 (0xF0 included, H3) or a bad length is malformed: closed, no
@@ -251,7 +262,8 @@ up to TICK_S in tick mode before the RN2 clamp). Step 7's check at the SYN,
 taken last, refuses it in both modes (Shielding B1 = Pentest HB1, RN1 = R1).
 
 The soft RLIMIT_NOFILE is raised toward the hard limit (this process only)
-and DATA_MAX is clamped to what it allows (HELLO data_max).
+and DATA_MAX is clamped to what it allows after the busy and pre-auth pools
+(HELLO data_max).
 
 Built in s4e8 W2 (were deferred): Pentest L1's authenticated frames and
 FL9's per-helper nonce (SWC2/SWT2/SWR2, H5, H10); the KEY control frame;
@@ -311,13 +323,14 @@ except ImportError:                  # tick-only Tier B, reported in HELLO
 STALE_S = 120.0              # H7: no WINDOW refresh this long -> close and refuse
 EXIT_STALE_S = 900.0         # H7: exit this long after the last refresh (or start)
 END_GRACE_S = 30.0           # H7: exit this long after the window latched
-FRAME_S = 5.0                # H4: the whole SWT2 within this of accept
+FRAME_S = 2.0                # H4: the whole SWT2 within this of accept (the pre-auth deadline, F-C)
 RESOLVE_BUDGET_S = 3.0       # H9
 CONNECT_ATTEMPT_S = 1.5      # H9, Pentest B4
 CONNECT_TOTAL_S = 4.5        # H9
 TICK_S = 0.25                # Tier B tick
 DATA_MAX = 768               # live data connections (Pentest F5)
 BUSY_MAX = 64                # past DATA_MAX: answered busy; past this the listener pauses
+PREAUTH_MAX = 576            # F-C: pre-auth connections (MAC not yet verified); the oldest is evicted
 DNS_THREADS = 8              # resolver pool (Pentest F5)
 DNS_QUEUE_MAX = 64           # resolutions waiting for a pool thread
 DNS_RATE = 20.0              # resolutions per second (token bucket)
@@ -373,7 +386,11 @@ def _build():
     payload's sha256 against the digest it carries (taken by sw-tunnel from
     the root-owned install manifest) and passes that digest in as
     __sw_build__, so the bootstrap's digest IS the build. Run from a file,
-    the build is the file's sha256 (the same value for the same bytes)."""
+    the build is the file's sha256 (the same value for the same bytes).
+    This detects truncation and corruption in transit only (Shielding
+    FL-6): the compare runs in code the jumpbox account controls, so a
+    hostile jumpbox account can report any build it likes. The laptop half
+    of B4 (sw-tunnel's own digest check before sending) is the control."""
     b = globals().get("__sw_build__")
     if isinstance(b, str) and len(b) == 64 and all(c in "0123456789abcdef" for c in b):
         return b
@@ -887,7 +904,7 @@ class Conn:
     __slots__ = ("id", "sock", "tgt", "st", "buf", "need", "deadline", "seq", "addr", "name", "port",
                  "busy", "cands", "tried", "outcome", "total_dl", "taddr", "c2t", "t2c", "cout",
                  "c_eof", "t_eof", "t_shut", "c_shut", "shut_after", "drained", "closed", "masks",
-                 "chal", "fnonce")
+                 "chal", "fnonce", "pre")
 
     def __init__(self, cid, sock, deadline, busy):
         self.id, self.sock, self.tgt, self.st = cid, sock, None, FRAME
@@ -900,6 +917,7 @@ class Conn:
         # L1: the challenge sent at accept (C_MAGIC, HELPER_NONCE, a fresh nonce)
         self.chal = C_MAGIC + HELPER_NONCE + os.urandom(NONCE_LEN)
         self.fnonce = None
+        self.pre = True                      # F-C: pre-auth until the MAC verifies
 
 
 class Helper:
@@ -908,6 +926,7 @@ class Helper:
         self.sel = selectors.DefaultSelector()
         self.conns, self.by_id, self.next_id = set(), {}, 0
         self.n_live = self.n_busy = 0
+        self.pre = collections.OrderedDict()   # F-C: pre-auth connections, oldest first
         self.paused = False
         self.scope, self.scope_state = None, "none"
         self.key = None                      # L1: set once by a KEY frame; never echoed
@@ -923,7 +942,7 @@ class Helper:
         self.nofile = self._raise_nofile()
         soft = self.nofile[0]
         self.data_max = (DATA_MAX if soft == resource.RLIM_INFINITY
-                         else max(1, min(DATA_MAX, (soft - 64 - BUSY_MAX) // 2)))
+                         else max(1, min(DATA_MAX, (soft - 64 - BUSY_MAX - PREAUTH_MAX) // 2)))
         self.listen_port = listen_port
 
     @staticmethod
@@ -1090,7 +1109,7 @@ class Helper:
                 "scope": {"state": self.scope_state,
                           "gen_id": self.scope.gen_id if self.scope is not None else None},
                 "conns": len(self.conns), "relays": sum(1 for c in self.conns if c.st == RELAY),
-                "live": self.n_live, "busy": self.n_busy, "paused": self.paused,
+                "live": self.n_live, "busy": self.n_busy, "preauth": len(self.pre), "paused": self.paused,
                 "tier_b": self.timers.label, "counts": dict(sorted(self.counts.items()))}
 
     # ── window and scope enforcement ──
@@ -1203,19 +1222,30 @@ class Helper:
                     self.pause()
                 return
             s.setblocking(False)
-            busy = self.n_live >= self.data_max         # Pentest F5: the data cap
+            if len(self.pre) >= PREAUTH_MAX:            # F-C: the oldest pre-auth connection goes
+                self.counts["preauth_evicted"] += 1
+                self.close(next(iter(self.pre.values())), "preauth_evicted")
             self.next_id += 1
-            c = Conn(self.next_id, s, now() + FRAME_S, busy)
-            if busy:
-                self.n_busy += 1
-                self.counts["cap_busy"] += 1
-            else:
-                self.n_live += 1
+            c = Conn(self.next_id, s, now() + FRAME_S, False)
+            self.pre[c.id] = c
             c.cout = bytearray(c.chal)              # L1: the challenge first, before any frame
             self.conns.add(c)
             self.by_id[c.id] = c
             self.counts["accepted"] += 1
             self.rearm(c)
+
+    def promote(self, c):
+        """F-C: the MAC verified; the connection leaves the pre-auth pool and
+        takes a data slot, or past DATA_MAX a busy one (Pentest F5)."""
+        self.pre.pop(c.id, None)
+        c.pre = False
+        busy = self.n_live >= self.data_max         # Pentest F5: the data cap
+        c.busy = busy
+        if busy:
+            self.n_busy += 1
+            self.counts["cap_busy"] += 1
+        else:
+            self.n_live += 1
 
     def pause(self):
         if not self.paused:
@@ -1246,7 +1276,9 @@ class Helper:
         c.closed = True
         self.conns.discard(c)
         self.by_id.pop(c.id, None)
-        if c.busy:
+        if c.pre:
+            self.pre.pop(c.id, None)
+        elif c.busy:
             self.n_busy -= 1
         else:
             self.n_live -= 1
@@ -1339,6 +1371,7 @@ class Helper:
         if not hmac.compare_digest(f[-MAC_LEN:], mac16(self.key, L_REQ, c.chal, f[:-MAC_LEN])):
             self.counts["auth_fail"] += 1
             return self.malformed(c, "auth")
+        self.promote(c)
         c.seq = struct.unpack(">I", f[4:8])[0]
         c.fnonce = f[8:8 + NONCE_LEN]
         alen = f[T_HEAD - 1]
@@ -1715,6 +1748,7 @@ class Helper:
                 "frame_s": FRAME_S, "resolve_budget_s": RESOLVE_BUDGET_S,
                 "connect_attempt_s": CONNECT_ATTEMPT_S, "connect_total_s": CONNECT_TOTAL_S,
                 "data_max": self.data_max, "data_max_code": DATA_MAX, "busy_max": BUSY_MAX,
+                "preauth_max": PREAUTH_MAX,
                 "dns_threads": DNS_THREADS, "dns_queue_max": DNS_QUEUE_MAX, "dns_rate": DNS_RATE,
                 "dns_burst": DNS_BURST, "nofile": list(self.nofile), "listen_frame": "refused_until_A3"}
 

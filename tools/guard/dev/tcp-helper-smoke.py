@@ -946,7 +946,7 @@ def gored_bites(landed, pairs):
 
 SHORT = [("\nSTALE_S = 120.0 ", "\nSTALE_S = 2.0 "), ("\nEXIT_STALE_S = 900.0 ", "\nEXIT_STALE_S = 6.0 "),
          ("\nEND_GRACE_S = 30.0 ", "\nEND_GRACE_S = 2.0 "), ("\nDATA_MAX = 768 ", "\nDATA_MAX = 8 "),
-         ("\nBUSY_MAX = 64 ", "\nBUSY_MAX = 4 "), ("\nDNS_THREADS = 8 ", "\nDNS_THREADS = 2 "),
+         ("\nBUSY_MAX = 64 ", "\nBUSY_MAX = 4 "), ("\nPREAUTH_MAX = 576 ", "\nPREAUTH_MAX = 6 "), ("\nDNS_THREADS = 8 ", "\nDNS_THREADS = 2 "),
          ("\nDNS_QUEUE_MAX = 64 ", "\nDNS_QUEUE_MAX = 2 "), ("\nDNS_RATE = 20.0 ", "\nDNS_RATE = 5.0 "),
          ("\nDNS_BURST = 40.0", "\nDNS_BURST = 10.0")]
 
@@ -1822,7 +1822,7 @@ def g_consts(hp, fp=None):
                                                 x.get("connect_attempt_s"), x.get("connect_total_s"),
                                                 x.get("resolve_budget_s"), x.get("frame_s"), x.get("tier_b")),
                       "stale_s=120.0 exit_stale_s=900.0 end_grace_s=30.0 attempt_s=1.5 total_s=4.5 "
-                      "resolve_s=3.0 frame_s=5.0 tier_b=timerfd:boottime+realtime")}
+                      "resolve_s=3.0 frame_s=2.0 tier_b=timerfd:boottime+realtime")}
 
 
 MALFORMED_ROWS = [
@@ -1882,7 +1882,7 @@ def g_frames(hp, fp=None):
     s.sendall(frame(1, "198.51.100.10", 8080).cut(6))
     t = eof_time(s, 7.0)
     s.close()
-    out["slow_frame"] = ("closed=%s" % ("none" if t is None else ("ontime" if 4.5 <= t <= 6.0 else "%.1f" % t)),
+    out["slow_frame"] = ("closed=%s" % ("none" if t is None else ("ontime" if 1.5 <= t <= 3.0 else "%.1f" % t)),
                          "closed=ontime")
     return out
 
@@ -2324,9 +2324,11 @@ def g_recheck(hp, fp=None):
 
 
 def g_caps(hp, fp=None):
-    """Pentest F5 on a SHORT copy (DATA_MAX 8, BUSY_MAX 4, DNS 2 threads + 2
-    queued, 5/s burst 10): the data cap answers busy and then pauses, the
-    pool and the rate are bounded and counted; the fd limit is raised."""
+    """Pentest F5 on a SHORT copy (DATA_MAX 8, BUSY_MAX 4, PREAUTH_MAX 6, DNS
+    2 threads + 2 queued, 5/s burst 10): the data cap answers busy and then
+    pauses (authenticated connections only), the pre-auth pool evicts its
+    oldest and takes no data slot (Pentest F-C), the pool and the rate are
+    bounded and counted; the fd limit is raised."""
     out = {}
     h, f = up(short(hp), fp, with_front=False)
     alive = threading.Event()
@@ -2349,11 +2351,10 @@ def _caps(h, out):
         socks.append(s)
     ninth = dq(frame(1, "198.51.100.40", 9200))
     idle = []
-    for _ in range(4):
-        s = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(SOCK)
+    for _ in range(4):                    # BUSY_MAX authenticated requests answered busy, held open (DRAIN)
+        r, s = direct(frame(1, "198.51.100.40", 9200), timeout=2.0)
         idle.append(s)
-    time.sleep(0.3)
+    time.sleep(0.2)
     r, s = direct(frame(1, "198.51.100.40", 9200), timeout=1.0)
     paused = "yes" if r is None else "no"
     s.close()
@@ -2362,6 +2363,26 @@ def _caps(h, out):
         ninth, paused, "yes" if c.get("cap_busy", 0) >= 1 else "no",
         "yes" if c.get("cap_paused", 0) >= 1 else "no"), "ninth=5/0 paused=yes cap_busy=yes cap_paused=yes")
     for s in socks + idle:
+        s.close()
+    time.sleep(2.5)                                   # drains end, bucket refills (5/s, burst 10)
+    # F-C: PREAUTH_MAX idle (keyless) connections, then one more: the oldest is evicted,
+    # none of them takes a data slot or pauses the listener, and a real request is served
+    pm = h.hello.get("preauth_max") or 0
+    e0 = h.counts().get("preauth_evicted", 0)
+    pre = []
+    for _ in range(pm + 1):
+        s = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(SOCK)
+        pre.append(s)
+    time.sleep(0.3)
+    first = eof_time(pre[0], 0.5)
+    pong = h.ping() or {}
+    served = dq(frame(1, "198.51.100.40", 9200), timeout=1.5)
+    c = h.counts()
+    out["preauth"] = ("preauth_max=%s first_evicted=%s live=%s paused=%s served=%s evicted=+%d" % (
+        pm, "yes" if first is not None else "no", pong.get("live"), pong.get("paused"), served,
+        c.get("preauth_evicted", 0) - e0), "preauth_max=6 first_evicted=yes live=0 paused=False served=0/0 evicted=+2")
+    for s in pre:
         s.close()
     time.sleep(2.5)                                   # bucket refills (5/s, burst 10)
     res, ths = [], []
@@ -2995,8 +3016,14 @@ MUTANTS = [
      [("        under H1 again; each failing one closes, reason scope_changed.\"\"\"\n",
        "        under H1 again; each failing one closes, reason scope_changed.\"\"\"\n        return\n", 1)]),
     ("no_data_cap", "caps.data_cap", H,
-     [("            busy = self.n_live >= self.data_max         # Pentest F5: the data cap",
-       "            busy = False", 1)]),
+     [("        busy = self.n_live >= self.data_max         # Pentest F5: the data cap",
+       "        busy = False", 1)]),
+    # F-C: the pre-auth pool's eviction removed (the pool is unbounded; nothing is evicted)
+    ("no_preauth_evict", "caps.preauth", H,
+     [("            if len(self.pre) >= PREAUTH_MAX:            # F-C: the oldest pre-auth connection goes\n"
+       "                self.counts[\"preauth_evicted\"] += 1\n"
+       "                self.close(next(iter(self.pre.values())), \"preauth_evicted\")\n",
+       "", 1)]),
     ("no_dns_pool_cap", "caps.dns_pool", H,
      [("            if self.inflight >= DNS_THREADS + DNS_QUEUE_MAX:\n                return \"dns_pool_full\"",
        "            if False:\n                return \"dns_pool_full\"", 1)]),

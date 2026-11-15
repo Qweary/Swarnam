@@ -68,7 +68,15 @@ Per connection, in this order (plan section 2, front; nothing is skipped):
      backlog -> 0x01 reason helper_busy.
   8. read the helper's SWC2 challenge; its helper nonce must be the
      credential's (FL9), else 0x01 reason helper_nonce and the request is
-     never sent. Send ONE SWT2 frame built from the parsed values (never
+     never sent. The helper nonce is PUBLIC (Pentest F-B = Shielding
+     FL-5): the helper sends SWC2 to every connection it accepts, so any
+     jumpbox account that can reach its port while it lives learns it. The
+     check therefore keeps the request (its target included) only from a
+     listener that never talked to the live helper; a listener that did,
+     and then holds the port after the helper exits, receives the request
+     frame. It still cannot forge a reply (the reply MAC). What keeps the
+     request from it is that the forward never outlives the helper
+     (sw-tunnel's teardown and its PR_SET_PDEATHSIG on the master). Send ONE SWT2 frame built from the parsed values (never
      relayed client bytes; F10) and MACed (H10), await SWR2 for at most
      `reply_s` (<= 10 s) from connect, verify its MAC (else 0x01 reason
      helper_auth), map it, re-check the window and layer 1 (for a name, on
@@ -210,7 +218,9 @@ every candidate under H1 and connected (or failed to):
 What the frames buy (H10): a peer without K gets no service from the helper
 (a co-tenant on the jumpbox that reaches its loopback port), and cannot make
 this front accept a reply (a listener that takes the helper's port after it
-exits). A request replayed on another connection fails, since the helper's
+exits). They do NOT keep the request's target from such a listener if it
+learned the helper nonce (public, step 8) and the forward outlived the
+helper; that case is closed only by the forward not outliving the helper. A request replayed on another connection fails, since the helper's
 conn_nonce differs; a reply replayed to another request fails, since the
 front's fnonce differs.
 
@@ -326,7 +336,8 @@ is built to these, and its smoke arms each of them. "Must" is binding.
     no reply) until the PROBE frame (F9) is specified and built; every atype
     other than 1 and 3 is malformed likewise.
  H4 Closes and deadlines (FL1 d). The helper must read the whole SWT2 within
-    a 5 s frame deadline from accept, else close without a reply. It must
+    a 2 s frame deadline from accept, else close without a reply (it is also
+    the helper's pre-auth deadline, Pentest F-C). It must
     FULLY close the data connection and its target leg on window expiry, on
     a scope change whose new scope fails the connected (address, port) under
     H1, and when its own window or scope knowledge goes stale (the bound is
@@ -1193,7 +1204,11 @@ class Front:
         """L1 + FL9: the helper's SWC2. Its magic must be SWC2 and its helper
         nonce the one sw-tunnel recorded for the current helper; only then is
         the request built, MACed and sent. Anything else: 0x01, and the
-        request (its target included) is never sent."""
+        request (its target included) is never sent to THAT peer. The helper
+        nonce is public (module docstring, step 8): a peer that learned it
+        from the live helper passes this check, so this does not keep the
+        target from a listener that holds the port after the helper exits;
+        the forward not outliving the helper does."""
         chal, rest = bytes(c.rbuf[:C_LEN]), c.rbuf[C_LEN:]
         c.rbuf = bytearray()
         if chal[:4] != C_MAGIC or rest:
