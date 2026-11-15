@@ -10,6 +10,9 @@ pt-w1/bin: srv.py, cli.py, closeprobe.py) and Shielding's front-out probe
                                            P <name> OPEN <banner> | TIMEOUT | REFUSED | ERR <errno>
                                            (icmp: P <name> rc=<ping rc>)
     stream <addr> <port> <dir>             front-to-exec bytes across a flush (protocol below)
+    orph <addr> <port> <close|kill> <dir>  the same, but the front CLOSES its socket (close),
+                                           or the process holding it exits (kill), right
+                                           after queueing data past the flush (Pentest R2)
     echo <addr> <port> <dir>               exec-to-front: one echo before, one after the flush
     fence <guard-dir> <plan.json>          load sw-ns's DNS fence for the plan
     fill <guard-dir>                       give every reach set the close finds an element
@@ -23,6 +26,14 @@ waits for <dir>/flushed, then counts every byte it receives for READ_S
 seconds (post). Nothing the server sent before the flush is counted as post,
 so post is what crossed the front-to-exec direction AFTER the flush.
 
+Orphan protocol (Pentest R2, scratchpad pt-w1r/bin/orph.py): the client
+sends ORPH <close|kill> <flag>; the server sends BLOCK bytes, waits for the
+flag, queues data for ORPH_S seconds without blocking, then close()s the
+socket (close) or exits the forked process that alone holds it (kill), so
+what it queued is sent by the kernel with NO socket owner. The client counts
+every byte after the flag for ORPH_READ_S seconds (post) and whether it saw
+EOF.
+
 Every probe prints exactly one line, so a missing line is visible.
 """
 
@@ -30,6 +41,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -39,6 +51,34 @@ import time
 BLOCK = 65536
 SEND_S = 2.5
 READ_S = 3.0
+ORPH_S = 1.0
+ORPH_READ_S = 5.0
+
+
+def orph_serve(c, mode, flag):
+    """Server half of the orphan protocol, on an accepted socket c."""
+    if mode == "kill":
+        if os.fork():
+            c.close()               # the child alone holds the socket now
+            return
+    try:
+        c.sendall(b"a" * BLOCK)
+        while not os.path.exists(flag):
+            time.sleep(0.02)
+        c.setblocking(False)
+        t0 = time.time()
+        while time.time() - t0 < ORPH_S:
+            try:
+                c.send(b"b" * 65536)
+            except BlockingIOError:
+                time.sleep(0.01)
+            except OSError:
+                break
+        time.sleep(0.3)
+    finally:
+        if mode == "kill":
+            os._exit(0)             # the process dies holding it: the kernel closes it
+        c.close()
 
 
 def serve(specs):
@@ -56,6 +96,10 @@ def serve(specs):
                     d = c.recv(65536)
                     if not d:
                         break
+                    if d.startswith(b"ORPH"):
+                        w = d.decode().split()
+                        orph_serve(c, w[1], w[2])
+                        return
                     if d.startswith(b"ECHO"):
                         c.sendall(d)
                     elif d.startswith(b"STREAM"):
@@ -88,6 +132,7 @@ def serve(specs):
         while True:
             d, a = s.recvfrom(2048)
             s.sendto(("%s-%s" % (tag, a[0])).encode(), a)
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)     # reap the orphan protocol's kill children
     for sp in specs:
         proto, addr, port, tag = sp.split(":")
         threading.Thread(target=tcp if proto == "tcp" else udp, args=(addr, int(port), tag),
@@ -181,6 +226,46 @@ def stream(addr, port, d):
         except OSError:
             break
     print("STREAM pre=%d post=%d flush_seen=%d" % (pre, post, int(ok)))
+
+
+def orph(addr, port, mode, d):
+    try:
+        s = socket.create_connection((addr, int(port)), timeout=5)
+        s.settimeout(5)
+        buf = b""
+        while b"\n" not in buf:
+            b = s.recv(200)
+            if not b:
+                break
+            buf += b
+        s.sendall(("ORPH %s %s" % (mode, os.path.join(d, "flushed"))).encode())
+        pre = len(buf.split(b"\n", 1)[1]) if b"\n" in buf else 0
+        while pre < BLOCK:
+            b = s.recv(65536)
+            if not b:
+                break
+            pre += len(b)
+    except OSError as e:
+        open(os.path.join(d, "ready"), "w").close()
+        print("ORPH mode=%s pre=0 post=ERR%s eof=0" % (mode, e.errno))
+        return
+    open(os.path.join(d, "ready"), "w").close()
+    wait_for(os.path.join(d, "flushed"))
+    post = eof = 0
+    s.settimeout(0.3)
+    t0 = time.time()
+    while time.time() - t0 < ORPH_READ_S:
+        try:
+            b = s.recv(65536)
+            if not b:
+                eof = 1
+                break
+            post += len(b)
+        except socket.timeout:
+            pass
+        except OSError:
+            break
+    print("ORPH mode=%s pre=%d post=%d eof=%d" % (mode, pre, post, eof))
 
 
 def echo(addr, port, d):
@@ -314,6 +399,8 @@ def main():
         stream(*args)
     elif cmd == "echo":
         echo(*args)
+    elif cmd == "orph":
+        orph(*args)
     elif cmd == "fence":
         fence(*args)
     elif cmd == "fill":

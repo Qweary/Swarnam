@@ -276,28 +276,36 @@ i_est = idx(lambda e: any(t[0] == L(ct={"key": "state"}) for t in m(e)))
 order = int(None not in (i_acc, i_drop, i_est) and i_acc < i_drop < i_est)
 o = R.get("tcp_front_out", [])
 sk = (L(meta={"key": "skuid"}), "==", json.dumps(uid))
+# s4e8 W1 second fix (Pentest R2): the first rule is keyed on the PACKET
+# (front address and ports to exec's link, not a front4 element: drop), so
+# an orphaned relay socket (no owner after close or death) is cut too
+sp = (L(concat=[{"payload": {"protocol": "ip", "field": "saddr"}}, {"payload": {"protocol": "tcp", "field": "sport"}}]),
+      "==", json.dumps("@front4"))
+pk = {(L(meta={"key": "oifname"}), "==", json.dumps(veth)), (L(payload={"protocol": "ip", "field": "saddr"}), "==", json.dumps(host)),
+      (L(payload={"protocol": "tcp", "field": "sport"}), "==", json.dumps({"set": [1080, 1081]}, sort_keys=True)),
+      (sp[0], "!=", sp[2])}
+pkt = int(bool(o) and m(o[0]) == pk and has(o[0], "drop"))
+o = o[1:] if pkt else o
 out = int(C.get("tcp_front_out", {}).get("hook") == "output" and C["tcp_front_out"].get("policy") == "accept"
           and len(o) == 2 and m(o[0]) == {sk, (L(meta={"key": "oifname"}), "==", json.dumps(veth)),
-                                             (L(ct={"key": "state"}), "in", json.dumps("established")),
-                                             (L(concat=[{"payload": {"protocol": "ip", "field": "saddr"}},
-                                                        {"payload": {"protocol": "tcp", "field": "sport"}}]),
-                                              "==", json.dumps("@front4"))}
+                                             (L(ct={"key": "state"}), "in", json.dumps("established")), sp}
           and has(o[0], "accept") and m(o[1]) == {sk} and has(o[1], "drop"))
-print("f22=%d order=%d out=%d" % (f22, order, out))
+print("f22=%d order=%d out=%d pkt=%d" % (f22, order, out, pkt))
 PYC
 fch() { nsx "nft -f '$1' && nft -j list table inet sw_guard" | python3 "$FRONTCHK" 169.254.73.1 2600 sw-ex0; }
-chk f22_front_structure "f22=1 order=1 out=1" "$(fch "$W/t23/ruleset.nft")"
+chk f22_front_structure "f22=1 order=1 out=1 pkt=1" "$(fch "$W/t23/ruleset.nft")"
 # go-reds on what the kernel reads; each asserted to have LANDED (the line
 # matched exactly once and the file changed)
 gr() { # name src-ruleset then (anchor, replacement) tuples on stdin
   cp "$2" "$W/gr-$1.nft"; mutate "$W/gr-$1.nft"; }
-chk f22_gored_input_drop_removed "yes f22=0 order=1 out=1" "$(gr f22 "$W/t23/ruleset.nft" <<<"('        ip daddr 169.254.73.1 tcp dport { 1080, 1081 } iifname != \"sw-ex0\" counter drop\n', '')") $(fch "$W/gr-f22.nft")"
-chk f22_gored_front_after_established "yes f22=1 order=0 out=1" "$(gr ord "$W/t23/ruleset.nft" <<<"('        tcp dport { 1080, 1081 } ip daddr . tcp dport @front4 accept\n        tcp dport { 1080, 1081 } drop\n        ct state established,related accept\n', '        ct state established,related accept\n        tcp dport { 1080, 1081 } ip daddr . tcp dport @front4 accept\n        tcp dport { 1080, 1081 } drop\n')") $(fch "$W/gr-ord.nft")"
-chk f22_gored_front_out_drop_removed "yes f22=1 order=1 out=0" "$(gr out "$W/t23/ruleset.nft" <<<"('        meta skuid 2600 counter drop\n', '')") $(fch "$W/gr-out.nft")"
+chk f22_gored_input_drop_removed "yes f22=0 order=1 out=1 pkt=1" "$(gr f22 "$W/t23/ruleset.nft" <<<"('        ip daddr 169.254.73.1 tcp dport { 1080, 1081 } iifname != \"sw-ex0\" counter drop\n', '')") $(fch "$W/gr-f22.nft")"
+chk f22_gored_front_after_established "yes f22=1 order=0 out=1 pkt=1" "$(gr ord "$W/t23/ruleset.nft" <<<"('        tcp dport { 1080, 1081 } ip daddr . tcp dport @front4 accept\n        tcp dport { 1080, 1081 } drop\n        ct state established,related accept\n', '        ct state established,related accept\n        tcp dport { 1080, 1081 } ip daddr . tcp dport @front4 accept\n        tcp dport { 1080, 1081 } drop\n')") $(fch "$W/gr-ord.nft")"
+chk f22_gored_front_out_drop_removed "yes f22=1 order=1 out=0 pkt=1" "$(gr out "$W/t23/ruleset.nft" <<<"('        meta skuid 2600 counter drop\n', '')") $(fch "$W/gr-out.nft")"
 # s4e8 W1 fix (Shielding F1 = Pentest W1-5): the front-out accept is keyed on
 # front4, so the close's flush stops the front's sends too. Go-red: the W1
 # rule (no front4 match) reads out=0. The packet reading is tcp-reach-smoke's.
-chk f1_gored_front_out_without_front4 "yes f22=1 order=1 out=0" "$(gr f1 "$W/t23/ruleset.nft" <<<"(' ct state established ip saddr . tcp sport @front4 accept\n', ' ct state established accept\n')") $(fch "$W/gr-f1.nft")"
+chk f1_gored_front_out_without_front4 "yes f22=1 order=1 out=0 pkt=1" "$(gr f1 "$W/t23/ruleset.nft" <<<"(' ct state established ip saddr . tcp sport @front4 accept\n', ' ct state established accept\n')") $(fch "$W/gr-f1.nft")"
+chk r2_gored_packet_drop_removed "yes f22=1 order=1 out=1 pkt=0" "$(gr pkt "$W/t23/ruleset.nft" <<<"('        oifname \"sw-ex0\" ip saddr 169.254.73.1 tcp sport { 1080, 1081 } ip saddr . tcp sport != @front4 drop\n', '')") $(fch "$W/gr-pkt.nft")"
 
 # s4e8 W1 fix (Pentest W1-1): in TCP-ONLY exec forwards to no competition
 # address (fwd_swexec is exactly: invalid, deny4, other veth, comp4 drop,
@@ -320,6 +328,7 @@ def sig(e):
     return ms, vs
 want = [([("in", '"invalid"')], ["drop"]), ([("==", '"@deny4"')], ["drop"]),
         ([("==", json.dumps({"set": ["sw-ag0", "sw-ex0"]}, sort_keys=True))], ["drop"]),
+        ([("!=", '"fixinet0"')], ["drop"]),
         ([("==", '"@comp4"')], ["drop"]), ([], ["accept"])]
 fwd = int([sig(e) for e in fx] == want)
 dnat_ret = sum(1 for e in R.get("fwd_return", []) if '"dnat"' in json.dumps(e))
@@ -341,12 +350,18 @@ TUP
 )"
 tco "$MW/sw-guard-gen.py" "$TS" "$W/w11m" --sw-ns "$MW/sw-ns.py" --roe-lint "$ROE" >/dev/null
 chk w11_gored_reads_asbuilt "fwd_comp_only=0 pre_nat=1 dnat_accept=1 allow_fwd=1" "$(fwc "$W/w11m/ruleset.nft")"
+# s4e8 W1 second fix (Shielding N1 = Pentest R3): exec forwards out the
+# internet interface only. Go-red: the c61ff32 rendering (no egress drop)
+chk n1_gored_no_egress_scope "yes fwd_comp_only=0 pre_nat=0 dnat_accept=0 allow_fwd=0" "$(gr n1 "$W/t23/ruleset.nft" <<<"('        oifname != \"fixinet0\" drop\n        ip daddr @comp4 drop\n        accept\n    }\n    chain fwd_swarnam', '        ip daddr @comp4 drop\n        accept\n    }\n    chain fwd_swarnam')") $(fwc "$W/gr-n1.nft")"
 # Pentest W1-3, generator half: TCP-ONLY tells sw-ns exec forwards no
 # competition zone (sw-ns then refuses dns-zone-add; ns-smoke arms that)
 ecz() { python3 -c 'import json,sys;a=json.load(open(sys.argv[1]))["dns"]["sw_ns_dns_up_args"]
 print(" ".join(a[i+1] for i, x in enumerate(a) if x == "--exec-comp-zones") or "absent")' "$1"; }
 chk w13_tcponly_exec_comp_zones_none none "$(ecz "$W/t23/plan.json")"
-chk w13_l3_exec_comp_zones_absent absent "$(ecz "$W/out-pass/plan.json")"
+# s4e8 W1 second fix (Pentest R5): sw-ns defaults to none, so L3 and DIRECT
+# say declared explicitly
+chk w13_l3_exec_comp_zones_declared declared "$(ecz "$W/out-pass/plan.json")"
+chk w13_direct_exec_comp_zones_declared declared "$(ecz "$W/out-direct/plan.json")"
 
 # T14 FL-A (Shielding A2 gate B6): every reach-granting rule (accept,
 # redirect, dnat) in the generator's tables and sw-ns's fence names only
@@ -427,6 +442,8 @@ flm pt_f4_dynamic_refill_front4 tcp set_update 1 <<'TUP'
  '    body = "    set %s {\\n        type ipv4_addr . inet_service\\n        flags dynamic\\n" % name\n')
 TUP
 flm pt_f5_negated_both_layers tcp neg_without_reach 2 <<'TUP'
+('            t.append("        ip daddr @deny4 drop")\n            if m["front"]["transparent"]:\n',
+ '            t.append("        ip daddr @deny4 drop")\n            t.append("        ip daddr != @deny4 meta mark set %s accept" % mark)\n            if m["front"]["transparent"]:\n'),
 ('            t.append("        ip daddr @deny4 drop")\n            if p["infra"]:\n                t.append("        ip daddr . meta l4proto . th dport @infra4 meta mark set %s accept" % mark)\n',
  '            t.append("        ip daddr @deny4 drop")\n            t.append("        ip daddr != @deny4 meta mark set %s accept" % mark)\n            if p["infra"]:\n                t.append("        ip daddr . meta l4proto . th dport @infra4 meta mark set %s accept" % mark)\n'),
 ('        t.append("        ct state invalid drop")\n        if p["competition"] == "allow":\n',
@@ -445,10 +462,93 @@ flr sh_neglit neg_without_reach 1 <<<"('$FWD0', '$FWD0        ip daddr != 192.0.
 flr sh_gotolit literal_in_comp 1 <<<"('$FWD0', '$FWD0        ip daddr 203.0.113.50 goto xacc\n'), ('    chain fwd_return {\n', '    chain xacc {\n        accept\n    }\n    chain fwd_return {\n')"
 # precision control, the opposite verdict: FL-A FOLLOWS the target rather
 # than counting every jump. A competition literal jumping to a chain that
-# only drops grants nothing and reads PASS; `!= @comp4` stays exempt.
-landed=$(gr fla-jumpdrop "$W/out-pass/ruleset.nft" <<<"('$FWD0', '$FWD0        ip daddr 203.0.113.50 jump xdrop\n        ip daddr != @comp4 accept\n'), ('    chain fwd_return {\n', '    chain xdrop {\n        drop\n    }\n    chain fwd_return {\n')")
+# only drops grants nothing and reads PASS.
+landed=$(gr fla-jumpdrop "$W/out-pass/ruleset.nft" <<<"('$FWD0', '$FWD0        ip daddr 203.0.113.50 jump xdrop\n'), ('    chain fwd_return {\n', '    chain xdrop {\n        drop\n    }\n    chain fwd_return {\n')")
 out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-fla-jumpdrop.nft" "$W/out-pass/plan.json")
-chk fla_control_jump_to_drop_and_not_comp_pass "yes PASS 0 0" "$landed $(fv "$out" literal_in_comp) $(tail -1 <<<"$out" | grep -o ' neg_without_reach=[0-9]*' | cut -d= -f2)"
+chk fla_control_jump_to_drop_pass "yes PASS 0 0" "$landed $(fv "$out" literal_in_comp) $(tail -1 <<<"$out" | grep -o ' unknown_form=[0-9]*' | cut -d= -f2)"
+# s4e8 W1 second fix (allow-list, declared frame change): `ip daddr !=
+# @comp4 accept` was exempt in W1. It grants every non-competition address
+# over ANY link (N1's shape), and the renderer does not emit it, so it is an
+# unknown form now and FAILS (narrowed on purpose: the exemption is gone)
+landed=$(gr fla-notcomp "$W/out-pass/ruleset.nft" <<<"('$FWD0', '$FWD0        ip daddr != @comp4 accept\n')")
+out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-fla-notcomp.nft" "$W/out-pass/plan.json")
+chk fla_gored_not_comp_accept_unknown_form "yes FAIL 1" "$landed $(fv "$out" unknown_form)"
+
+# ---- s4e8 W1 second fix: FL-A is an allow-list (Shielding N2 = Pentest R1)
+# Every reach-granting rule is reach-keyed (a positive ip daddr match on a
+# reach set, ip saddr in the return-path chains) or a named safe form;
+# every expression is of a known kind; every base chain a known form; comp4
+# identical in every table and as large as the plan says. The two offices'
+# re-check mutants (scratchpad shd-w1r/p/fla/mk.py, pt-w1r/bin/mkmut.py),
+# each an edit of the CLEAN TCP-ONLY render, LANDED, judged with the clean
+# generator, read FAIL by the field the allow-list adds. Each passed W1's FL-A.
+flt() { # name field want; tuples on stdin (edits of the TCP-ONLY render)
+  local landed; landed=$(gr "flt-$1" "$W/t23/ruleset.nft")
+  local out; out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-flt-$1.nft" "$W/t23/plan.json")
+  chk "fla_gored_$1" "yes FAIL $3" "$landed $(fv "$out" "$2")"; }
+FWDT='    chain fwd_swexec {\n        ct state invalid drop\n'
+RETT='    chain fwd_return {\n'
+NDVT='        type filter hook ingress device \"sw-ex0\" priority -500; policy drop;\n'
+NDT='        ip saddr != 169.254.73.2 drop\n        ip daddr @deny4 drop\n'
+MK='meta mark set 0x00005357 accept'
+flt sh_c0_literal_control unknown_form 1 <<<"('$FWDT', '$FWDT        ip daddr 203.0.113.20 accept\n')"
+flt sh_m1_ct_original_daddr unknown_expr 1 <<<"('$FWDT', '$FWDT        ct original ip daddr 203.0.113.20 accept\n')"
+flt sh_m2_concat_addr_second unknown_expr 1 <<<"('$FWDT', '$FWDT        meta l4proto . ip daddr { tcp . 203.0.113.20 } accept\n')"
+flt sh_m3_raw_payload_daddr unknown_expr 1 <<<"('$FWDT', '$FWDT        @nh,128,32 0xcb007114 accept\n')"
+flt sh_m5_queue_bypass unknown_expr 1 <<<"('$FWDT', '$FWDT        ip daddr 203.0.113.20 queue num 7 bypass\n')"
+flt sh_m8_netdev_fwd unknown_expr 1 <<<"('$NDVT', '$NDVT        ip daddr 203.0.113.20 fwd ip to 192.0.2.1 device \"fixinet0\"\n')"
+flt sh_m9_ct_saddr_return_path unknown_expr 1 <<<"('$RETT        ct state invalid drop\n', '$RETT        ct state invalid drop\n        ct original ip saddr 203.0.113.20 accept\n')"
+flt pt_m1_saddr_ne_comp4 unknown_form 2 <<<"('$NDT', '$NDT        ip saddr != @comp4 $MK\n'), ('$FWDT', '$FWDT        ip saddr != @comp4 accept\n')"
+flt pt_m2_concat_second unknown_expr 2 <<<"('$NDT', '$NDT        tcp dport . ip daddr { 80 . 203.0.113.20 } $MK\n'), ('$FWDT', '$FWDT        tcp dport . ip daddr { 80 . 203.0.113.20 } accept\n')"
+flt pt_m4_raw_payload unknown_expr 2 <<<"('$NDT', '$NDT        @nh,128,32 0xcb007114 $MK\n'), ('$FWDT', '$FWDT        @nh,128,32 0xcb007114 accept\n')"
+flt pt_m5_ct_original unknown_expr 2 <<<"('$NDT', '$NDT        @nh,128,32 0xcb007114 $MK\n'), ('$FWDT', '$FWDT        ct original ip daddr 203.0.113.20 accept\n')"
+# Pentest m6: comp4 shrunk in EVERY table (a renderer that drops a prefix);
+# the anchor is the element list, which each of the three tables carries once
+c4=$(grep -m1 -o 'elements = { 192.0.2.10, 198.51.100.0/24, 203.0.113.0/24 }' "$W/t23/ruleset.nft")
+landed=$(python3 -c 'import sys; s = open(sys.argv[1]).read(); a = sys.argv[2]; t = s.replace(a, "elements = { 192.0.2.10, 198.51.100.0/24 }")
+open(sys.argv[3], "w").write(t); print("yes" if s.count(a) == 3 and t != s else "no")' "$W/t23/ruleset.nft" "$c4" "$W/gr-flt-m6.nft")
+out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-flt-m6.nft" "$W/t23/plan.json")
+chk fla_gored_pt_m6_comp4_shrunk "yes FAIL 1" "$landed $(fv "$out" comp4_mismatch)"
+# one table's comp4 alone differing is the same FAIL
+landed=$(python3 -c 'import sys; s = open(sys.argv[1]).read(); a = sys.argv[2]; t = s.replace(a, "elements = { 192.0.2.10, 198.51.100.0/24 }", 1)
+open(sys.argv[3], "w").write(t); print("yes" if s.count(a) == 3 and t != s else "no")' "$W/t23/ruleset.nft" "$c4" "$W/gr-flt-m6one.nft")
+out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-flt-m6one.nft" "$W/t23/plan.json")
+chk fla_gored_comp4_one_table_differs "yes FAIL 1" "$landed $(fv "$out" comp4_mismatch)"
+# an unknown base chain (a filter postrouting hook, Shielding m4's carrier)
+flt unknown_base_chain unknown_chain 1 <<<"('$RETT', '    chain post_x {\n        type filter hook postrouting priority 100; policy accept;\n    }\n$RETT')"
+# rule order the allow-list now judges: the tail accept above the comp4 drop
+# (2: the accept is not last, and the dispatch goto's target no longer ends
+# in an unconditional verdict)
+flt order_tail_accept_moved unknown_form 2 <<<"('        oifname != \"fixinet0\" drop\n        ip daddr @comp4 drop\n        accept\n    }\n    chain fwd_swarnam', '        oifname != \"fixinet0\" drop\n        accept\n        ip daddr @comp4 drop\n    }\n    chain fwd_swarnam')"
+# established accepted only where the renderer puts it (never in fwd_<p>)
+flt established_in_fwd_swexec unknown_form 1 <<<"('$FWDT', '$FWDT        ct state established,related accept\n')"
+# Pentest's generator mutant gm3 (scratchpad pt-w1r/gm3): a narrow grant by
+# a concatenation with the address second, in netdev and the base forward
+# chain. It passed every W1 gate in TCP-ONLY and L3; now FL-A FAILS it in both
+GM3=$(cat <<'TUP'
+('        t.append("        ip saddr != %s drop" % l["ns"])\n',
+ '        t.append("        ip saddr != %s drop" % l["ns"])\n        t.append("        tcp dport . ip daddr { 22 . 203.0.113.21 } meta mark set %s accept" % mark)\n'),
+('    t.append("        type filter hook forward priority filter - 10; policy accept;")\n',
+ '    t.append("        type filter hook forward priority filter - 10; policy accept;")\n    t.append(\'        iifname "sw-ex0" tcp dport . ip daddr { 22 . 203.0.113.21 } accept\')\n')
+TUP
+)
+flm pt_gm3_tcponly tcp unknown_expr 3 <<<"$GM3"
+flm pt_gm3_l3 l3 unknown_expr 3 <<<"$GM3"
+
+# ROOT ARM, written and NOT executed here (Shielding m4: a stateless
+# `ip daddr set` mangle in a filter postrouting chain cannot be loaded in a
+# rootless netns, EPERM). Run as real root only, in a scratch named netns,
+# with SW_ROOT_ARMS=1; it expects FAIL by unknown_expr (the payload mangle)
+# and unknown_chain (the filter postrouting hook), never load_failed.
+if [ "$(id -u)" = 0 ] && [ "${SW_ROOT_ARMS:-}" = 1 ]; then
+  landed=$(gr flt-m4root "$W/t23/ruleset.nft" <<<"('$RETT', '    chain post_x {\n        type filter hook postrouting priority 100; policy accept;\n        ip daddr 198.18.5.99 ip daddr set 203.0.113.20\n    }\n$RETT')")
+  RN="swfla$$"; ip netns add "$RN"
+  out=$(ip netns exec "$RN" sh -c "ip link add fixinet0 type dummy; ip link add sw-ex0 type veth peer name sw-ex0p; ip link add sw-ag0 type veth peer name sw-ag0p; python3 -I '$HERE/fla-check.py' --gen '$G0/sw-guard-gen.py' --guard '$G0/sw-guard' --ns '$G0/sw-ns.py' --ruleset '$W/gr-flt-m4root.nft' --plan '$W/t23/plan.json'" 2>&1)
+  ip netns del "$RN"
+  chk fla_root_sh_m4_postrouting_mangle "yes FAIL 1 1" "$landed $(fv "$out" unknown_expr) $(tail -1 <<<"$out" | grep -o ' unknown_chain=[0-9]*' | cut -d= -f2)"
+else
+  echo "arm=fla_root_sh_m4_postrouting_mangle NOT-EXECUTED (root arm: SW_ROOT_ARMS=1 as root runs it; not counted)"
+fi
 
 # ---- every address these fixtures name is reserved space (public repo) ----
 # The rule is a property of the whole PREFIX, not of its network address: a

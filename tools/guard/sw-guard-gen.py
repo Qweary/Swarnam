@@ -60,6 +60,16 @@ Structure, not lists:
     Pentest W1-1), and no competition DNS forwarding for exec (Q1 option A
     under operator ruling D4-B; sw-ns is told `--exec-comp-zones none`, so a
     later zone add is refused, Pentest W1-3).
+    s4e8 W1 second fix: exec forwards out the internet interface ONLY
+    (Shielding N1 = Pentest R3: no LAN, VPN or bridge reach); exec's netdev
+    ingress drops comp4 itself, a second drop independent of the forward
+    chain, with a TCP-only permit for allow4 and the infra TCP pairs when
+    tcp_transparent is set, exactly what the redirect needs (Shielding item
+    3); and the front's packets to exec are dropped by address and port
+    unless they are a front4 element, whatever socket (or none, once the
+    front closed or died) sent them (Pentest R2). L3 and DIRECT pass
+    `--exec-comp-zones declared` to sw-ns explicitly; sw-ns's default is
+    none (fail closed, Pentest R5).
 
 Capability first: internet stays open for both principals; only the
 competition set is filtered; the operator's own traffic is never touched (a
@@ -755,7 +765,23 @@ def render_ruleset(m):
         t.append("        meta protocol arp meta mark set %s accept" % mark)
         t.append("        meta protocol != ip drop")
         t.append("        ip saddr != %s drop" % l["ns"])
-        if p["competition"] == "allow":
+        if p["competition"] == "allow" and m["mode"] == "TCP-ONLY":
+            # s4e8 W1 second fix (Shielding item 3): in TCP-ONLY exec's
+            # netdev ingress drops comp4 itself, so no single forward rule
+            # stands between exec and the competition. With tcp_transparent
+            # only, the TCP the redirect (pre_tcp) sends to the front keeps
+            # the permit mark: TCP to allow4, and to a declared infra TCP
+            # pair inside comp4. Both are reach sets, so the close's flush
+            # cuts them. Nothing else to comp4 passes here, UDP and ICMP
+            # included.
+            t.append("        ip daddr @deny4 drop")
+            if m["front"]["transparent"]:
+                t.append("        meta l4proto tcp ip daddr @allow4 meta mark set %s accept" % mark)
+                if p["infra"]:
+                    t.append("        meta l4proto tcp ip daddr @comp4 ip daddr . meta l4proto . th dport "
+                             "@infra4 meta mark set %s accept" % mark)
+            t.append("        ip daddr @comp4 drop")
+        elif p["competition"] == "allow":
             t.append("        ip daddr @deny4 drop")
             if p["infra"]:
                 t.append("        ip daddr . meta l4proto . th dport @infra4 meta mark set %s accept" % mark)
@@ -802,8 +828,16 @@ def render_ruleset(m):
         # front4 too, so the close's flush of front4 also stops the front's
         # sends on relays exec already holds (front to exec), not only exec's
         # sends to the front (in_swexec, below).
+        # s4e8 W1 second fix (Pentest R2): `meta skuid` needs the socket's
+        # file, so once the front closes a relay socket, or dies, the kernel
+        # still sends what it queued with NO owner, and neither skuid rule
+        # matches. This first rule keys on the PACKET instead: from the
+        # front's address and ports to exec's link, anything that is not a
+        # front4 element is dropped, owned or orphaned.
         t.append("    chain tcp_front_out {")
         t.append("        type filter hook output priority filter - 10; policy accept;")
+        t.append('        oifname "%s" ip saddr %s tcp sport %s ip saddr . tcp sport != @front4 drop'
+                 % (L["swexec"]["veth"], L["swexec"]["host"], fports))
         t.append('        meta skuid %d oifname "%s" ct state established ip saddr . tcp sport @front4 accept'
                  % (fr["uid"], L["swexec"]["veth"]))
         t.append("        meta skuid %d counter drop" % fr["uid"])
@@ -840,6 +874,11 @@ def render_ruleset(m):
                 # forward accept is rendered: with any non-internet route to
                 # the competition on the laptop (a VPN, a second NIC) those
                 # would give exec raw TCP, UDP and ICMP past the front.
+                # s4e8 W1 second fix (Shielding N1 = Pentest R3): and exec
+                # forwards out the internet interface only, as the agent
+                # does: no LAN, private VPN, container bridge, or competition
+                # space comp4 does not declare behind a non-internet link.
+                t.append('        oifname != "%s" drop' % inet)
                 t.append("        ip daddr @comp4 drop")
                 t.append("        accept")
                 t.append("    }")
@@ -994,11 +1033,12 @@ def render_plan(m, ruleset_sha, roe_sha):
         dns_args += ["--upstream", str(u)]
     for z, rs in zones.items():
         dns_args += ["--zone", "%s=%s" % (z, ",".join(rs))]
-    if tcp_only_dns is not None:
-        # s4e8 W1 fix (Pentest W1-3): sw-ns records this and refuses a later
-        # `dns-zone-add` (and a dns-up that also names a --zone), so exec's
-        # competition-resolver set stays empty for the whole TCP-ONLY run
-        dns_args += ["--exec-comp-zones", "none"]
+    # s4e8 W1 fix (Pentest W1-3): in TCP-ONLY sw-ns records `none` and
+    # refuses a later `dns-zone-add` (and a dns-up that also names a --zone),
+    # so exec's competition-resolver set stays empty for the whole run.
+    # s4e8 W1 second fix (Pentest R5): sw-ns's own default is none (fail
+    # closed), so L3 and DIRECT say `declared` explicitly.
+    dns_args += ["--exec-comp-zones", "none" if tcp_only_dns is not None else "declared"]
     for z in agent_refuse:
         dns_args += ["--agent-refuse", z]
     return {
