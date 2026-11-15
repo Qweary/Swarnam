@@ -202,6 +202,20 @@ reason  name
   other values are shown as "r<n>" in a ring entry and are COUNTED under one
   key, "<status>/r_other" (Pentest F3), so a helper cannot grow the counts.
 
+PAIRING (Pentest N2; NORMATIVE for the helper, ENFORCED by this front in
+reply()). The ring is classified by status, so a guard reason under a target
+status would be count-only and never seen. Therefore:
+  reasons 1-4 (window, scope, no_scope, local) are legal ONLY with status 4
+                 scope_denied;
+  reason 6 (rate) is legal ONLY with status 5 busy;
+  reasons 5 (malformed) and 8 (scope_changed) never appear in an SWR1 (a
+                 malformed frame is closed without a reply; scope_changed is
+                 a close, never a reply).
+An SWR1 that breaks any of these, including status 0 with reason 1-4, is
+`helper_proto`: 0x01, counted, and in the ring. Reason 0, reason 7 and the
+reasons no table names keep the rules above (r<n>, r_other) under any status
+the table allows them with.
+
 HELPER OBLIGATIONS (NORMATIVE; Pentest SB3 = Shielding FL1). sw-tcp-helper.py
 is built to these, and its smoke arms each of them. "Must" is binding.
  H1 Predicate (FL1 a). The helper's admission predicate is EXACTLY the
@@ -217,6 +231,21 @@ is built to these, and its smoke arms each of them. "Must" is binding.
     when every candidate failed the local check) and the helper connects to
     nothing. The helper connects only to an admitted candidate and reports,
     in `resolved`, the one it connected to.
+    - The jumpbox-local check is EVALUATED PER REQUEST, at the time of the
+      check (Pentest F2, N4 c): an address assigned after the helper started
+      (a docker bridge, a second NIC) is refused from the next request on.
+      It is never a set captured at startup.
+    - The helper connects to THE CHECKED ADDRESS ITSELF, as a numeric IPv4
+      address (Pentest N4 a). The name is never handed to a second
+      resolution (no create_connection((name, port)), no connect by name),
+      so a resolver that answers differently the second time cannot move
+      the connect off the checked address.
+    - Precedence (Pentest N4 d): for each candidate the FIRST failing check,
+      in the order FLOOR, then jumpbox-local, then deny/allow/infra_tcp,
+      names that candidate's reason: FLOOR gives scope, local gives local,
+      the scope lists give scope. So an address that is both floor and local
+      (127.0.1.1) is reason scope; an in-scope address that is local is
+      reason local.
  H2 The front's re-check is defence in depth ONLY (FL1 b). The front
     re-applies layer 1 to the reported `resolved` address, but it cannot see
     the jumpbox leg. It catches a BUGGY helper (one that reports what it
@@ -236,12 +265,62 @@ is built to these, and its smoke arms each of them. "Must" is binding.
     a 5 s frame deadline from accept, else close without a reply. It must
     FULLY close the data connection and its target leg on window expiry, on
     a scope change whose new scope fails the connected (address, port) under
-    H1, and when its own window or scope knowledge goes stale. No SWR1 ever
-    follows the first: a close is the only later signal.
+    H1, and when its own window or scope knowledge goes stale (the bound is
+    H7's 120 s). No SWR1 ever follows the first: a close is the only later
+    signal.
  H5 Versioning (FL1 e). The magic IS the version. SWT1 and SWR1 never change
     shape; any new field (a scope generation, a nonce, a MAC) means a new
     magic (SWT2/SWR2), and a frame with an unknown magic is malformed on
     either side: closed, never parsed by guesswork.
+ H6 New requests are refused BEFORE resolving (Shielding re-check gap 1).
+    H4 closes what is open; this governs what is new. Every new request is
+    answered status 4 scope_denied, BEFORE any resolution and before any
+    connect, when the helper
+      (a) reads its window as expired, or is stale (H7): reason window. The
+          window is expired when no WINDOW frame has been received yet, when
+          the last one had a missing or unknown state or was malformed (an
+          unknown state is EXPIRED, never open; Shielding B5), when it is
+          CLOSED, or when either derived deadline has passed. The window is
+          checked FIRST, so with neither window nor scope the reason is
+          window;
+      (b) has no valid scope: none received yet, or the last SCOPE frame was
+          rejected (a rejected SCOPE is NO scope, as an invalid scope.json is
+          here; the previous scope is never kept): reason no_scope.
+    A helper that keeps using its last good scope, or applies the window to
+    open connections only, fails open. The jumpbox-local check (H1) is
+    evaluated per request.
+ H7 Staleness, a stated bound (operator ruling G1 = C; Shielding Q9 and B3,
+    Pentest B3). All three numbers are code constants of the helper; no
+    knob, environment variable or config key changes or disables them.
+      120 s with no valid WINDOW refresh: the helper closes every relay and
+          every request still waiting on it, and refuses new requests
+          (reason window). A fresh valid WINDOW frame REOPENS it, unless the
+          window is CLOSED: a CLOSED window, or one whose deadline passed,
+          never reopens for the helper's life.
+      900 s (15 min) after the last valid refresh (after start, when none
+          came), the helper EXITS.
+      30 s after its window expired or was pushed CLOSED, the helper EXITS
+          (window end plus grace), whichever exit comes first.
+    Stdin EOF or SIGHUP closes everything and exits at once.
+ H8 IPv4 only (Shielding re-check gap 3, Pentest N4 b). Names are resolved
+    for AF_INET only (A records). The helper never connects to a non-IPv4
+    candidate: an IPv6 result, an IPv4-mapped IPv6 address (::ffff:a.b.c.d)
+    and a NAT64 address (64:ff9b::/96) are never connect targets. (Where the
+    resolver itself returns an IPv4 address for such an entry, as glibc's
+    files backend does for ::ffff:a.b.c.d and ::1, that IPv4 address is a
+    candidate like any other and H1 checks it.) A name with no IPv4
+    candidate is status 6 no_address.
+ H9 Time budget below `reply_s` (Shielding re-check gap 4, Pentest B4). The
+    helper's per-attempt connect timeout is 1.5 s, its total connect time per
+    request 4.5 s, and its resolution budget 3 s, so its whole time on one
+    request stays under 8 s, below this front's REPLY_S_MAX (10 s). A
+    filtered port therefore comes back as status 3 timeout (a target
+    outcome: counted, never in the guard ring), not as this front's
+    helper_timeout (a guard entry), and a scan of filtered ports cannot
+    flood the ring. A wiring step must not shorten `reply_s` below 8 s.
+    When a name's admitted candidates all fail, the reply carries the last
+    attempted candidate's outcome; candidates left untried when the total
+    budget runs out give status 3 timeout.
 
 Value-free: no addresses, hostnames or tokens.
 """
@@ -303,6 +382,20 @@ STATUS_NAMES = {ST_OK: "ok", ST_REFUSED: "refused", ST_UNREACH: "unreachable",
                 ST_NOADDR: "no_address"}
 REASONS = {0: "none", 1: "window", 2: "scope", 3: "no_scope", 4: "local", 5: "malformed",
            6: "rate", 7: "resolve", 8: "scope_changed"}
+# PAIRING (Pentest N2, module docstring): guard reasons ride on scope_denied
+# only, rate on busy only; malformed and scope_changed never in an SWR1.
+GUARD_REASONS = frozenset((1, 2, 3, 4))
+NEVER_IN_SWR1 = frozenset((5, 8))
+
+
+def pairing_ok(status, reason):
+    if reason in NEVER_IN_SWR1:
+        return False
+    if reason in GUARD_REASONS:
+        return status == ST_SCOPE
+    if reason == 6:
+        return status == ST_BUSY
+    return True
 
 # connection states
 GREET1, GREET2, REQ1, REQ_V4, REQ_NLEN, REQ_NAME, FWD, RELAY, DRAIN = range(9)
@@ -979,6 +1072,10 @@ class Front:
         resolved = ipaddress.IPv4Address(r[10:14])
         if magic != R_MAGIC or seq != c.seq or status not in STATUS_TO_SOCKS:
             self.counts["helper_proto"] += 1
+            return self.fail(c, 0x01, "helper_proto")
+        if not pairing_ok(status, reason):           # Pentest N2
+            self.counts["helper_proto"] += 1
+            self.counts["helper_proto_pairing"] += 1
             return self.fail(c, 0x01, "helper_proto")
         rname = REASONS.get(reason, "r%d" % reason)
         if status != ST_OK:

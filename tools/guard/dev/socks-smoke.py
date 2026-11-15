@@ -806,6 +806,19 @@ REPLY_ROWS = [
     ("ok_other_address", "ok_other", "198.51.100.10", False, "rep=01 bnd=0.0.0.0:0"),
     ("name_ok", "connect", "target.test", True, "rep=00 bnd=198.51.100.10:8080"),
     ("name_resolved_offscope", "connect", "offscope.test", True, "rep=02 bnd=0.0.0.0:0"),
+    # Pentest N2 pairing: guard reasons ride on scope_denied only, rate on busy
+    # only, malformed and scope_changed never in an SWR1 -> helper_proto (01)
+    ("pair_refused_scope", "status:1:2", "198.51.100.10", False, "rep=01 bnd=0.0.0.0:0"),
+    ("pair_unreach_no_scope", "status:2:3", "198.51.100.10", False, "rep=01 bnd=0.0.0.0:0"),
+    ("pair_timeout_local", "status:3:4", "198.51.100.10", False, "rep=01 bnd=0.0.0.0:0"),
+    ("pair_no_address_window", "status:6:1", "198.51.100.10", False, "rep=01 bnd=0.0.0.0:0"),
+    ("pair_refused_rate", "status:1:6", "198.51.100.10", False, "rep=01 bnd=0.0.0.0:0"),
+    ("pair_scope_malformed", "status:4:5", "198.51.100.10", False, "rep=01 bnd=0.0.0.0:0"),
+    ("pair_scope_changed", "status:4:8", "198.51.100.10", False, "rep=01 bnd=0.0.0.0:0"),
+    ("pair_scope_window", "status:4:1", "198.51.100.10", False, "rep=02 bnd=0.0.0.0:0"),
+    ("pair_scope_no_scope", "status:4:3", "198.51.100.10", False, "rep=02 bnd=0.0.0.0:0"),
+    ("pair_scope_local", "status:4:4", "198.51.100.10", False, "rep=02 bnd=0.0.0.0:0"),
+    ("pair_refused_resolve", "status:1:7", "198.51.100.10", False, "rep=05 bnd=0.0.0.0:0"),
 ]
 
 
@@ -820,6 +833,12 @@ def g_reply(prog, only=None):
         rep, bnd, s = ask(host, 8080, name=isname)
         s.close()
         out[name] = ("rep=%s bnd=%s" % (rep, bnd), want)
+    st = wait_status(lambda x: x.get("counts", {}).get("helper_proto_pairing", 0) >= 7, 3.0)
+    ring = st.get("ring", [])
+    out["pair_counted"] = ("pairing=%s proto_in_ring=%s" % (
+        st.get("counts", {}).get("helper_proto_pairing", 0),
+        "yes" if any(e.get("reason") == "helper_proto" for e in ring) else "no"),
+        "pairing=7 proto_in_ring=yes")
     set_mode("noreply")
     t0 = time.monotonic()
     rep, bnd, s = ask("198.51.100.10", 8080)
@@ -1209,6 +1228,10 @@ MUTANTS = [
        "            return self.fail(c, STATUS_TO_SOCKS[status], STATUS_NAMES[status],\n"
        "                             raw=socks_reply(STATUS_TO_SOCKS[status], resolved, c.port))", 1)]),
     ("map_swapped", "reply.timeout", [("ST_TIMEOUT: 0x06,", "ST_TIMEOUT: 0x05,", 1)]),
+    # Pentest N2: the pairing check removed (a guard reason under a target
+    # status is count-only again; scope_changed in an SWR1 is accepted)
+    ("pairing_removed", "reply.pair_refused_scope,reply.pair_scope_changed",
+     [("        if not pairing_ok(status, reason):           # Pentest N2", "        if False:", 1)]),
     ("no_answer_check", "reply.name_resolved_offscope",
      [('        if not self.admits(resolved, c.port):\n            return self.fail(c, 0x02, "scope")',
        "        if False:\n            pass", 1)]),
