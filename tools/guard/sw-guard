@@ -2460,6 +2460,17 @@ def cmd_zone(a):
     c = Ctx(a)
     if a.verb != "add":
         raise Fail("zone verb must be add")
+    # s4e8 W1 fix (Pentest W1-3): refused when the applied mode is TCP-ONLY
+    # (exec forwards no competition zone there, operator ruling D4-B; a zone
+    # added would refill exec's competition-resolver set). sw-ns refuses too,
+    # from the `--exec-comp-zones none` its dns-up was given.
+    mode = None
+    if os.path.exists(c.P.applied):
+        with open(c.P.applied) as f:
+            mode = json.load(f).get("mode")
+    if mode == "TCP-ONLY":
+        raise Fail("zone add is refused in mode TCP-ONLY: exec forwards no competition zone "
+                   "(competition names resolve on the jumpbox through the front); nothing changed")
     args = ["dns-zone-add", a.zone]
     for r in a.resolver:
         args += ["--resolver", r]

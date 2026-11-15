@@ -694,6 +694,52 @@ arm f2.zone_add_victims_unchanged "$VFP0" "$(vicfp)"
 arm f2.zone_add_links_replaced "0 0 0" "$(n=0; for x in unbound.conf zones.json; do [ -L "$RUN/dns/exec/$x" ] && n=$((n+1)); done; echo $n) $(stat -c %u "$RUN/dns/exec/unbound.conf") $(stat -c %u "$RUN/dns/exec/zones.json")"
 arm dns.zone_add_exec_only 1 "$(grep -c 'name: "lab.example' "$RUN/dns/exec/unbound.conf")"
 arm dns.zone_add_agent_untouched 0 "$(grep -c 'lab.example' "$RUN/dns/agent/unbound.conf")"
+# s4e8 W1 fix (Pentest W1-3): TCP-ONLY tells dns-up `--exec-comp-zones none`
+# (the generator does), and then no competition zone can be added for exec:
+# dns-up refuses one named alongside it, and dns-zone-add refuses outright.
+# Run in a scratch run dir that holds no links, so nothing here touches the
+# instances above: dns-up records its state and then fails at the links.
+TZ="$T/tcpz"
+arm w13.dns_up_refuses_zone_with_none dns_zone_with_exec_comp_zones_none "$(python3 -I "$G" dns-up --run "$TZ" --internet-interface wan0 --upstream 203.0.113.1 --exec-comp-zones none --zone x.example=192.0.2.53 --agent-dns-uid 2301 --exec-dns-uid 2302 2>/dev/null | grep -o 'reason=[a-z_]*' | cut -d= -f2)"
+python3 -I "$G" dns-up --run "$TZ" --internet-interface wan0 --upstream 203.0.113.1 --exec-comp-zones none --agent-dns-uid 2301 --exec-dns-uid 2302 >/dev/null 2>&1
+TZS() { python3 -c 'import json,sys;d=json.load(open(sys.argv[1])).get("dns",{});print(d.get("exec_comp_zones"), len(d.get("zones",{})))' "$TZ/state.json" 2>/dev/null || echo "no_state"; }
+arm w13.dns_up_records_none "none 0" "$(TZS)"
+TZF() { find "$TZ" -type f -exec sha256sum {} + 2>/dev/null | sort | sha256sum | cut -c1-16; }
+tzf0=$(TZF)
+arm w13.zone_add_refused dns_zone_add_refused_exec_comp_zones_none "$(python3 -I "$G" dns-zone-add --run "$TZ" tcp.example --resolver 192.0.2.53 2>/dev/null | grep -o 'reason=[a-z_]*' | cut -d= -f2)"
+arm w13.zone_add_refused_wrote_nothing "none 0 same" "$(TZS) $([ "$(TZF)" = "$tzf0" ] && echo same || echo changed)"
+# go-red: sw-ns with the refusal removed (LANDED) goes past it on the same
+# state (it then stops at the missing links, before any write)
+mkdir -p "$T/mutz"; cp "$G" "$T/mutz/sw-ns.py"
+landed=$(python3 - "$T/mutz/sw-ns.py" <<'PYM'
+import sys, hashlib
+p = sys.argv[1]; s = open(p).read()
+a = '    if (st.get("dns") or {}).get("exec_comp_zones") == "none":\n        die("dns_zone_add_refused_exec_comp_zones_none")\n'
+n = s.count(a); t = s.replace(a, ""); open(p, "w").write(t)
+print("yes" if n == 1 and hashlib.sha256(t.encode()).digest() != hashlib.sha256(s.encode()).digest() else "no")
+PYM
+)
+r=$(python3 -I "$T/mutz/sw-ns.py" dns-zone-add --run "$TZ" tcp.example --resolver 192.0.2.53 2>/dev/null | grep -o 'reason=[a-z_]*' | cut -d= -f2)
+arm w13.gored_zone_add_past_guard "yes not_refused" "$landed $([ "$r" = dns_zone_add_refused_exec_comp_zones_none ] && echo refused || echo not_refused)"
+# capability control: dns.zone_add_exec_only above (no flag) added lab.example
+# sw-guard's own refusal, on the applied mode, before sw-ns is called
+GZ="$T/gz"; mkdir -p "$GZ/run/swarnam" "$GZ.l3/run/swarnam"
+echo '{"mode": "TCP-ONLY"}' > "$GZ/run/swarnam/applied.json"; echo '{"mode": "L3"}' > "$GZ.l3/run/swarnam/applied.json"
+gzr() { local o; o=$(python3 -I "$1" zone add tcp.example --resolver 192.0.2.53 --prefix "$2" 2>&1 | tail -1)
+  case "$o" in *"refused in mode TCP-ONLY"*) echo refused ;; *"reason=sw-ns.py"*) echo reached_sw_ns ;; *) echo "other:${o:0:60}" ;; esac; }
+SWG="$HERE/../sw-guard"
+arm w13.guard_zone_add_refused_tcponly refused "$(gzr "$SWG" "$GZ")"
+arm w13.guard_zone_add_l3_reaches_sw_ns reached_sw_ns "$(gzr "$SWG" "$GZ.l3")"
+mkdir -p "$T/mutg"; for f in sw-guard sw-ns.py swhost.py swcommon.py swwindow.py sw-guard-gen.py; do cp "$HERE/../$f" "$T/mutg/"; done
+landed=$(python3 - "$T/mutg/sw-guard" <<'PYM'
+import sys, hashlib
+p = sys.argv[1]; s = open(p).read()
+a = '    if mode == "TCP-ONLY":\n        raise Fail("zone add is refused in mode TCP-ONLY'
+n = s.count(a); t = s.replace(a, '    if False:\n        raise Fail("zone add is refused in mode TCP-ONLY'); open(p, "w").write(t)
+print("yes" if n == 1 and hashlib.sha256(t.encode()).digest() != hashlib.sha256(s.encode()).digest() else "no")
+PYM
+)
+arm w13.gored_guard_reaches_sw_ns "yes reached_sw_ns" "$landed $(gzr "$T/mutg/sw-guard" "$GZ")"
 
 echo "== spawn into request cgroup and end causes (A1.2, P4-5)"
 python3 -I "$G" limits | tail -1

@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""
+tcp-reach-probe.py -- dev helper for tcp-reach-smoke.sh (s4e8 W1 fix). Not a
+T-suite. Built on the Penetration Tester's W1 packet harness (scratchpad
+pt-w1/bin: srv.py, cli.py, closeprobe.py) and Shielding's front-out probe
+(shd-w1/p/fr), re-written here so the smoke owns its instrument.
+
+    srv <proto:addr:port:tag>...           serve TCP (banner, ECHO, STREAM) and UDP (echo)
+    probe <name:proto:addr:port>...        concurrent probes, one line each:
+                                           P <name> OPEN <banner> | TIMEOUT | REFUSED | ERR <errno>
+                                           (icmp: P <name> rc=<ping rc>)
+    stream <addr> <port> <dir>             front-to-exec bytes across a flush (protocol below)
+    echo <addr> <port> <dir>               exec-to-front: one echo before, one after the flush
+    fence <guard-dir> <plan.json>          load sw-ns's DNS fence for the plan
+    fill <guard-dir>                       give every reach set the close finds an element
+    flush <guard-dir> <dir>                the close's flush (sw-guard's own set discovery
+                                           and flush commands), then touch <dir>/flushed
+
+Stream protocol (Shielding's, shd-w1/p/fr): the client sends STREAM; the
+server sends exactly BLOCK bytes, then waits for <dir>/flushed and sends for
+SEND_S seconds more. The client reads BLOCK bytes (pre), writes <dir>/ready,
+waits for <dir>/flushed, then counts every byte it receives for READ_S
+seconds (post). Nothing the server sent before the flush is counted as post,
+so post is what crossed the front-to-exec direction AFTER the flush.
+
+Every probe prints exactly one line, so a missing line is visible.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+BLOCK = 65536
+SEND_S = 2.5
+READ_S = 3.0
+
+
+def serve(specs):
+    def tcp(addr, port, tag):
+        fam = socket.AF_INET6 if ":" in addr else socket.AF_INET
+        s = socket.socket(fam, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((addr, port))
+        s.listen(64)
+
+        def h(c, a):
+            try:
+                c.sendall(("%s-%s\n" % (tag, a[0])).encode())
+                while True:
+                    d = c.recv(65536)
+                    if not d:
+                        break
+                    if d.startswith(b"ECHO"):
+                        c.sendall(d)
+                    elif d.startswith(b"STREAM"):
+                        d = d.split(b" ", 1)
+                        flag = d[1].decode().strip() if len(d) > 1 else ""
+                        c.sendall(b"a" * BLOCK)
+                        while flag and not os.path.exists(flag):
+                            time.sleep(0.02)
+                        c.setblocking(False)
+                        t0 = time.time()
+                        while time.time() - t0 < SEND_S:
+                            try:
+                                c.send(b"b" * 65536)
+                            except BlockingIOError:
+                                time.sleep(0.01)
+                            except OSError:
+                                break
+                        c.setblocking(True)
+            except OSError:
+                pass
+            finally:
+                c.close()
+        while True:
+            c, a = s.accept()
+            threading.Thread(target=h, args=(c, a), daemon=True).start()
+
+    def udp(addr, port, tag):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind((addr, port))
+        while True:
+            d, a = s.recvfrom(2048)
+            s.sendto(("%s-%s" % (tag, a[0])).encode(), a)
+    for sp in specs:
+        proto, addr, port, tag = sp.split(":")
+        threading.Thread(target=tcp if proto == "tcp" else udp, args=(addr, int(port), tag),
+                         daemon=True).start()
+    while True:
+        time.sleep(3600)
+
+
+def one(spec, out):
+    name, proto, addr, port = spec.split(":", 3)
+    try:
+        if proto == "icmp":
+            r = subprocess.run(["ping", "-c1", "-W1", addr], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=6)
+            out[name] = "rc=%d" % r.returncode
+            return
+        src = os.environ.get("PROBE_SRC")
+        if proto == "udp":
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(1.5)
+            if src:
+                s.bind((src, 0))
+            s.sendto(b"q", (addr, int(port)))
+            out[name] = "OPEN %s" % s.recv(200).decode().strip()
+        else:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(1.5)
+            if src:
+                s.bind((src, 0))
+            s.connect((addr, int(port)))
+            s.settimeout(1.0)
+            try:
+                b = s.recv(200).decode().strip() or "nobanner"
+            except socket.timeout:
+                b = "nobanner"
+            out[name] = "OPEN %s" % b
+    except socket.timeout:
+        out[name] = "TIMEOUT"
+    except ConnectionRefusedError:
+        out[name] = "REFUSED"
+    except subprocess.TimeoutExpired:
+        out[name] = "rc=timeout"
+    except OSError as e:
+        out[name] = "ERR %s" % e.errno
+
+
+def probe(specs):
+    out = {}
+    ts = [threading.Thread(target=one, args=(sp, out)) for sp in specs]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(10)
+    for sp in specs:
+        n = sp.split(":", 1)[0]
+        print("P %s %s" % (n, out.get(n, "NOLINE")))
+
+
+def wait_for(path, limit=30.0):
+    t0 = time.time()
+    while not os.path.exists(path):
+        if time.time() - t0 > limit:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+def stream(addr, port, d):
+    s = socket.create_connection((addr, int(port)), timeout=5)
+    s.recv(200)                                            # banner
+    s.sendall(b"STREAM " + os.path.join(d, "flushed").encode())
+    pre = 0
+    while pre < BLOCK:
+        b = s.recv(65536)
+        if not b:
+            break
+        pre += len(b)
+    open(os.path.join(d, "ready"), "w").close()
+    ok = wait_for(os.path.join(d, "flushed"))
+    post = 0
+    s.settimeout(0.3)
+    t0 = time.time()
+    while time.time() - t0 < READ_S:
+        try:
+            b = s.recv(65536)
+            if not b:
+                break
+            post += len(b)
+        except socket.timeout:
+            pass
+        except OSError:
+            break
+    print("STREAM pre=%d post=%d flush_seen=%d" % (pre, post, int(ok)))
+
+
+def echo(addr, port, d):
+    s = socket.create_connection((addr, int(port)), timeout=5)
+    banner = s.recv(200).decode().strip()
+    s.sendall(b"ECHO1")
+    pre = s.recv(10).decode()
+    open(os.path.join(d, "ready"), "w").close()
+    wait_for(os.path.join(d, "flushed"))
+    s.sendall(b"ECHO2")
+    s.settimeout(2.5)
+    try:
+        post = s.recv(10).decode() or "EOF"
+    except socket.timeout:
+        post = "TIMEOUT"
+    except OSError:
+        post = "ERR"
+    print("ECHO banner=%s pre=%s post=%s" % (banner, pre, post))
+
+
+def load(name, path):
+    ld = importlib.machinery.SourceFileLoader(name, path)
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, ld))
+    ld.exec_module(m)
+    return m
+
+
+def nft(*args):
+    return subprocess.run(["nft"] + list(args), capture_output=True, text=True)
+
+
+def _guard(gd):
+    sys.path.insert(0, gd)
+    gen = load("trp_gen", os.path.join(gd, "sw-guard-gen.py"))
+    ns = load("trp_ns", os.path.join(gd, "sw-ns.py"))
+    g = load("trp_guard", os.path.join(gd, "sw-guard"))
+    g.H.gen_module = lambda: gen
+    g.H.ns_module = lambda: ns
+    return gen, ns, g
+
+
+def _found(g):
+    """Every reach set the close finds, from sw-guard's own discovery
+    functions over the kernel: [(family, table, set, n_elements)]."""
+    ours = g._ours_fresh()
+    found = [(f, t, "allow4", n) for f, t, n in g.allow4_sets(ours)]
+    found += g.infra4_sets(ours) + g.dns_comp_sets()
+    for k in g.reach_kinds_other():
+        found += g.reach_other_sets(k, ours)
+    return found
+
+
+def _count(f, t, s):
+    j = json.loads(nft("-j", "list", "set", f, t, s).stdout or '{"nftables": []}')["nftables"]
+    return sum(len(x["set"].get("elem", []) or []) for x in j if "set" in x)
+
+
+def fence(gd, plan):
+    """Load sw-ns's DNS fence, rendered by sw-ns's own dns_egress_ruleset from
+    the plan's DNS inputs (as fla-check.py does), exec's DNS uid 2501."""
+    _gen, ns, _g = _guard(gd)
+    d = json.load(open(plan))
+    t = ns.dns_egress_ruleset({"agent": {"uid": 2500}, "exec": {"uid": 2501}}, {}, d["dns"]["upstreams"],
+                              d["dns"]["zones"], True, d["internet_interface"])
+    r = subprocess.run(["nft", "-f", "-"], input=t, capture_output=True, text=True)
+    print("FENCE rc=%d" % r.returncode)
+
+
+def fill(gd):
+    """Every reach set the close would find gets an element: a set the mode
+    leaves empty (front4 outside TCP-ONLY, exec's DNS set in TCP-ONLY) gets
+    one of its type, and exec's DNS set always gets 203.0.113.20 (a
+    competition-side address, so its reach is live and probed), so the flush
+    is exercised on every set and every reach path is open before it."""
+    _gen, _ns, g = _guard(gd)
+    found = _found(g)
+    items = json.loads(nft("-j", "list", "ruleset").stdout)["nftables"]
+    types = {(x["set"]["family"], x["set"]["table"], x["set"]["name"]): x["set"].get("type")
+             for x in items if "set" in x}
+    sample = {"ipv4_addr": "203.0.113.20", ("ipv4_addr", "inet_service"): "169.254.73.1 . 1080",
+              ("ipv4_addr", "inet_proto", "inet_service"): "198.51.100.200 . tcp . 443"}
+    dns = g.dns_comp_names()
+    filled = failed = 0
+    for f, t, s, n in found:
+        if n and (f, t, s) != dns:
+            continue
+        ty = types.get((f, t, s))
+        el = sample.get(tuple(ty) if isinstance(ty, list) else ty)
+        r = nft("add", "element", f, t, s, "{ %s }" % el) if el else None
+        if r is None or (r.returncode and n == 0):
+            failed += 1
+            print("FILL failed %s %s %s type=%s" % (f, t, s, ty))
+        else:
+            filled += 1
+    empty = sum(1 for f, t, s, _n in found if not _count(f, t, s))
+    print("FILL sets=%d filled_now=%d failed=%d empty_after_fill=%d" % (len(found), filled, failed, empty))
+
+
+def flush(gd, d):
+    """The close's flush, as `sw-guard window-close` steps 1, 1b, 1d and 1e
+    do it: the set lists from sw-guard's discovery functions, `nft flush set`
+    on each, the leftovers re-read fresh (allow4_left, infra4_left, dns_left,
+    reach_other_left), and FL-1 as expected_close_sets() against what was
+    found. Then <d>/flushed is touched. Links, blackhole rules and the
+    request cgroup (the rest of window_close_actions) are not run."""
+    gen, _ns, g = _guard(gd)
+    found = _found(g)
+    bad = sum(nft("flush", "set", f, t, s).returncode != 0 for f, t, s, _n in found)
+    open(os.path.join(d, "flushed"), "w").close()
+    left = g.allow4_left() + g.infra4_left() + g.dns_left()
+    for k in g.reach_kinds_other():
+        left += g.reach_other_left(k)
+    exp = g.expected_close_sets()
+    dns = g.dns_comp_names()
+    fa = {"%s %s" % (f, t) for f, t, s, _ in found if s == "allow4"}
+    fi = {(f, t, s) for f, t, s, _ in found if gen.reach_kind(s) == "infra"}
+    fd = {(f, t, s) for f, t, s, _ in found if (f, t, s) == dns}
+    fo = {(f, t, s) for f, t, s, _ in found if gen.reach_kind(s) not in (None, "allow", "infra")
+          and (f, t, s) != dns}
+    mism = len(fa ^ exp[0]) + len(fi ^ exp[1]) + len(fd ^ exp[2]) + len(fo ^ exp[3])
+    print("CLOSE sets=%d flush_failed=%d left=%d fl1_mismatch=%d" % (len(found), bad, left, mism))
+
+
+def main():
+    cmd, args = sys.argv[1], sys.argv[2:]
+    if cmd == "srv":
+        serve(args)
+    elif cmd == "probe":
+        probe(args)
+    elif cmd == "stream":
+        stream(*args)
+    elif cmd == "echo":
+        echo(*args)
+    elif cmd == "fence":
+        fence(*args)
+    elif cmd == "fill":
+        fill(*args)
+    elif cmd == "flush":
+        flush(*args)
+    else:
+        print("usage: see the docstring")
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

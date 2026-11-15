@@ -2189,6 +2189,13 @@ def cmd_dns_up(a):
         if not ZONE_RE.match(name) or not addrs:
             die("dns_bad_zone_spec")
         zones[name.rstrip(".") + "."] = [_ip(x) for x in addrs.split(",")]
+    # s4e8 W1 fix (Pentest W1-3): the generator passes `--exec-comp-zones
+    # none` in TCP-ONLY (exec has no competition-side route, so it forwards
+    # no competition zone, operator ruling D4-B). Recorded in the state, where
+    # dns-zone-add reads it and refuses; a dns-up that names both is refused
+    # here, before anything is started.
+    if a.exec_comp_zones == "none" and zones:
+        die("dns_zone_with_exec_comp_zones_none")
     agent_refuse = []
     for z in a.agent_refuse:
         if not ZONE_RE.match(z):
@@ -2209,7 +2216,8 @@ def cmd_dns_up(a):
     except NsError as e:
         die(str(e))
     st["dns"] = {"upstreams": upstreams, "zones": zones, "qtype_allowlist": allowlist, "accounts": acct,
-                 "agent_refuse": agent_refuse, "internet_interface": inet_if}
+                 "agent_refuse": agent_refuse, "internet_interface": inet_if,
+                 "exec_comp_zones": a.exec_comp_zones}
     pids = st.setdefault("dns_pids", {})
     try:
         if allowlist:
@@ -2255,6 +2263,11 @@ def cmd_dns_up(a):
 def cmd_dns_zone_add(a):
     """FI-6: add a zone and reload the exec instance only; no apply, no conntrack."""
     st = load_state(a.run)
+    # s4e8 W1 fix (Pentest W1-3): refused, before any write, when dns-up was
+    # told exec forwards no competition zone (TCP-ONLY): a zone added here
+    # would refill exec's competition-resolver set the mode keeps empty
+    if (st.get("dns") or {}).get("exec_comp_zones") == "none":
+        die("dns_zone_add_refused_exec_comp_zones_none")
     if not ZONE_RE.match(a.zone):
         die("dns_bad_zone")
     zones = st.get("dns", {}).get("zones", {})
@@ -2691,6 +2704,9 @@ def main():
                    help="the interface the upstreams route via (generator-derived); the fence pins its "
                         "accepts to it, and dns-up refuses without it")
     s.add_argument("--zone", action="append", default=[], help="ZONE=ADDR[,ADDR]")
+    s.add_argument("--exec-comp-zones", choices=("declared", "none"), default="declared",
+                   help="none (TCP-ONLY, generator-derived): exec forwards no competition zone; "
+                        "a --zone here and any later dns-zone-add are refused")
     s.add_argument("--agent-refuse", action="append", default=[],
                    help="zone the agent instance answers REFUSED locally (generator-derived)")
     s.add_argument("--cgroup", help="cgroup dir to hold one child cgroup per instance")

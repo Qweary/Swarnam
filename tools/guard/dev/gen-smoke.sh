@@ -278,7 +278,10 @@ o = R.get("tcp_front_out", [])
 sk = (L(meta={"key": "skuid"}), "==", json.dumps(uid))
 out = int(C.get("tcp_front_out", {}).get("hook") == "output" and C["tcp_front_out"].get("policy") == "accept"
           and len(o) == 2 and m(o[0]) == {sk, (L(meta={"key": "oifname"}), "==", json.dumps(veth)),
-                                             (L(ct={"key": "state"}), "in", json.dumps("established"))}
+                                             (L(ct={"key": "state"}), "in", json.dumps("established")),
+                                             (L(concat=[{"payload": {"protocol": "ip", "field": "saddr"}},
+                                                        {"payload": {"protocol": "tcp", "field": "sport"}}]),
+                                              "==", json.dumps("@front4"))}
           and has(o[0], "accept") and m(o[1]) == {sk} and has(o[1], "drop"))
 print("f22=%d order=%d out=%d" % (f22, order, out))
 PYC
@@ -291,6 +294,59 @@ gr() { # name src-ruleset then (anchor, replacement) tuples on stdin
 chk f22_gored_input_drop_removed "yes f22=0 order=1 out=1" "$(gr f22 "$W/t23/ruleset.nft" <<<"('        ip daddr 169.254.73.1 tcp dport { 1080, 1081 } iifname != \"sw-ex0\" counter drop\n', '')") $(fch "$W/gr-f22.nft")"
 chk f22_gored_front_after_established "yes f22=1 order=0 out=1" "$(gr ord "$W/t23/ruleset.nft" <<<"('        tcp dport { 1080, 1081 } ip daddr . tcp dport @front4 accept\n        tcp dport { 1080, 1081 } drop\n        ct state established,related accept\n', '        ct state established,related accept\n        tcp dport { 1080, 1081 } ip daddr . tcp dport @front4 accept\n        tcp dport { 1080, 1081 } drop\n')") $(fch "$W/gr-ord.nft")"
 chk f22_gored_front_out_drop_removed "yes f22=1 order=1 out=0" "$(gr out "$W/t23/ruleset.nft" <<<"('        meta skuid 2600 counter drop\n', '')") $(fch "$W/gr-out.nft")"
+# s4e8 W1 fix (Shielding F1 = Pentest W1-5): the front-out accept is keyed on
+# front4, so the close's flush stops the front's sends too. Go-red: the W1
+# rule (no front4 match) reads out=0. The packet reading is tcp-reach-smoke's.
+chk f1_gored_front_out_without_front4 "yes f22=1 order=1 out=0" "$(gr f1 "$W/t23/ruleset.nft" <<<"(' ct state established ip saddr . tcp sport @front4 accept\n', ' ct state established accept\n')") $(fch "$W/gr-f1.nft")"
+
+# s4e8 W1 fix (Pentest W1-1): in TCP-ONLY exec forwards to no competition
+# address (fwd_swexec is exactly: invalid, deny4, other veth, comp4 drop,
+# accept) and nothing is DNATed inbound (no pre_nat chain, no `ct status
+# dnat` accept in fwd_return). L3 keeps all three (capability control).
+# The packet reading (B1-B3 dropped, B6 refused) is tcp-reach-smoke's.
+FWDCHK="$W/fwdchk.py"
+cat > "$FWDCHK" <<'PYC'
+import json, sys
+it = json.load(sys.stdin)["nftables"]
+R = {}
+for x in it:
+    if "rule" in x:
+        R.setdefault(x["rule"]["chain"], []).append(x["rule"]["expr"])
+C = {x["chain"]["name"] for x in it if "chain" in x}
+fx = R.get("fwd_swexec", [])
+def sig(e):
+    ms = [(z["match"]["op"], json.dumps(z["match"]["right"], sort_keys=True)) for z in e if "match" in z]
+    vs = [k for z in e for k in ("accept", "drop", "mangle") if k in z]
+    return ms, vs
+want = [([("in", '"invalid"')], ["drop"]), ([("==", '"@deny4"')], ["drop"]),
+        ([("==", json.dumps({"set": ["sw-ag0", "sw-ex0"]}, sort_keys=True))], ["drop"]),
+        ([("==", '"@comp4"')], ["drop"]), ([], ["accept"])]
+fwd = int([sig(e) for e in fx] == want)
+dnat_ret = sum(1 for e in R.get("fwd_return", []) if '"dnat"' in json.dumps(e))
+print("fwd_comp_only=%d pre_nat=%d dnat_accept=%d allow_fwd=%d" % (
+    fwd, int("pre_nat" in C), dnat_ret, sum(1 for e in fx if '"@allow4"' in json.dumps(e))))
+PYC
+fwc() { nsx "nft -f '$1' && nft -j list table inet sw_guard" | python3 "$FWDCHK"; }
+chk w11_tcponly_no_comp_forward_no_dnat "fwd_comp_only=1 pre_nat=0 dnat_accept=0 allow_fwd=0" "$(fwc "$W/t23/ruleset.nft")"
+chk w11_tcponly_transparent_same "fwd_comp_only=1 pre_nat=0 dnat_accept=0 allow_fwd=0" "$(fwc "$W/t23t/ruleset.nft")"
+chk w11_l3_control_keeps_them "fwd_comp_only=0 pre_nat=1 dnat_accept=1 allow_fwd=1" "$(fwc "$W/out-pass/ruleset.nft")"
+# go-red: the W1 rendering (the L3 forward and DNAT in TCP-ONLY too), as a
+# generator mutant that must LAND
+MW=$(mkmut w11)
+chk w11_gored_landed yes "$(mutate "$MW/sw-guard-gen.py" <<'TUP'
+('            if m["mode"] == "TCP-ONLY":\n                # s4e8 W1 fix (Pentest W1-1)', '            if False:\n                # s4e8 W1 fix (Pentest W1-1)'),
+('        if p["dnat_target"] and m["mode"] != "TCP-ONLY":\n', '        if p["dnat_target"]:\n'),
+('    if m["mode"] != "TCP-ONLY":     # W1-1: no inbound DNAT in TCP-ONLY\n', '    if True:\n')
+TUP
+)"
+tco "$MW/sw-guard-gen.py" "$TS" "$W/w11m" --sw-ns "$MW/sw-ns.py" --roe-lint "$ROE" >/dev/null
+chk w11_gored_reads_asbuilt "fwd_comp_only=0 pre_nat=1 dnat_accept=1 allow_fwd=1" "$(fwc "$W/w11m/ruleset.nft")"
+# Pentest W1-3, generator half: TCP-ONLY tells sw-ns exec forwards no
+# competition zone (sw-ns then refuses dns-zone-add; ns-smoke arms that)
+ecz() { python3 -c 'import json,sys;a=json.load(open(sys.argv[1]))["dns"]["sw_ns_dns_up_args"]
+print(" ".join(a[i+1] for i, x in enumerate(a) if x == "--exec-comp-zones") or "absent")' "$1"; }
+chk w13_tcponly_exec_comp_zones_none none "$(ecz "$W/t23/plan.json")"
+chk w13_l3_exec_comp_zones_absent absent "$(ecz "$W/out-pass/plan.json")"
 
 # T14 FL-A (Shielding A2 gate B6): every reach-granting rule (accept,
 # redirect, dnat) in the generator's tables and sw-ns's fence names only
@@ -325,7 +381,8 @@ TUP
 flm redirect_comp_without_reach tcpt comp_without_reach 1 <<'TUP'
 ('ip daddr @allow4 redirect to :%d', 'ip daddr @comp4 redirect to :%d')
 TUP
-flm reach_row_removed tcp bad_sets 1 <<'TUP'
+# s4e8 W1 fix: 2, not 1: the front-out accept now names front4 as well
+flm reach_row_removed tcp bad_sets 2 <<'TUP'
 ('    {"kind": "front", "name": "front4"},\n', '')
 TUP
 flm front4_mode_dependent l3 expected_eq 0 <<'TUP'
@@ -341,6 +398,57 @@ TUP
 )
 out=$(fla "$d/sw-guard-gen.py" "$d/sw-ns.py" "$W/out-pass/ruleset.nft" "$W/out-pass/plan.json")
 chk fla_gored_dns_literal_resolver "yes FAIL 1" "$landed $(fv "$out" literal_in_comp)"
+
+# s4e8 W1 fix (Shielding F2 = Pentest W1-2): FL-A follows return, jump and
+# goto, flags negated address matches and set-update statements. Each of
+# Pentest's generator mutants f1-f5 (scratchpad pt-w1/fla/mk.py, mk2.py; f2's
+# unknown set rides a `return`, f3 a `jump`) is applied here to the
+# generator, generated in TCP-ONLY, and must LAND and read FAIL by its field.
+flm pt_f1_negated_accept tcp neg_without_reach 1 <<'TUP'
+('        t.append("        ct state invalid drop")\n        if p["competition"] == "allow":\n',
+ '        t.append("        ct state invalid drop")\n        if p["competition"] == "allow":\n            t.append("        ip daddr != @deny4 accept")\n')
+TUP
+flm pt_f2_return_unknown_set tcp bad_sets 1 <<'TUP'
+('    t.append(_front_set("front4", front_elements(m)).rstrip("\\n"))\n',
+ '    t.append(_front_set("front4", front_elements(m)).rstrip("\\n"))\n    t.append(_set("scope4", m["comp"]).rstrip("\\n"))\n'),
+('        t.append("        ct state invalid drop")\n        if p["competition"] == "allow":\n',
+ '        t.append("        ct state invalid drop")\n        if p["competition"] == "allow":\n            t.append("        ip daddr @scope4 return")\n')
+TUP
+flm pt_f3_jump_to_plain_accept tcp literal_in_comp 1 <<'TUP'
+('        t.append("        ct state invalid drop")\n        if p["competition"] == "allow":\n',
+ '        t.append("        ct state invalid drop")\n        if p["competition"] == "allow":\n            t.append("        ip daddr %s jump fwd_ok" % m["comp"][0])\n'),
+('    t.append("    chain fwd_return {")\n',
+ '    t.append("    chain fwd_ok {")\n    t.append("        accept")\n    t.append("    }")\n    t.append("    chain fwd_return {")\n')
+TUP
+flm pt_f4_dynamic_refill_front4 tcp set_update 1 <<'TUP'
+('            t.append("        tcp dport %s ip daddr . tcp dport @front4 accept" % fports)\n',
+ '            t.append("        tcp dport %s add @front4 { ip daddr . tcp dport }" % fports)\n            t.append("        tcp dport %s ip daddr . tcp dport @front4 accept" % fports)\n'),
+('    body = "    set %s {\\n        type ipv4_addr . inet_service\\n" % name\n',
+ '    body = "    set %s {\\n        type ipv4_addr . inet_service\\n        flags dynamic\\n" % name\n')
+TUP
+flm pt_f5_negated_both_layers tcp neg_without_reach 2 <<'TUP'
+('            t.append("        ip daddr @deny4 drop")\n            if p["infra"]:\n                t.append("        ip daddr . meta l4proto . th dport @infra4 meta mark set %s accept" % mark)\n',
+ '            t.append("        ip daddr @deny4 drop")\n            t.append("        ip daddr != @deny4 meta mark set %s accept" % mark)\n            if p["infra"]:\n                t.append("        ip daddr . meta l4proto . th dport @infra4 meta mark set %s accept" % mark)\n'),
+('        t.append("        ct state invalid drop")\n        if p["competition"] == "allow":\n',
+ '        t.append("        ct state invalid drop")\n        if p["competition"] == "allow":\n            t.append("        ip daddr != @deny4 accept")\n')
+TUP
+# Shielding's three (scratchpad shd-w1/p/fla: negdeny, neglit, gotolit) are
+# edits of the rendered L3 ruleset, so they are applied to its text here
+# (each LANDED) and judged with the clean generator
+flr() { # name field want; tuples on stdin
+  local landed; landed=$(gr "fla-$1" "$W/out-pass/ruleset.nft")
+  local out; out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-fla-$1.nft" "$W/out-pass/plan.json")
+  chk "fla_gored_$1" "yes FAIL $3" "$landed $(fv "$out" "$2")"; }
+FWD0='    chain fwd_swexec {\n        ct state invalid drop\n'
+flr sh_negdeny neg_without_reach 1 <<<"('$FWD0', '$FWD0        ip daddr != @deny4 accept\n')"
+flr sh_neglit neg_without_reach 1 <<<"('$FWD0', '$FWD0        ip daddr != 192.0.2.99 accept\n')"
+flr sh_gotolit literal_in_comp 1 <<<"('$FWD0', '$FWD0        ip daddr 203.0.113.50 goto xacc\n'), ('    chain fwd_return {\n', '    chain xacc {\n        accept\n    }\n    chain fwd_return {\n')"
+# precision control, the opposite verdict: FL-A FOLLOWS the target rather
+# than counting every jump. A competition literal jumping to a chain that
+# only drops grants nothing and reads PASS; `!= @comp4` stays exempt.
+landed=$(gr fla-jumpdrop "$W/out-pass/ruleset.nft" <<<"('$FWD0', '$FWD0        ip daddr 203.0.113.50 jump xdrop\n        ip daddr != @comp4 accept\n'), ('    chain fwd_return {\n', '    chain xdrop {\n        drop\n    }\n    chain fwd_return {\n')")
+out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-fla-jumpdrop.nft" "$W/out-pass/plan.json")
+chk fla_control_jump_to_drop_and_not_comp_pass "yes PASS 0 0" "$landed $(fv "$out" literal_in_comp) $(tail -1 <<<"$out" | grep -o ' neg_without_reach=[0-9]*' | cut -d= -f2)"
 
 # ---- every address these fixtures name is reserved space (public repo) ----
 # The rule is a property of the whole PREFIX, not of its network address: a
