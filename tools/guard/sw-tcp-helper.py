@@ -104,14 +104,20 @@ blocking; past CTRL_OUT_MAX it is dropped and counted ctrl_out_dropped.
      scope lists; N4 d). The jumpbox-local test asks the kernel, per
      candidate and per request (netlink RTM_GETROUTE): a route of type local,
      broadcast, anycast or multicast is local; "network/host unreachable" is
-     not; any other answer, an error or a timeout is local (fail closed,
-     counted local_check_error). Only admitted candidates are kept; none ->
-     scope_denied (reason local when every candidate was local, else scope)
-     and NOTHING is connected.
+     not; a blackhole or prohibit route (EINVAL, EACCES: routing POLICY) is
+     local, counted local_check_policy; any other answer, a netlink error or
+     a timeout is local too, counted local_check_error. Both fail closed.
+     Only admitted candidates are kept; none -> scope_denied (reason local
+     when every candidate was local, else scope) and NOTHING is connected.
   7. connect the admitted candidates in order, to the checked numeric address
      itself (N4 a), CONNECT_ATTEMPT_S per attempt and CONNECT_TOTAL_S in all
      (H9). The last attempt's outcome is the reply; candidates left untried
-     when the total runs out give timeout.
+     when the total runs out give timeout. IMMEDIATELY BEFORE EVERY connect
+     (the first candidate and every retry; next_attempt holds the only
+     connect_ex): W5a and staleness again -> scope_denied/window, and H1 again
+     on that candidate (the local check asked at the SYN, not up to
+     CONNECT_TOTAL_S earlier) -> scope_denied with its reason, in the
+     precedence of step 6 (Shielding B1 = Pentest HB1).
   8. W5a and staleness again, and H1 again on the connected address (the
      scope may have changed meanwhile). Either failing -> the target leg is
      reset, scope_denied.
@@ -164,15 +170,36 @@ or timerfd it runs tick-only and HELLO says so ("tick"). On window expiry,
 on staleness and on a corrupt channel every relay is FULLY closed: the data
 connection is closed and the target leg is reset (SO_LINGER 0), so no
 buffered byte reaches the target afterwards; every waiting request is
-answered scope_denied/window and its target leg reset.
+answered scope_denied/window and its target leg reset. Tier B is NOT what
+keeps a late resolution from connecting: the loop handles resolver results
+before its housekeeping, so an answer processed after the deadline would
+reach a connect before Tier B ran (by up to TICK_S in tick mode, by the
+loop's latency with timerfds). Step 7's check at the SYN refuses it in both
+modes (Shielding B1 = Pentest HB1).
 
 The soft RLIMIT_NOFILE is raised toward the hard limit (this process only)
 and DATA_MAX is clamped to what it allows (HELLO data_max).
 
-Deferred (not this build): FL9's per-helper nonce in the data frame and
-Pentest L1's authenticated frames (both a new magic, H5); the F9 PROBE
-frame; LISTEN (A3); the stdin bootstrap and its manifest digest (Shielding
-B4, FL8); sw-tunnel itself.
+Deferred (not this build), each with its firing condition:
+  - FL9's per-helper nonce in the data frame and Pentest L1's authenticated
+    frames (both a new magic, H5). Fire with sw-tunnel's build, before any
+    code can start the helper, and at the latest in the commit that adds
+    TCP-ONLY to MODES_BUILT (sw-guard-gen.py). NEVER-CUT for wiring step 8.
+    L1 does not cure the front's N-1 (the front would MAC an outsider's
+    request); wiring takes N-1 and L1 together.
+  - The stdin bootstrap and its manifest digest (Shielding B4, FL8): fire
+    when sw-tunnel is built. Under a stdin bootstrap there is no __file__,
+    so HELLO's `build` (today the sha256 of __file__, "unknown" without one)
+    must become B4's digest: the bootstrap's digest IS the build identity.
+  - sw-tunnel itself. When it is built it must drop the operator's forward
+    when the helper exits (Pentest N3: after the helper exits, another
+    jumpbox uid can rebind its port and capture the agent's bytes).
+  - The F9 PROBE frame: with apply's front=ok. LISTEN: A3.
+  - Per-candidate netlink lookups block the loop for at most NETLINK_S each
+    on a hung netlink socket (twice per connected candidate: step 6 and the
+    SYN check of step 7). Fires on any local_check_error above 0 on a real
+    jumpbox; local_check_policy (blackhole/prohibit routes) is counted apart
+    and does not fire it.
 
 Value-free: no addresses, hostnames or tokens.
 """
@@ -390,12 +417,15 @@ def resolve(name):
 RTM_NEWROUTE, RTM_GETROUTE, NLMSG_ERROR, NLM_F_REQUEST, RTA_DST = 24, 26, 2, 1, 1
 LOCAL_TYPES = frozenset((2, 3, 4, 5))     # RTN_LOCAL, RTN_BROADCAST, RTN_ANYCAST, RTN_MULTICAST
 NOT_LOCAL_ERRNOS = frozenset((errno.ENETUNREACH, errno.EHOSTUNREACH))
+POLICY_ERRNOS = frozenset((errno.EINVAL, errno.EACCES))   # blackhole, prohibit: local (fail closed)
 
 
 class LocalCheck:
     """Is `a` local to this host, NOW? One netlink RTM_GETROUTE per call,
     never cached (H1, Pentest F2 / N4 c). Fail closed: any answer other than
-    a route or 'network/host unreachable' reads as local."""
+    a route or 'network/host unreachable' reads as local: a blackhole or
+    prohibit route counted local_check_policy, anything else (a netlink
+    error, a timeout, an unexpected answer) counted local_check_error."""
 
     def __init__(self, counts):
         self.sock, self.seq, self.counts = None, 0, counts
@@ -428,6 +458,9 @@ class LocalCheck:
                             err = -struct.unpack_from("=i", data, off + 16)[0]
                             if err in NOT_LOCAL_ERRNOS:
                                 return False
+                            if err in POLICY_ERRNOS:
+                                self.counts["local_check_policy"] += 1
+                                return True
                             raise OSError(err, "route lookup")
                         if typ == RTM_NEWROUTE:
                             return data[off + 16 + 7] in LOCAL_TYPES
@@ -1189,6 +1222,11 @@ class Helper:
             return self.reply_fail(c, ST_TIMEOUT, R_NONE, "timeout")
         a = c.cands[c.tried]
         c.tried += 1
+        if self.refusing():                            # W5a + staleness AT THE SYN (Shielding B1, Pentest HB1)
+            return self.reply_fail(c, ST_SCOPE, R_WINDOW, "window_at_syn")
+        r = self.refusal(a, c.port)                    # H1 again AT THE SYN: the local check asked now
+        if r is not None:
+            return self.reply_fail(c, ST_SCOPE, r, "denied_at_syn_" + REASON_NAMES[r])
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
         s.setblocking(False)
         self.counts["connect_attempts"] += 1

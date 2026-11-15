@@ -20,6 +20,9 @@ Topology, all rootless:
      it relays each connection to the helper's 127.0.0.1 port, as the
      operator's ssh -L would.
   T (ip netns T, the competition): echo listeners that count accepts.
+  SYN counters (AF_PACKET) on T's link and on J's lo read a connect AT THE
+  TARGET: an accept count cannot see a SYN that is reset before its
+  handshake completes (Shielding B1, Pentest HB1).
 
 Every arm prints  ARM <group.sub> got="<reading>" want="<reading>" ok|MISMATCH
 Every go-red applies ONE control removal to a scratch copy (under /run/m,
@@ -37,8 +40,11 @@ production knob exists.
 Last line: TCP-HELPER-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
 """
 
+import ast
+import collections
 import hashlib
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -108,7 +114,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "--fwd":
 
 # ─────────────────────────────── setup ────────────────────────────────────
 
-SRC = sys.argv[1]           # sw-socks.py, swwindow.py, swcommon.py, sw-tcp-helper.py
+SRC = sys.argv[1]           # sw-socks.py, swwindow.py, swcommon.py, sw-tcp-helper.py, roe-lint.py
 DEV = sys.argv[2]           # socks-client.py, tcp-helper-smoke.py
 ONLY = set(sys.argv[3].split(",")) if len(sys.argv) > 3 and sys.argv[3] else None
 
@@ -138,6 +144,7 @@ LAP_HOSTS = "127.0.0.1 localhost\n198.51.100.10 split.test\n"
 DNS_A = {"dnsname.test": ["198.51.100.10"],
          "multi.test": ["203.0.113.5", "198.51.100.66", "198.51.100.10"],
          "filtmulti.test": ["198.51.100.99", "198.51.100.97", "198.51.100.96"],
+         "atsyn.test": ["198.51.100.99", "198.51.100.78"],        # filtered, then made local mid-request
          "nodata.test": []}
 DNS_SLOW_S = 1.0
 
@@ -156,7 +163,7 @@ def setup():
         os.makedirs(d, exist_ok=True)
         os.chown(d, uid, uid)
         os.chmod(d, mode)
-    for f in ("sw-socks.py", "swwindow.py", "swcommon.py", "sw-tcp-helper.py"):
+    for f in ("sw-socks.py", "swwindow.py", "swcommon.py", "sw-tcp-helper.py", "roe-lint.py"):
         shutil.copyfile(os.path.join(SRC, f), os.path.join(G, f))
         os.chmod(os.path.join(G, f), 0o644)
     for f in ("socks-client.py", "tcp-helper-smoke.py"):
@@ -306,7 +313,10 @@ class Targets:
 class DNS:
     """The jumpbox's fixture resolver on J's 127.0.0.1:53: A records from
     DNS_A, `rebind.test` alternating an in-scope and an off-limits answer,
-    `slow<n>.test` answered after DNS_SLOW_S, every other name NXDOMAIN.
+    `slow<n>.test` answered after DNS_SLOW_S, every name in `timed` answered
+    at the absolute CLOCK_BOOTTIME instant the arm set (its send instant kept
+    in `sent`: the race arm's answer time is the fixture's, never the
+    helper's), every other name NXDOMAIN.
     It COUNTS queries per name: the resolver count arms read it here."""
 
     def __init__(self):
@@ -316,6 +326,7 @@ class DNS:
             return s
         self.s = in_ns(NS_J, mk)
         self.q, self.lock = {}, threading.Lock()
+        self.timed, self.sent = {}, {}           # name -> (boottime, [A]); name -> boottime sent
         threading.Thread(target=self._serve, daemon=True).start()
 
     def count(self, name):
@@ -346,8 +357,10 @@ class DNS:
         with self.lock:
             self.q[name] = self.q.get(name, 0) + 1
             nth = self.q[name]
-        delay = 0.0
-        if name == "rebind.test":
+        delay, timed = 0.0, self.timed.get(name)
+        if timed is not None:
+            ans = timed[1]
+        elif name == "rebind.test":
             ans = ["198.51.100.10"] if nth % 2 == 1 else ["203.0.113.5"]
         elif re.fullmatch(r"slow\d+\.test", name):
             ans, delay = ["198.51.100.10"], DNS_SLOW_S
@@ -357,14 +370,66 @@ class DNS:
         ans = (ans or []) if qtype == 1 else []
         rr = b"".join(b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 0, 4) + socket.inet_aton(a) for a in ans)
         resp = qid + struct.pack(">HHHHH", 0x8180 | rcode, 1, len(ans), 0, 0) + data[12:qend] + rr
-        if delay:
+        if timed is not None:
+            def send():
+                with self.lock:
+                    self.sent[name] = bt()
+                self.s.sendto(resp, peer)
+            threading.Timer(max(0.0, timed[0] - bt()), send).start()
+        elif delay:
             threading.Timer(delay, lambda: self.s.sendto(resp, peer)).start()
         else:
             self.s.sendto(resp, peer)
 
 
+def bt():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+class Sniffer:
+    """SYN (no ACK) packets seen on one link (AF_PACKET), with the boottime
+    they were seen at: a connect read AT THE TARGET, including one the
+    helper resets before its handshake completes."""
+
+    def __init__(self, ns_path, ifname):
+        def mk():
+            s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+            s.bind((ifname, 0))
+            return s
+        self.s = in_ns(ns_path, mk)
+        self.syns, self.lock = [], threading.Lock()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            try:
+                d = self.s.recv(65536)
+            except OSError:
+                return
+            t = bt()
+            if len(d) < 34 or d[12:14] != b"\x08\x00" or d[23] != 6:
+                continue
+            tcp = 14 + (d[14] & 0x0F) * 4
+            if len(d) < tcp + 14:
+                continue
+            fl = d[tcp + 13]
+            if fl & 0x02 and not fl & 0x10:
+                sp, dp = struct.unpack(">HH", d[tcp:tcp + 4])
+                with self.lock:
+                    self.syns.append((t, socket.inet_ntoa(d[26:30]), sp, socket.inet_ntoa(d[30:34]), dp))
+
+    def n(self, dst, dport=None, after=None):
+        """Distinct connections (src, sport, dst, dport) whose SYN was seen:
+        retransmits, and lo's two copies of one packet, count once."""
+        with self.lock:
+            return len({(src, sp, d, dp) for t, src, sp, d, dp in self.syns
+                        if d == dst and (dport is None or dp == dport) and (after is None or t > after)})
+
+
 TG = Targets()
 DNSQ = DNS()
+SNIFF_T = Sniffer(NS_T, "vt")            # the competition's link: every SYN the helper sends to T
+SNIFF_JLO = Sniffer(NS_J, "lo")          # the jumpbox's lo: a SYN to an address local to the jumpbox
 PROCS = []
 STATE = {"runs": []}
 LOGN = [0]
@@ -780,12 +845,36 @@ def g_names(hp, fp=None):
     out["n4a_no_reresolve"] = ("rep=%s acc10=%d acc203=%d queries=%d" % (
         rep, acc("198.51.100.10", 8080) - a10, acc("203.0.113.5", 8080) - a203,
         DNSQ.count("rebind.test") - q0), "rep=00 acc10=1 acc203=0 queries=1")
+    # H3 numeric names: a BEHAVIOUR PIN, NOT A CONTROL (Shielding N4). On glibc
+    # the helper's numeric path and ordinary getaddrinfo read every numeric
+    # string identically with 0 DNS queries, and both end in H1 on the
+    # IPv4Address that is connected (N4 a), so no mutant bites this reading;
+    # it pins the behaviour only. Fires L-T1 if a jumpbox's libc is not glibc.
     q0 = DNSQ.count("0xc6.51.100.10") + DNSQ.count("0x7f.1")
     r1 = dq(frame(3, "0xc6.51.100.10", 8080))
     r2 = dq(frame(3, "0x7f.1", 8080))
-    out["h3_numeric"] = ("in_scope=%s floor=%s dns=%d" % (r1, r2, DNSQ.count("0xc6.51.100.10")
-                                                          + DNSQ.count("0x7f.1") - q0),
-                         "in_scope=0/0 floor=4/2 dns=0")
+    out["h3_numeric_pin"] = ("in_scope=%s floor=%s dns=%d" % (r1, r2, DNSQ.count("0xc6.51.100.10")
+                                                              + DNSQ.count("0x7f.1") - q0),
+                             "in_scope=0/0 floor=4/2 dns=0")
+    # The part of the numeric path that IS a control: it spends no resolver
+    # token, so a burst of more than DNS_BURST numeric names never draws
+    # busy/rate (port 9: no listener, a target RST, status 1).
+    n = 64
+    socks = []
+    for _ in range(n):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(8.0)
+        s.connect(SOCK)
+        socks.append(s)
+    for s in socks:
+        s.sendall(frame(3, "0xc6.51.100.10", 9))
+    reps = collections.Counter()
+    for s in socks:
+        b = SC.recv_exact(s, 14, 8.0)
+        reps["%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR1" else "none"] += 1
+        s.close()
+    out["h3_numeric_burst"] = ("n=%d refused=%d busy_rate=%d other=%d" % (
+        n, reps["1/0"], reps["5/6"], n - reps["1/0"] - reps["5/6"]), "n=64 refused=64 busy_rate=0 other=0")
     return out
 
 
@@ -809,11 +898,24 @@ def g_w5a(hp, fp=None):
     h = Helper(hp)
     h.scope()
     h.window(state="CLOSED")
-    q0, a0 = DNSQ.count("dnsname.test"), TG.a("T", "198.51.100.10", 8080)
+    # T8 under a pushed CLOSED window, read at the resolver AND at the target.
+    # The name case reads syn=0 even with every window check before the SYN
+    # removed: the SAME loop pass's housekeeping (Tier B close_all) answers the
+    # pending resolution before its answer comes back. That is the loop order,
+    # not the tick. So the connect reading is the atype-1 request below,
+    # counted in SYNs at the target (Shielding N1, Pentest N1).
+    q0, a0, m = DNSQ.count("dnsname.test"), TG.a("T", "198.51.100.10", 8080), bt()
     r = dq(frame(3, "dnsname.test", 8080))
     time.sleep(0.4)
-    out["t8"] = ("%s resolves=%d acc=%d" % (r, DNSQ.count("dnsname.test") - q0,
-                                            TG.a("T", "198.51.100.10", 8080) - a0), "4/1 resolves=0 acc=0")
+    out["t8"] = ("%s resolves=%d syn=%d acc=%d" % (r, DNSQ.count("dnsname.test") - q0,
+                                                   SNIFF_T.n("198.51.100.10", 8080, after=m),
+                                                   TG.a("T", "198.51.100.10", 8080) - a0),
+                 "4/1 resolves=0 syn=0 acc=0")
+    a0, m = TG.a("T", "198.51.100.10", 8080), bt()
+    r = dq(frame(1, "198.51.100.10", 8080))
+    time.sleep(0.4)
+    out["t8_addr"] = ("%s syn=%d acc=%d" % (r, SNIFF_T.n("198.51.100.10", 8080, after=m),
+                                            TG.a("T", "198.51.100.10", 8080) - a0), "4/1 syn=0 acc=0")
     stop_all()
     for state, sub in (("WEIRD", "b5_unknown"), ("MISSING", "b5_missing"), (None, "malformed")):
         h = Helper(hp)
@@ -903,6 +1005,82 @@ def g_tierb(hp, fp=None):
         ("none" if t is None else "%.1f" % el), h.hello.get("tier_b"),
         "yes" if h.hello.get("build") == sha(hp) else "no"), "open=0/0 eof=ontime tier_b=tick build_ok=yes")
     return out
+
+
+RACE_N, RACE_TRIALS = 7, 3
+
+
+def g_race(hp, fp=None):
+    """Shielding B1 = Pentest HB1, the deadline race, TICK-ONLY (ctypes
+    blocked, as tierb.no_ctypes_tick). RACE_N names are admitted 1 s before
+    the window deadline D, and the fixture sends their answers just AFTER D
+    (D+15 ms to D+135 ms, the send instant kept by the fixture). The loop
+    handles resolver results before its housekeeping, so without the window
+    check at the SYN the first late answer reaches connect_ex before Tier B
+    runs. Read at the target: SYNs on T's link to the addresses whose answer
+    was sent after D; want 0.
+    A control name answered 80 ms BEFORE D must still connect (capability
+    kept, and the counter is seen to see a SYN). Its wake also sets the tick
+    phase: the next idle housekeeping falls about 170 ms after D, after every
+    late answer, so the reading does not depend on where the tick happens to
+    fall. A timerfd-mode variant under relay load is NOT armed: its go-red
+    reads SYNs after D only some of the time (Pentest race_load: 1, 2, 0, 3,
+    1), so it cannot be made deterministic."""
+    names = ["race%d.test" % k for k in range(RACE_N)]
+    addrs = {n: "198.51.100.%d" % (150 + k) for k, n in enumerate(names)}
+    post_ans = syn = ctl_syn = at_syn = 0
+    ctl_reps, post_reps, tiers = collections.Counter(), collections.Counter(), set()
+    for trial in range(RACE_TRIALS):
+        h = Helper(hp, no_ctypes=True)
+        tiers.add(str(h.hello.get("tier_b")))
+        h.scope()
+        h.window(rem=2.0, eid="r%d" % trial)
+        w = h.ping().get("window", {})
+        D = bt() + min(w["boot_left"], w["wall_left"])
+        with DNSQ.lock:
+            DNSQ.timed.clear()
+            DNSQ.sent.clear()
+            DNSQ.timed["racectl.test"] = (D - 0.080, ["198.51.100.10"])
+            for k, n in enumerate(names):
+                DNSQ.timed[n] = (D + 0.015 + 0.020 * k, [addrs[n]])
+        mark = bt()
+        while bt() < D - 1.0:
+            time.sleep(0.005)
+        socks = []
+        for i, n in enumerate(["racectl.test"] + names):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(3.0)
+            s.connect(SOCK)
+            s.sendall(frame(3, n, 8080, seq=100 + i))
+            socks.append((n, s))
+        while bt() < D + 0.6:
+            time.sleep(0.01)
+        for n, s in socks:
+            b = SC.recv_exact(s, 14, 1.5)
+            rep = "%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR1" else "none"
+            (ctl_reps if n == "racectl.test" else post_reps)[rep] += 1
+            s.close()
+        with DNSQ.lock:
+            sent = dict(DNSQ.sent)
+        for n in names:
+            if sent.get(n, 0) > D:
+                post_ans += 1
+                syn += SNIFF_T.n(addrs[n], 8080, after=mark)
+        if sent.get("racectl.test", D) < D:
+            ctl_syn += SNIFF_T.n("198.51.100.10", 8080, after=mark)
+        at_syn += 1 if h.counts().get("refused_window_at_syn", 0) >= 1 else 0
+        stop_all()
+    with DNSQ.lock:
+        DNSQ.timed.clear()
+
+    def show(cn):
+        return ",".join("%sx%d" % kv for kv in sorted(cn.items()))
+    n = RACE_TRIALS
+    return {"deadline_tick": (
+        "trials=%d tier_b=%s post_answers=%d syn_after_D=%d ctl_syn=%d ctl=%s post=%s at_syn=%d/%d" % (
+            n, "+".join(sorted(tiers)), post_ans, syn, ctl_syn, show(ctl_reps), show(post_reps), at_syn, n),
+        "trials=%d tier_b=tick post_answers=%d syn_after_D=0 ctl_syn=%d ctl=0/0x%d post=4/1x%d at_syn=%d/%d" % (
+            n, RACE_N * n, n, n, RACE_N * n, n, n))}
 
 
 def g_g1stale(hp, fp=None):
@@ -1164,6 +1342,45 @@ def g_local(hp, fp=None):
     a0 = TG.a("J", "127.0.0.2", 8080)
     r = dq(frame(1, "127.0.0.2", 8080))
     out["precedence_floor_local"] = ("%s acc=%d" % (r, TG.a("J", "127.0.0.2", 8080) - a0), "4/2 acc=0")
+    # Routing POLICY (blackhole EINVAL, prohibit EACCES) still fails closed
+    # (local), counted local_check_policy, apart from local_check_error.
+    sh("ip", "-n", "J", "route", "add", "blackhole", "198.51.100.180/32")
+    sh("ip", "-n", "J", "route", "add", "prohibit", "198.51.100.181/32")
+    try:
+        c0 = h.counts()
+        rb = dq(frame(1, "198.51.100.180", 8080))
+        rp = dq(frame(1, "198.51.100.181", 8080))
+        c1 = h.counts()
+    finally:
+        sh("ip", "-n", "J", "route", "del", "blackhole", "198.51.100.180/32")
+        sh("ip", "-n", "J", "route", "del", "prohibit", "198.51.100.181/32")
+    out["policy_routes"] = ("blackhole=%s prohibit=%s policy=%d error=%d" % (
+        rb, rp, c1.get("local_check_policy", 0) - c0.get("local_check_policy", 0),
+        c1.get("local_check_error", 0) - c0.get("local_check_error", 0)),
+        "blackhole=4/4 prohibit=4/4 policy=2 error=0")
+    # Shielding B1 / Pentest HB1, local half: H1 is taken again AT THE SYN.
+    # atsyn.test is [filtered, .78]; .78 is admitted at check time, then made
+    # local to the jumpbox (with a listener) during the first candidate's
+    # 1.5 s attempt. Read at J's lo: a SYN to .78 means the stale verdict won.
+    m, aj = bt(), TG.a("J", "198.51.100.78", 8080)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(8.0)
+    s.connect(SOCK)
+    s.sendall(frame(3, "atsyn.test", 8080))
+    time.sleep(0.4)
+    sh("ip", "-n", "J", "addr", "add", "198.51.100.78/32", "dev", "lo")
+    try:
+        TG.listen("J", ("198.51.100.78", 8080))
+        b = SC.recv_exact(s, 14, 8.0)
+        time.sleep(0.2)
+        rep = "%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR1" else "none"
+        out["at_syn"] = ("%s syn_local=%d accJ=%d" % (rep, SNIFF_JLO.n("198.51.100.78", 8080, after=m),
+                                                     TG.a("J", "198.51.100.78", 8080) - aj),
+                         "4/4 syn_local=0 accJ=0")
+    finally:
+        s.close()
+        TG.unlisten("J", ("198.51.100.78", 8080))
+        sh("ip", "-n", "J", "addr", "del", "198.51.100.78/32", "dev", "lo")
     return out
 
 
@@ -1423,18 +1640,47 @@ def t21(HM):
         ncases, checks, mism, later, len(bounds))
 
 
-def h1_diff(HM):
-    """H1: the helper's admitted(a, p) and its SCOPE parser against
-    sw-socks.py's, on every edge of a set of scopes (and the floor)."""
+def load_front():
     spec = importlib.util.spec_from_file_location("front_mod", CLEAN_FRONT)
     FM = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(FM)
-    import ipaddress
+    return FM
+
+
+def floors(HM):
+    """Shielding N3: the three floors. The helper's FLOOR must EQUAL the
+    front's (sw-socks.py), and every net of roe-lint.py's ABSOLUTE_FLOOR (the
+    generator's floor) must be a subnet of the helper's. roe-lint.py is read
+    as source (ast), never imported or run."""
+    FM = load_front()
+    with open(os.path.join(G, "roe-lint.py")) as f:
+        tree = ast.parse(f.read())
+    nets = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "ABSOLUTE_FLOOR"
+                                                for t in node.targets):
+            for call in ast.walk(node.value):
+                if (isinstance(call, ast.Call) and getattr(call.func, "attr", getattr(call.func, "id", None))
+                        == "ip_network"):
+                    nets.append(ipaddress.IPv4Network(call.args[0].value))
+    covered = sum(1 for n in nets if any(n.subnet_of(h) for h in HM.FLOOR))
+    eq = sorted(HM.FLOOR) == sorted(FM.FLOOR)
+    return "helper_eq_front=%s absolute_covered=%d/%d" % ("yes" if eq else "no", covered, len(nets))
+
+
+def h1_diff(HM):
+    """H1: the helper's admitted(a, p) and its SCOPE parser against
+    sw-socks.py's, on every edge of a set of scopes (and of BOTH floors). The
+    last scope allows everything and denies nothing, so a net missing from
+    either floor shows as a mismatch (Shielding N3: with 224.0.0.0/3 denied
+    in every allow-all scope, 224/4 and 240/4 removed read mismatch=0)."""
+    FM = load_front()
     scopes = [DEFAULT_SCOPE,
               {"allow": ["10.0.0.0/8", "169.254.0.0/16", "127.0.0.0/8"], "deny": ["10.1.0.0/16", "10.1.2.3/32"],
                "infra_tcp": ["10.1.2.3:443", "8.8.8.8:53", "127.0.0.1:22", "169.254.169.254:80"]},
               {"allow": [], "deny": [], "infra_tcp": ["203.0.113.9:1", "203.0.113.9:65535"]},
-              {"allow": ["0.0.0.0/0"], "deny": ["224.0.0.0/3", "192.168.0.0/16"], "infra_tcp": ["192.168.1.1:22"]}]
+              {"allow": ["0.0.0.0/0"], "deny": ["224.0.0.0/3", "192.168.0.0/16"], "infra_tcp": ["192.168.1.1:22"]},
+              {"allow": ["0.0.0.0/0"], "deny": [], "infra_tcp": []}]
     ports = (1, 22, 53, 80, 443, 7000, 65535)
     pairs = mism = 0
     for sc in scopes:
@@ -1442,7 +1688,7 @@ def h1_diff(HM):
         fs = FM.parse_scope(json.dumps(d).encode())
         hs = HM.parse_scope(dict(d, type="SCOPE"))
         addrs = set()
-        for x in sc["allow"] + sc["deny"] + [n.with_prefixlen for n in FM.FLOOR]:
+        for x in sc["allow"] + sc["deny"] + [n.with_prefixlen for n in tuple(FM.FLOOR) + tuple(HM.FLOOR)]:
             n = ipaddress.IPv4Network(x)
             for a in (int(n.network_address), int(n.broadcast_address)):
                 for k in (-1, 0, 1):
@@ -1482,29 +1728,42 @@ def h1_diff(HM):
 
 def g_diff(hp, fp=None):
     HM = load_helper(hp)
-    return {"t21": (t21(HM), None), "h1": (h1_diff(HM), None)}
+    return {"t21": (t21(HM), None), "h1": (h1_diff(HM), None), "floors": (floors(HM), None)}
 
 
-GROUPS = {"sb3": g_sb3, "names": g_names, "w5a": g_w5a, "tierb": g_tierb, "g1stale": g_g1stale,
+GROUPS = {"sb3": g_sb3, "names": g_names, "w5a": g_w5a, "tierb": g_tierb, "race": g_race, "g1stale": g_g1stale,
           "g1exit": g_g1exit, "g1end": g_g1end, "g1eof": g_g1eof, "consts": g_consts, "frames": g_frames,
           "ctrl": g_ctrl, "local": g_local, "recheck": g_recheck, "caps": g_caps, "timing": g_timing,
           "diff": g_diff}
 
 # the in-process differentials' wants are computed, not fixed: mismatch=0 and helper_later=0
 DIFF_WANT = {"t21": re.compile(r"cases=\d+ checks=\d+ mismatch=0 helper_later=0 boundaries=\d+$"),
-             "h1": re.compile(r"pairs=\d+ mismatch=0 parse_rows=\d+ parse_mismatch=0$")}
+             "h1": re.compile(r"pairs=\d+ mismatch=0 parse_rows=\d+ parse_mismatch=0$"),
+             "floors": re.compile(r"helper_eq_front=yes absolute_covered=([1-9]\d*)/\1$")}
+
+# the helper's two checks at the SYN (next_attempt), and admit()'s window check
+ADMIT_WINDOW = ("        if self.refusing():                                   # W5a + staleness, BEFORE any resolution\n"
+                "            return self.reply_fail(c, ST_SCOPE, R_WINDOW, \"window\")\n")
+SYN_WINDOW = ("        if self.refusing():                            # W5a + staleness AT THE SYN (Shielding B1, Pentest HB1)\n"
+              "            return self.reply_fail(c, ST_SCOPE, R_WINDOW, \"window_at_syn\")\n")
+SYN_H1 = ("        r = self.refusal(a, c.port)                    # H1 again AT THE SYN: the local check asked now\n"
+          "        if r is not None:\n"
+          "            return self.reply_fail(c, ST_SCOPE, r, \"denied_at_syn_\" + REASON_NAMES[r])\n")
+KEEP_ALL = ("            if r is None:\n                kept.append(a)", "            if True:\n                kept.append(a)", 1)
 
 # (mutant, group.sub[,group.sub] that must flip, target file, [(old, new, count)])
 H = "helper"
 MUTANTS = [
-    ("check_after_connect", "sb3.floor_name,sb3.deny_name", H,
-     [("            if r is None:\n                kept.append(a)", "            if True:\n                kept.append(a)", 1)]),
+    # "check after connect": BOTH pre-connect H1 checks removed (check_candidates' and the one at
+    # the SYN), leaving only connected()'s step-8 re-check
+    ("check_after_connect", "sb3.floor_name,sb3.deny_name", H, [KEEP_ALL, (SYN_H1, "", 1)]),
     ("no_floor", "sb3.floor_name", H,
      [("        if in_floor(a):\n            return R_SCOPE\n", "        if False:\n            return R_SCOPE\n", 1),
       ("        if any(a in n for n in FLOOR) or any(a in n for n in self.deny):",
        "        if any(a in n for n in self.deny):", 1)]),
-    ("check_after_connect_names", "names.t4,names.t4b,names.t5", H,
-     [("            if r is None:\n                kept.append(a)", "            if True:\n                kept.append(a)", 1)]),
+    ("check_after_connect_names", "names.t4,names.t4b,names.t5", H, [KEEP_ALL, (SYN_H1, "", 1)]),
+    ("numeric_path_removed", "names.h3_numeric_burst", H,
+     [("    a = numeric_v4(s)\n    if a is not None:\n        return (\"v4\", a)\n", "", 1)]),
     ("reresolve", "names.n4a_no_reresolve", H,
      [("        err = s.connect_ex((str(a), c.port))", "        err = s.connect_ex((c.name or str(a), c.port))", 1)]),
     ("front_resolves", "names.t4b", "front",
@@ -1514,14 +1773,14 @@ MUTANTS = [
        "            if not self.admits(c.addr, c.port):\n                return self.fail(c, 0x02, \"scope\")\n"
        "        self.connect_fwd(c)", 1)]),
     ("expired_after_resolve", "w5a.t8", H,
-     [("        if self.refusing():                                   # W5a + staleness, BEFORE any resolution\n"
-       "            return self.reply_fail(c, ST_SCOPE, R_WINDOW, \"window\")\n", "", 1),
+     [(ADMIT_WINDOW, "", 1),
       ('        """H1 on EVERY candidate BEFORE any connect; only admitted ones kept."""\n',
        '        """H1 on EVERY candidate BEFORE any connect; only admitted ones kept."""\n'
        "        if self.refusing():\n            return self.reply_fail(c, ST_SCOPE, R_WINDOW, \"window\")\n", 1)]),
-    ("expired_deleted", "w5a.t8", H,
-     [("        if self.refusing():                                   # W5a + staleness, BEFORE any resolution\n"
-       "            return self.reply_fail(c, ST_SCOPE, R_WINDOW, \"window\")\n", "", 1)]),
+    # every window check before the SYN deleted (admit()'s and next_attempt()'s): judged at the
+    # resolver (name) AND in SYNs at the target (atype 1). admit()'s alone deleted no longer reaches
+    # a SYN (the check at the SYN holds it); expired_after_resolve pins admit()'s own place.
+    ("expired_deleted", "w5a.t8,w5a.t8_addr", H, [(ADMIT_WINDOW, "", 1), (SYN_WINDOW, "", 1)]),
     ("no_window_yet", "w5a.none_yet", H,
      [("        self.known = False           # a usable WINDOW frame is in force",
        "        self.known = True", 1)]),
@@ -1541,6 +1800,7 @@ MUTANTS = [
     ("no_tier_b_close", "tierb.t9", H,
      [("        still waiting is answered scope_denied/window.\"\"\"\n",
        "        still waiting is answered scope_denied/window.\"\"\"\n        return\n", 1)]),
+    ("no_window_at_syn", "race.deadline_tick", H, [(SYN_WINDOW, "", 1)]),
     ("no_timers", "tierb.t9", H,
      [("        if ctypes is None:\n            return\n        made = {}",
        "        if True:\n            return\n        made = {}", 1)]),
@@ -1597,6 +1857,11 @@ MUTANTS = [
        "        return _memo[a]\n\n    def _is_local(self, a):\n        self.counts[\"local_checks\"] += 1\n", 1)]),
     ("no_local", "local.preexisting", H,
      [("        if self.local.is_local(a):\n            return R_LOCAL", "        if False:\n            return R_LOCAL", 1)]),
+    ("policy_route_open", "local.policy_routes", H,
+     [("                                self.counts[\"local_check_policy\"] += 1\n"
+       "                                return True", "                                self.counts[\"local_check_policy\"] += 1\n"
+       "                                return False", 1)]),
+    ("no_refusal_at_syn", "local.at_syn", H, [(SYN_H1, "", 1)]),
     ("no_recheck", "recheck.narrowed", H,
      [("        under H1 again; each failing one closes, reason scope_changed.\"\"\"\n",
        "        under H1 again; each failing one closes, reason scope_changed.\"\"\"\n        return\n", 1)]),
@@ -1623,6 +1888,8 @@ MUTANTS = [
     ("helper_no_deny", "diff.h1", H,
      [("        if any(a in n for n in FLOOR) or any(a in n for n in self.deny):",
        "        if any(a in n for n in FLOOR):", 1)]),
+    ("floor_no_mcast_reserved", "diff.h1,diff.floors", H,
+     [('"169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"))', '"169.254.0.0/16"))', 1)]),
 ]
 
 

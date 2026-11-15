@@ -20,9 +20,12 @@
 # prints GORED ... clean="..." mutant="..." bites|DOES-NOT-BITE.
 # The pid namespace dies with the driver, so nothing it started can outlive it.
 #
-# Usage: tcp-helper-smoke.sh [group,...]   (sb3 names w5a tierb g1stale g1exit
-#        g1end g1eof consts frames ctrl local recheck caps timing diff;
-#        default all)
+# Connects are read at the target too: an AF_PACKET SYN counter on T's link
+# (and on J's lo), so a SYN that is reset before its handshake still counts.
+#
+# Usage: tcp-helper-smoke.sh [group,...]   (sb3 names w5a tierb race g1stale
+#        g1exit g1end g1eof consts frames ctrl local recheck caps timing
+#        diff; default all)
 # Last line: TCP-HELPER-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -30,6 +33,7 @@ G=$(cd "$HERE/.." && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 mkdir "$W/src" "$W/dev"
 cp "$G/sw-socks.py" "$G/swwindow.py" "$G/swcommon.py" "$G/sw-tcp-helper.py" "$W/src/"
+cp "$G/../roe-lint.py" "$W/src/"          # read only for its ABSOLUTE_FLOOR (diff.floors), never run
 cp "$HERE/socks-client.py" "$HERE/tcp-helper-smoke.py" "$W/dev/"
 U=$(id -un)
 SU=$(awk -F: -v u="$U" '$1==u{print $2; exit}' /etc/subuid)
