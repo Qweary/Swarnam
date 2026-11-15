@@ -184,7 +184,7 @@ def setup():
         os.makedirs(d, exist_ok=True)
         os.chown(d, uid, uid)
         os.chmod(d, mode)
-    for f in ("sw-socks.py", "swwindow.py", "swcommon.py", "sw-tcp-helper.py", "roe-lint.py"):
+    for f in ("sw-socks.py", "swwindow.py", "swcommon.py", "sw-tcp-helper.py", "roe-lint.py", "sw-tunnel"):
         shutil.copyfile(os.path.join(SRC, f), os.path.join(G, f))
         os.chmod(os.path.join(G, f), 0o644)
     for f in ("socks-client.py", "tcp-helper-smoke.py"):
@@ -236,6 +236,17 @@ def sha(p):
 
 CLEAN = os.path.join(G, "sw-tcp-helper.py")
 CLEAN_FRONT = os.path.join(G, "sw-socks.py")
+CLEAN_TUNNEL = os.path.join(G, "sw-tunnel")
+
+
+def load_tunnel(path):
+    """sw-tunnel as a module (no .py suffix): only its window_frame is used,
+    THE mapping it sends the helper (diff.t21 pins it)."""
+    from importlib.machinery import SourceFileLoader
+    name = "tun_%s" % hashlib.sha256(path.encode()).hexdigest()[:10]
+    mod = SourceFileLoader(name, path).load_module()
+    STATE["runs"].append(("tunnel", path, mod.BUILD))
+    return mod
 
 
 def in_ns(path, fn):
@@ -2426,12 +2437,12 @@ def load_helper(path):
     return mod
 
 
-def t21(HM):
+def t21(HM, TN):
     """The helper's Window against swwindow.evaluate on a case table minted
     by swwindow itself (Shielding Q2), equality boundaries included.
     Laptop side: the token is minted by W.mint, evaluated by W.evaluate
     (persist=False) with its own clock sources set, and mapped to the WINDOW
-    frame sw-tunnel sends (the helper docstring's mapping). Helper side: one
+    frame by sw-tunnel's OWN window_frame (TN), the frame it sends. Helper side: one
     Window gets that frame at receipt and is evaluated as both clocks advance
     by the same delta. Variants: lockstep (must equal swwindow at every
     instant), jb_back (the jumpbox clock set back after receipt: must still
@@ -2467,19 +2478,7 @@ def t21(HM):
         return W.evaluate(tok, run, now=t, persist=False)
 
     def frame_of(tok, ev, bn, bid):
-        if tok is None:
-            return {"type": "WINDOW", "state": "MISSING"}
-        if ev["state"] == "ABSENT":
-            return {"type": "WINDOW", "state": "ABSENT", "extend_id": tok["window_id"]}
-        if tok.get("end_wall") is None:
-            return {"type": "WINDOW", "state": "CLOSED"}
-        if tok["state"] == "CLOSED":
-            return {"type": "WINDOW", "state": "CLOSED"}
-        end = ev["end_wall"]
-        wh = end - ev["remaining_s"]
-        boot_left = (tok["end_boot_ns"] - bn) / 1e9 if bid == tok["boot_id"] else 0.0
-        return {"type": "WINDOW", "state": tok["state"], "end_wall": end, "laptop_wall_high": wh,
-                "remaining_s": min(end - wh, boot_left), "extend_id": tok["window_id"]}
+        return TN.window_frame(tok, ev, bn, bid)
 
     try:
         cases = []
@@ -2646,7 +2645,8 @@ def h1_diff(HM):
 
 def g_diff(hp, fp=None):
     HM = load_helper(hp)
-    return {"t21": (t21(HM), None), "h1": (h1_diff(HM), None), "floors": (floors(HM), None)}
+    TN = load_tunnel(STATE.get("tunnel_under_test") or CLEAN_TUNNEL)
+    return {"t21": (t21(HM, TN), None), "h1": (h1_diff(HM), None), "floors": (floors(HM), None)}
 
 
 def linear_admits(HM, sc, a, port):
@@ -3063,13 +3063,17 @@ MUTANTS = [
     ("front_no_reply_mac", "imperson.impersonate", "front",
      [("        if not hmac.compare_digest(r[14:R_LEN], mac16(c.cred[\"key\"], L_REP, c.chal, c.fnonce, r[:14])):",
        "        if False:", 1)]),
+    # sw-tunnel's WINDOW mapping: boot_left taken on ANY boot (a token that outlived its boot reads open)
+    ("tunnel_boot_left_any_boot", "diff.t21", "tunnel",
+     [('    boot_left = (tok["end_boot_ns"] - bn) / 1e9 if bid == tok["boot_id"] else 0.0\n',
+       '    boot_left = (tok["end_boot_ns"] - bn) / 1e9\n', 1)]),
     ("floor_no_mcast_reserved", "diff.h1,diff.floors", H,
      [('"169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"))', '"169.254.0.0/16"))', 1)]),
 ]
 
 
 def build_mutant(name, target, edits):
-    src = CLEAN if target == H else CLEAN_FRONT
+    src = CLEAN if target == H else (CLEAN_TUNNEL if target == "tunnel" else CLEAN_FRONT)
     with open(src) as f:
         s = f.read()
     for old, new, n in edits:
@@ -3127,15 +3131,17 @@ def main():
             print("GORED %s arm=%s landed=NO reason=%s DOES-NOT-BITE" % (name, arm, why))
             continue
         STATE["runs"] = []
+        STATE["tunnel_under_test"] = p if target == "tunnel" else None
         try:
             res = GROUPS[g](p, None) if target == H else GROUPS[g](CLEAN, p)
         except Exception as e:
             res = {s: ("error:%s:%s" % (type(e).__name__, str(e)[:100]), "") for s in subs}
         finally:
             stop_all()
-        kind = "helper" if target == H else "front"
+        kind = "helper" if target == H else ("tunnel" if target == "tunnel" else "front")
         mine = [(path, b) for k, path, b in STATE["runs"] if k == kind]
-        clean_sha = sha(CLEAN if target == H else CLEAN_FRONT)
+        clean_sha = sha(CLEAN if target == H else (CLEAN_TUNNEL if target == "tunnel" else CLEAN_FRONT))
+        STATE["tunnel_under_test"] = None
         landed = (bool(mine) and all(b is not None and b == sha(path) for path, b in mine)
                   and all(path.startswith(os.path.join(M, name) + "/") for path, _b in mine)
                   and all(b != clean_sha for _p, b in mine))

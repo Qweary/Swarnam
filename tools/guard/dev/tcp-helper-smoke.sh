@@ -44,7 +44,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 G=$(cd "$HERE/.." && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 mkdir "$W/src" "$W/dev"
-cp "$G/sw-socks.py" "$G/swwindow.py" "$G/swcommon.py" "$G/sw-tcp-helper.py" "$W/src/"
+cp "$G/sw-socks.py" "$G/swwindow.py" "$G/swcommon.py" "$G/sw-tcp-helper.py" "$G/sw-tunnel" "$W/src/"
 cp "$G/../roe-lint.py" "$W/src/"          # read only for its ABSOLUTE_FLOOR (diff.floors), never run
 cp "$HERE/socks-client.py" "$HERE/tcp-helper-smoke.py" "$W/dev/"
 U=$(id -un)
