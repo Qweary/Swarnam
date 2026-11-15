@@ -90,6 +90,7 @@ dev/abi-probe.py; carried to the operator beside N17, filter NOT grown).
 import argparse
 import ctypes
 import errno
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -1310,6 +1311,18 @@ def load_state(run):
         return {}
 
 
+def lock_state(run):
+    """s4e8 W1 second fix (Pentest R5 gap 2): an exclusive flock on
+    <run>/state.json.lock, held until the process exits (die() included), so
+    two read-modify-write commands (dns-up, dns-zone-add) never interleave: a
+    concurrent zone add can no longer overwrite the `none` a TCP-ONLY dns-up
+    records, nor lose a zone. Returns the open lock fd; the caller keeps it."""
+    os.makedirs(run, mode=0o755, exist_ok=True)
+    fd = os.open(state_path(run) + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
 def save_state(run, st):
     os.makedirs(run, mode=0o755, exist_ok=True)
     tmp = state_path(run) + ".tmp"
@@ -2178,6 +2191,7 @@ def _start_unbound(run, kind, conf_text, zones, egress=(), cgroup_root=None, acc
 
 
 def cmd_dns_up(a):
+    _lock = lock_state(a.run)    # noqa: F841 -- held to process exit (R5 gap 2)
     st = load_state(a.run)
     links = st.get("links", {})
     upstreams = [_ip(u) for u in a.upstream]
@@ -2194,6 +2208,9 @@ def cmd_dns_up(a):
     # no competition zone, operator ruling D4-B). Recorded in the state, where
     # dns-zone-add reads it and refuses; a dns-up that names both is refused
     # here, before anything is started.
+    # s4e8 W1 second fix (Pentest R5 gap 1): none is also the DEFAULT, so a
+    # dns-up run by hand without the flag cannot forward a competition zone;
+    # the generator passes `declared` in L3 and DIRECT.
     if a.exec_comp_zones == "none" and zones:
         die("dns_zone_with_exec_comp_zones_none")
     agent_refuse = []
@@ -2262,12 +2279,17 @@ def cmd_dns_up(a):
 
 def cmd_dns_zone_add(a):
     """FI-6: add a zone and reload the exec instance only; no apply, no conntrack."""
+    _lock = lock_state(a.run)    # noqa: F841 -- held to process exit (R5 gap 2)
     st = load_state(a.run)
     # s4e8 W1 fix (Pentest W1-3): refused, before any write, when dns-up was
     # told exec forwards no competition zone (TCP-ONLY): a zone added here
-    # would refill exec's competition-resolver set the mode keeps empty
-    if (st.get("dns") or {}).get("exec_comp_zones") == "none":
-        die("dns_zone_add_refused_exec_comp_zones_none")
+    # would refill exec's competition-resolver set the mode keeps empty.
+    # s4e8 W1 second fix (Pentest R5): fail closed, so a state that records
+    # no `declared` (one written before s4e8, or none at all) is refused too;
+    # re-apply is the upgrade path.
+    ecz = (st.get("dns") or {}).get("exec_comp_zones")
+    if ecz != "declared":
+        die("dns_zone_add_refused_exec_comp_zones_%s" % ("none" if ecz == "none" else "unrecorded"))
     if not ZONE_RE.match(a.zone):
         die("dns_bad_zone")
     zones = st.get("dns", {}).get("zones", {})
@@ -2704,9 +2726,10 @@ def main():
                    help="the interface the upstreams route via (generator-derived); the fence pins its "
                         "accepts to it, and dns-up refuses without it")
     s.add_argument("--zone", action="append", default=[], help="ZONE=ADDR[,ADDR]")
-    s.add_argument("--exec-comp-zones", choices=("declared", "none"), default="declared",
-                   help="none (TCP-ONLY, generator-derived): exec forwards no competition zone; "
-                        "a --zone here and any later dns-zone-add are refused")
+    s.add_argument("--exec-comp-zones", choices=("declared", "none"), default="none",
+                   help="generator-derived: declared (L3, DIRECT) or none (TCP-ONLY, and the default: "
+                        "fail closed). With none, exec forwards no competition zone; a --zone here and "
+                        "any later dns-zone-add are refused")
     s.add_argument("--agent-refuse", action="append", default=[],
                    help="zone the agent instance answers REFUSED locally (generator-derived)")
     s.add_argument("--cgroup", help="cgroup dir to hold one child cgroup per instance")
