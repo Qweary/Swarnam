@@ -19,8 +19,11 @@
 # GORED ... clean="..." mutant="..." bites|DOES-NOT-BITE.
 # The pid namespace dies with the driver, so nothing it started can outlive it.
 #
-# Usage: tunnel-smoke.sh [group,...]   (consts refuse bootstrap up b5 forward
-#        drop pdeath closed stop hostile; default all)
+# Usage: tunnel-smoke.sh [group,...]   (consts status contract refuse bootstrap
+#        up b5 forward drop pdeath closed closebound wedge mode stop hostile own
+#        lcheck rc dumpable; default all)
+# sw-tunnel's root-owned inputs sit under its code constant PREFIX; the driver
+# patches that one line in ITS copy (there is no option for it, FL-8).
 # Last line: TUNNEL-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
