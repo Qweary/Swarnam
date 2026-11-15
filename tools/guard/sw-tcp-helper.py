@@ -1,0 +1,1507 @@
+#!/usr/bin/env python3
+"""
+sw-tcp-helper.py -- the jumpbox end of the TCP-ONLY front (s4e7 A2a; plan
+S4E7-A2-PLAN-SE.md section 1 "Jumpbox helper" and section 2 "Helper, per
+frame", as amended by the Shielding and Penetration Tester gates and by the
+operator's ruling G1).
+
+THE CONTRACT IS sw-socks.py's MODULE DOCSTRING: the SWT1/SWR1 frames, the
+reason PAIRING rule and the normative HELPER OBLIGATIONS H1-H9. That text is
+authoritative. This docstring says how this file meets it, and it specifies
+the control channel, which is this file's own.
+
+STANDALONE in this build: it is wired into nothing (no sw-tunnel, bootstrap,
+unit, apply, generator, verify or watchdog). The TCP-ONLY refusal in
+sw-guard, sw-guard-gen.py and sw-preflight stands.
+
+Runs as the operator's own account on the jumpbox, in the foreground of the
+operator's ssh session. Python >= 3.7 standard library, ONE file, no Swarnam
+imports. It writes nothing to disk, never forks, never daemonizes and never
+starts a process. Stdin EOF, SIGHUP, SIGTERM or SIGINT closes everything and
+exits at once.
+
+Usage: sw-tcp-helper.py [--listen tcp:127.0.0.1:<port>]
+  The data listener. Default tcp:127.0.0.1:0, an ephemeral loopback port that
+  HELLO reports (the operator's ssh forward is added to it). Only 127.0.0.1 is
+  accepted. Nothing else is configurable: there is NO knob, environment
+  variable or config key, and none changes Tier B, staleness, the floor, the
+  caps or the time budgets (Shielding B7 applied to the helper). A test that
+  needs other values mutates its own scratch copy of this file.
+
+══════════════════════════ CONTROL CHANNEL ══════════════════════════════════
+stdin carries laptop -> helper frames, stdout helper -> laptop frames, one
+JSON object per line (ASCII, "\\n"-terminated). A line longer than CTRL_MAX
+is discarded whole and the scope is DROPPED (only a SCOPE can be that long;
+fail closed). A line that is not a JSON object with a known string `type` is
+a CORRUPT CHANNEL: the scope is dropped, the window is read as unknown
+(expired), every relay closes and every waiting request is refused, until
+fresh SCOPE and WINDOW frames arrive. Nothing is accepted before the first
+valid SCOPE and WINDOW (H6).
+
+Laptop -> helper:
+  SCOPE   {"type":"SCOPE","v":1,"gen_id":..,"allow":[..],"deny":[..],
+           "infra_tcp":[..],"ruleset_sha":..(optional)}
+          exactly scope.json's schema and checks (sw-socks.py parse_scope),
+          key-closed, at most SCOPE_ENTRIES_MAX entries. It REPLACES the scope
+          atomically. One malformed entry rejects the WHOLE frame, and a
+          rejected frame leaves NO scope (never the previous one; H6 b). Every
+          open relay is re-checked under H1 against the new scope (or none),
+          and each failing one is closed, reason scope_changed (Pentest gate
+          B2). Answer: ACK {"of":"SCOPE","ok":true|false,..}.
+  WINDOW  {"type":"WINDOW","state":S,"remaining_s":R,"end_wall":E,
+           "laptop_wall_high":H,"extend_id":X}, key-closed.
+          S is OPEN, CLOSING, CLOSED or ABSENT. MISSING (the laptop could not
+          read its token) and ANY OTHER value read as EXPIRED (Shielding B5),
+          not latched: the next valid frame re-evaluates. CLOSED latches.
+          For OPEN and CLOSING, R, E, H are finite numbers and X a string of
+          1-64 printable characters; for ABSENT only X is required; for
+          CLOSED nothing else is. A frame missing a required field, with a
+          wrong type or with an extra key is malformed: expired, not latched.
+          Only an OPEN, CLOSING, CLOSED or ABSENT frame that parses is a
+          REFRESH for staleness (H7). Answer: ACK {"of":"WINDOW",..}.
+          What sw-tunnel sends (its obligation, stated here so the
+          differential arm can pin it): from swwindow.read_token and
+          evaluate(persist=False) on the laptop,
+            no token            -> {"state":"MISSING"}
+            ABSENT              -> {"state":"ABSENT","extend_id":window_id}
+            CLOSED with no end  -> {"state":"CLOSED"}
+            otherwise           -> state = the token's, end_wall = the end
+              (epoch s), laptop_wall_high = end - remaining_s (evaluate's
+              wall_high), remaining_s = min(end - wall_high, boot_left) where
+              boot_left = (end_boot_ns - boottime_ns) / 1e9 on the token's
+              boot and 0 on any other boot, extend_id = the token's window_id.
+  PING    {"type":"PING","n":<int>}  -> PONG with n echoed, the window and
+          scope state and every counter.
+  CLOSE   {"type":"CLOSE"}  -> every connection closed, BYE, exit 0.
+  LISTEN  reserved for A3: refused, REFUSED {"of":"LISTEN","reason":
+          "listen_unavailable"}; the helper never listens for anyone else.
+Helper -> laptop: HELLO (once, first: pid, build, the bound listener, the
+Tier B label, every constant below and the fd limit), ACK, PONG, REFUSED,
+REJECT, EVENT (window, staleness and exit transitions) and BYE (the last
+line, with the exit reason and the counters). Output is buffered without
+blocking; past CTRL_OUT_MAX it is dropped and counted ctrl_out_dropped.
+
+═════════════════════════ PER DATA CONNECTION ═══════════════════════════════
+  1. accept. Past DATA_MAX live connections a new one is still accepted, its
+     frame read and answered status 5 busy (counted cap_busy); past BUSY_MAX
+     of those the listener pauses (counted cap_paused). Pentest F5.
+  2. read EXACTLY one SWT1 by length under FRAME_S from accept (H4, Pentest
+     F3): the 10-byte header, then alen + 2. An unknown magic (H5), an atype
+     other than 1 and 3 (0xF0 included, H3), a bad length, port 0 or a bad
+     name is malformed: closed, no reply. The client is not read again before
+     the reply.
+  3. W5a, then staleness (H6 a, H7) -> scope_denied/window. BEFORE any
+     resolution.
+  4. no scope (H6 b, Pentest F4) -> scope_denied/no_scope.
+  5. atype 1, or a name this process's libc reads as numeric (inet_aton,
+     then getaddrinfo AI_NUMERICHOST; H3), is that one address. Any other
+     name is resolved AF_INET only (H8) through a pool of DNS_THREADS
+     threads behind a token bucket (DNS_RATE per second, burst DNS_BURST)
+     and a queue cap (DNS_QUEUE_MAX), within RESOLVE_BUDGET_S. Rate or pool
+     full -> busy/rate. No A record -> no_address; a resolver error or the
+     budget spent -> no_address/resolve.
+  6. H1 on EVERY candidate (precedence: FLOOR, then jumpbox-local, then the
+     scope lists; N4 d). The jumpbox-local test asks the kernel, per
+     candidate and per request (netlink RTM_GETROUTE): a route of type local,
+     broadcast, anycast or multicast is local; "network/host unreachable" is
+     not; any other answer, an error or a timeout is local (fail closed,
+     counted local_check_error). Only admitted candidates are kept; none ->
+     scope_denied (reason local when every candidate was local, else scope)
+     and NOTHING is connected.
+  7. connect the admitted candidates in order, to the checked numeric address
+     itself (N4 a), CONNECT_ATTEMPT_S per attempt and CONNECT_TOTAL_S in all
+     (H9). The last attempt's outcome is the reply; candidates left untried
+     when the total runs out give timeout.
+  8. W5a and staleness again, and H1 again on the connected address (the
+     scope may have changed meanwhile). Either failing -> the target leg is
+     reset, scope_denied.
+  9. SWR1 ok with the connected address, then a byte relay: BUF per
+     direction, reads paused while a buffer is full, half-close propagated,
+     no idle timeout. A failure reply carries 0.0.0.0 (F11), is followed by
+     FIN, and whatever the client still sends is DISCARDED (bounded,
+     DRAIN_S / DRAIN_MAX): bytes after a refused frame are never parsed and
+     never forwarded (Pentest F3).
+Every reply obeys the PAIRING rule (guard reasons only with scope_denied,
+rate only with busy).
+
+═══════════════════════════ W5a, THE WINDOW ══════════════════════════════════
+A stdlib port of the swwindow section 3.2 algebra (plan section 1; class
+Window; the smoke's differential arm pins it to swwindow.evaluate on a case
+table generated from swwindow itself). Each OPEN or CLOSING frame yields two
+jumpbox deadlines, measured at receipt:
+  boottime   CLOCK_BOOTTIME at receipt + remaining_s
+  wall       end_wall - laptop_wall_high + realtime at receipt (end_wall less
+             the measured offset), compared with this process's realtime
+             HIGH-WATER, so setting the jumpbox clock back cannot un-expire it
+expired :=  no usable WINDOW in force (none yet, or the last was MISSING,
+            unknown or malformed)
+         or CLOSED
+         or CLOCK_BOOTTIME >= the boottime deadline
+         or realtime high-water >= the wall deadline        (>=, as swwindow)
+A passed deadline LATCHES: the window is then CLOSED for the helper's life,
+exactly as a pushed CLOSED is, and no later frame reopens it. Both deadlines
+are MONOTONE: a frame can only bring them earlier, except one that carries
+an extend_id different from the one in force (Shielding FL6), which replaces
+them. ABSENT (no window declared, D-E1-A) is never expired by a deadline;
+its deadlines are infinite, so they too only move under a new extend_id.
+The first frame's transport delay makes the deadlines late by that delay
+(milliseconds over ssh); later frames cannot make them later.
+
+STALENESS AND EXIT (H7; operator ruling G1 = C): STALE_S 120 s without a
+refresh closes every relay and every waiting request and refuses new ones
+(reason window); a fresh refresh reopens unless the window is latched.
+EXIT_STALE_S 900 s after the last refresh (after start, when none came) the
+helper exits (rc 3); END_GRACE_S 30 s after the window latched it exits
+(rc 4), whichever comes first. END_GRACE_S is the "short grace" of G1: long
+enough for sw-tunnel to read the CLOSED state in a PONG, short enough that
+nothing outlives the window by more than half a minute.
+
+TIER B (s4e3 W3, as the runner, the sink and the front do it): timerfds via
+ctypes on NON-ALARM clocks (CLOCK_BOOTTIME for the boottime deadline and for
+the stale/exit deadline, CLOCK_REALTIME with TFD_TIMER_CANCEL_ON_SET for the
+wall deadline), plus a TICK_S tick that evaluates everything. Without ctypes
+or timerfd it runs tick-only and HELLO says so ("tick"). On window expiry,
+on staleness and on a corrupt channel every relay is FULLY closed: the data
+connection is closed and the target leg is reset (SO_LINGER 0), so no
+buffered byte reaches the target afterwards; every waiting request is
+answered scope_denied/window and its target leg reset.
+
+The soft RLIMIT_NOFILE is raised toward the hard limit (this process only)
+and DATA_MAX is clamped to what it allows (HELLO data_max).
+
+Deferred (not this build): FL9's per-helper nonce in the data frame and
+Pentest L1's authenticated frames (both a new magic, H5); the F9 PROBE
+frame; LISTEN (A3); the stdin bootstrap and its manifest digest (Shielding
+B4, FL8); sw-tunnel itself.
+
+Value-free: no addresses, hostnames or tokens.
+"""
+
+import collections
+import errno
+import hashlib
+import ipaddress
+import json
+import os
+import queue
+import resource
+import selectors
+import signal
+import socket
+import struct
+import sys
+import threading
+import time
+
+try:
+    import ctypes
+except ImportError:                  # tick-only Tier B, reported in HELLO
+    ctypes = None
+
+# ── code constants: no knob, env var or config key changes any of them ──
+STALE_S = 120.0              # H7: no WINDOW refresh this long -> close and refuse
+EXIT_STALE_S = 900.0         # H7: exit this long after the last refresh (or start)
+END_GRACE_S = 30.0           # H7: exit this long after the window latched
+FRAME_S = 5.0                # H4: the whole SWT1 within this of accept
+RESOLVE_BUDGET_S = 3.0       # H9
+CONNECT_ATTEMPT_S = 1.5      # H9, Pentest B4
+CONNECT_TOTAL_S = 4.5        # H9
+TICK_S = 0.25                # Tier B tick
+DATA_MAX = 768               # live data connections (Pentest F5)
+BUSY_MAX = 64                # past DATA_MAX: answered busy; past this the listener pauses
+DNS_THREADS = 8              # resolver pool (Pentest F5)
+DNS_QUEUE_MAX = 64           # resolutions waiting for a pool thread
+DNS_RATE = 20.0              # resolutions per second (token bucket)
+DNS_BURST = 40.0
+MAX_CANDIDATES = 16
+BUF = 16384                  # per direction, per relay
+DRAIN_S = 2.0                # after a failure reply: discard, then close
+DRAIN_MAX = 65536
+CTRL_MAX = (1 << 20) + 4096
+CTRL_OUT_MAX = 1 << 18
+SCOPE_ENTRIES_MAX = 65536
+NETLINK_S = 0.5
+FLOOR = tuple(ipaddress.IPv4Network(n) for n in
+              ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"))
+
+T_MAGIC, R_MAGIC = b"SWT1", b"SWR1"
+ST_OK, ST_REFUSED, ST_UNREACH, ST_TIMEOUT, ST_SCOPE, ST_BUSY, ST_NOADDR = range(7)
+STATUS_NAMES = {ST_OK: "ok", ST_REFUSED: "refused", ST_UNREACH: "unreachable",
+                ST_TIMEOUT: "timeout", ST_SCOPE: "scope_denied", ST_BUSY: "busy",
+                ST_NOADDR: "no_address"}
+R_NONE, R_WINDOW, R_SCOPE, R_NO_SCOPE, R_LOCAL, R_MALFORMED, R_RATE, R_RESOLVE = range(8)
+REASON_NAMES = {R_NONE: "none", R_WINDOW: "window", R_SCOPE: "scope", R_NO_SCOPE: "no_scope",
+                R_LOCAL: "local", R_MALFORMED: "malformed", R_RATE: "rate", R_RESOLVE: "resolve"}
+
+SCOPE_KEYS = {"type", "v", "gen_id", "allow", "deny", "infra_tcp", "ruleset_sha"}
+SCOPE_REQUIRED = {"type", "v", "gen_id", "allow", "deny", "infra_tcp"}
+WINDOW_KEYS = {"type", "state", "remaining_s", "end_wall", "laptop_wall_high", "extend_id"}
+KNOWN_STATES = ("OPEN", "CLOSING", "CLOSED", "ABSENT")
+LDH = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+INF = float("inf")
+BOOT_CLOCK = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
+BOOT_CLOCK_NAME = "boottime" if hasattr(time, "CLOCK_BOOTTIME") else "monotonic"
+NO_RECORD = frozenset(getattr(socket, n) for n in ("EAI_NONAME", "EAI_NODATA", "EAI_ADDRFAMILY")
+                      if hasattr(socket, n))
+
+# connection states
+FRAME, WAIT, RESOLVE, CONNECT, RELAY, DRAIN = range(6)
+PENDING = (WAIT, RESOLVE, CONNECT)
+
+
+def _build():
+    p = globals().get("__file__")
+    if not p:
+        return "unknown"
+    try:
+        with open(os.path.realpath(p), "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return "unknown"
+
+
+BUILD = _build()
+
+
+def now():
+    return time.clock_gettime(BOOT_CLOCK)
+
+
+def log(msg):
+    try:
+        sys.stderr.write("sw-tcp-helper: %s\n" % msg)
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+
+
+# ─────────────────────────────── scope (H1) ───────────────────────────────
+
+def in_floor(a):
+    return any(a in n for n in FLOOR)
+
+
+class Scope:
+    """admitted(a, p) EXACTLY as sw-socks.py's Scope.admits (H1)."""
+
+    def __init__(self, gen_id, allow, deny, infra):
+        self.gen_id, self.allow, self.deny, self.infra = gen_id, allow, deny, infra
+
+    def admits(self, a, port):
+        if any(a in n for n in FLOOR) or any(a in n for n in self.deny):
+            return False
+        return any(a in n for n in self.allow) or (a, port) in self.infra
+
+
+def parse_scope(d):
+    """A SCOPE frame -> Scope. The checks are sw-socks.py parse_scope's; any
+    failure raises and rejects the whole frame."""
+    if not isinstance(d, dict) or set(d) - SCOPE_KEYS or SCOPE_REQUIRED - set(d):
+        raise ValueError("keys")
+    if d["v"] != 1 or isinstance(d["v"], bool):
+        raise ValueError("version")
+    g = d["gen_id"]
+    if not isinstance(g, str) or not 1 <= len(g) <= 64 or not g.isprintable():
+        raise ValueError("gen_id")
+    if "ruleset_sha" in d and (not isinstance(d["ruleset_sha"], str) or len(d["ruleset_sha"]) > 128):
+        raise ValueError("ruleset_sha")
+    if not all(isinstance(d[k], list) for k in ("allow", "deny", "infra_tcp")):
+        raise ValueError("lists")
+    if sum(len(d[k]) for k in ("allow", "deny", "infra_tcp")) > SCOPE_ENTRIES_MAX:
+        raise ValueError("too_many")
+
+    def nets(xs):
+        out = []
+        for x in xs:
+            if not isinstance(x, str):
+                raise ValueError("entry")
+            out.append(ipaddress.IPv4Network(x, strict=True))
+        return tuple(ipaddress.collapse_addresses(out))
+    infra = set()
+    for x in d["infra_tcp"]:
+        if not isinstance(x, str):
+            raise ValueError("entry")
+        h, _, p = x.rpartition(":")
+        a, p = ipaddress.IPv4Address(h), int(p)
+        if not 1 <= p <= 65535 or str(p) != x.rpartition(":")[2]:
+            raise ValueError("port")
+        infra.add((a, p))
+    return Scope(g, nets(d["allow"]), nets(d["deny"]), frozenset(infra))
+
+
+# ─────────────────────────────── names (H3) ───────────────────────────────
+
+def numeric_v4(s):
+    """The IPv4 address this process's libc reads `s` as, or None. Never a
+    resolver query: inet_aton, then getaddrinfo with AI_NUMERICHOST."""
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(s))
+    except (OSError, ValueError):
+        pass
+    try:
+        ai = socket.getaddrinfo(s, None, socket.AF_INET, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST)
+        return ipaddress.IPv4Address(ai[0][4][0])
+    except (socket.gaierror, OSError, ValueError, IndexError):
+        return None
+
+
+def parse_name(b):
+    """('v4', IPv4Address) for a name this libc reads as numeric (H3),
+    ('name', str), or None (malformed: not LDH plus underscore, a label
+    outside 1..63, a trailing dot, or a label with a leading/trailing '-')."""
+    if not 1 <= len(b) <= 253 or not all(c in LDH or c == 0x2E for c in b):
+        return None
+    s = b.decode("ascii")
+    labels = s.split(".")
+    if any(not 1 <= len(lab) <= 63 for lab in labels):
+        return None
+    a = numeric_v4(s)
+    if a is not None:
+        return ("v4", a)
+    if any(lab[0] == "-" or lab[-1] == "-" for lab in labels):
+        return None
+    return ("name", s)
+
+
+def resolve(name):
+    """('ok', [IPv4Address, ...]) | ('none', None) | ('error', None).
+    AF_INET only (H8): a non-IPv4 result is never a candidate."""
+    try:
+        ai = socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        return ("none", None) if e.errno in NO_RECORD else ("error", None)
+    except Exception:
+        return ("error", None)
+    out = []
+    for fam, _t, _p, _c, sa in ai:
+        if fam != socket.AF_INET:
+            continue
+        try:
+            a = ipaddress.IPv4Address(sa[0])
+        except ValueError:
+            continue
+        if a not in out:
+            out.append(a)
+    return ("ok", out[:MAX_CANDIDATES]) if out else ("none", None)
+
+
+# ───────────────────────── jumpbox-local check (H1) ───────────────────────
+
+RTM_NEWROUTE, RTM_GETROUTE, NLMSG_ERROR, NLM_F_REQUEST, RTA_DST = 24, 26, 2, 1, 1
+LOCAL_TYPES = frozenset((2, 3, 4, 5))     # RTN_LOCAL, RTN_BROADCAST, RTN_ANYCAST, RTN_MULTICAST
+NOT_LOCAL_ERRNOS = frozenset((errno.ENETUNREACH, errno.EHOSTUNREACH))
+
+
+class LocalCheck:
+    """Is `a` local to this host, NOW? One netlink RTM_GETROUTE per call,
+    never cached (H1, Pentest F2 / N4 c). Fail closed: any answer other than
+    a route or 'network/host unreachable' reads as local."""
+
+    def __init__(self, counts):
+        self.sock, self.seq, self.counts = None, 0, counts
+
+    def _sock(self):
+        if self.sock is None:
+            s = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC, 0)
+            s.bind((0, 0))
+            s.settimeout(NETLINK_S)
+            self.sock = s
+        return self.sock
+
+    def is_local(self, a):
+        self.counts["local_checks"] += 1
+        try:
+            s = self._sock()
+            self.seq = (self.seq % 0x7FFFFFFF) + 1
+            body = struct.pack("=BBBBBBBBI", socket.AF_INET, 32, 0, 0, 0, 0, 0, 0, 0)
+            body += struct.pack("=HH", 8, RTA_DST) + a.packed
+            s.send(struct.pack("=IHHII", 16 + len(body), RTM_GETROUTE, NLM_F_REQUEST, self.seq, 0) + body)
+            while True:
+                data = s.recv(65536)
+                off = 0
+                while off + 16 <= len(data):
+                    ln, typ, _fl, seq, _pid = struct.unpack_from("=IHHII", data, off)
+                    if ln < 16:
+                        raise ValueError("netlink length")
+                    if seq == self.seq:
+                        if typ == NLMSG_ERROR:
+                            err = -struct.unpack_from("=i", data, off + 16)[0]
+                            if err in NOT_LOCAL_ERRNOS:
+                                return False
+                            raise OSError(err, "route lookup")
+                        if typ == RTM_NEWROUTE:
+                            return data[off + 16 + 7] in LOCAL_TYPES
+                    off += (ln + 3) & ~3
+        except Exception:
+            self.counts["local_check_error"] += 1
+            if self.sock is not None:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                self.sock = None
+            return True
+
+
+# ──────────────────────────────── W5a ─────────────────────────────────────
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and v not in (INF, -INF)
+
+
+def _ident(v):
+    return isinstance(v, str) and 1 <= len(v) <= 64 and v.isprintable()
+
+
+class Window:
+    """W5a (module docstring). Pure: every method takes the clocks it reads,
+    so the smoke's differential drives it with synthetic ones."""
+
+    def __init__(self):
+        self.known = False           # a usable WINDOW frame is in force
+        self.state = "none"
+        self.latched = None          # why the window is CLOSED for life
+        self.expired_at = None       # boottime of the latch
+        self.boot_dl = INF           # CLOCK_BOOTTIME deadline
+        self.wall_dl = INF           # realtime deadline, against the high-water
+        self.extend_id = None
+        self.high = 0.0              # realtime high-water
+        self.last_refresh = None     # boottime of the last refresh (H7)
+
+    def wall_high(self, wall):
+        if wall > self.high:
+            self.high = wall
+        return self.high
+
+    def latch(self, why, boot):
+        if self.latched is None:
+            self.latched, self.expired_at = why, boot
+
+    def update(self, f, boot, wall):
+        """Apply one WINDOW frame; returns ok, closed, unknown or malformed."""
+        self.wall_high(wall)
+        st = f.get("state") if isinstance(f, dict) else None
+        if not isinstance(f, dict) or set(f) - WINDOW_KEYS or not isinstance(st, str):
+            self.known, self.state = False, "malformed"
+            return "malformed"
+        if st not in KNOWN_STATES:                 # MISSING or anything else: expired (B5)
+            self.known, self.state = False, "unknown"
+            return "unknown"
+        if st == "CLOSED":
+            self.state = "CLOSED"
+            self.latch("closed", boot)
+            self.last_refresh = boot
+            return "closed"
+        eid = f.get("extend_id")
+        if not _ident(eid):
+            self.known, self.state = False, "malformed"
+            return "malformed"
+        if st == "ABSENT":
+            boot_c = wall_c = INF
+        else:
+            rem, end, lwh = f.get("remaining_s"), f.get("end_wall"), f.get("laptop_wall_high")
+            if not (_num(rem) and _num(end) and _num(lwh)):
+                self.known, self.state = False, "malformed"
+                return "malformed"
+            boot_c = boot + rem                    # the boottime arm
+            wall_c = end - lwh + wall              # end_wall less the measured offset
+        if self.extend_id is None or eid == self.extend_id:
+            self.boot_dl = min(self.boot_dl, boot_c)     # FL6: monotone, never later
+            self.wall_dl = min(self.wall_dl, wall_c)
+        else:
+            self.boot_dl, self.wall_dl = boot_c, wall_c  # an explicit extend id
+        self.extend_id = eid
+        self.known, self.state = True, st
+        self.last_refresh = boot
+        return "ok"
+
+    def expired(self, boot, wall):
+        """THE W5a answer (H6 a). A passed deadline latches."""
+        wh = self.wall_high(wall)
+        if self.latched is not None:
+            return True
+        if not self.known:
+            return True
+        if boot >= self.boot_dl:
+            self.latch("boottime", boot)
+            return True
+        if wh >= self.wall_dl:
+            self.latch("wall", boot)
+            return True
+        return False
+
+    def stale(self, boot):
+        """H7: no refresh for STALE_S. Not a latch: a refresh reopens."""
+        return self.last_refresh is not None and boot - self.last_refresh >= STALE_S
+
+
+# ─────────────────────────────── Tier B ───────────────────────────────────
+
+CLOCK_REALTIME = 0
+TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET = 1, 2
+if ctypes is not None:
+    class _ts(ctypes.Structure):
+        _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+    class _its(ctypes.Structure):
+        _fields_ = [("it_interval", _ts), ("it_value", _ts)]
+
+
+class Timers:
+    """Three timerfds on non-ALARM clocks: `boot` (the boottime deadline),
+    `wall` (the wall deadline, CLOCK_REALTIME, CANCEL_ON_SET) and `life` (the
+    next stale or exit instant, boottime). Tick-only when unavailable."""
+
+    def __init__(self, counts):
+        self.fds, self.lib, self.armed, self.counts = {}, None, {}, counts
+        self.label = "tick"
+        if ctypes is None:
+            return
+        made = {}
+        try:
+            lib = ctypes.CDLL(None, use_errno=True)
+            boot_id = 7 if BOOT_CLOCK_NAME == "boottime" else 1
+            for name, clk in (("boot", boot_id), ("wall", CLOCK_REALTIME), ("life", boot_id)):
+                fd = lib.timerfd_create(clk, os.O_NONBLOCK | os.O_CLOEXEC)
+                if fd < 0:
+                    raise OSError(ctypes.get_errno(), "timerfd_create")
+                made[name] = fd
+        except Exception:
+            for fd in made.values():
+                os.close(fd)
+            return
+        self.lib, self.fds = lib, made
+        self.label = "timerfd:%s+realtime" % BOOT_CLOCK_NAME
+
+    def arm(self, name, t_abs):
+        """Arm `name` at absolute t_abs on its clock; None or inf disarms."""
+        fd = self.fds.get(name)
+        if fd is None:
+            return
+        if t_abs is not None and t_abs == INF:
+            t_abs = None
+        if self.armed.get(name, "x") == t_abs:
+            return
+        if t_abs is None:
+            sec = nsec = 0
+        else:
+            t = min(max(t_abs, 1e-6), 1e12)      # never wrap a C long; early fire is harmless
+            sec = int(t)
+            nsec = max(1 if sec == 0 else 0, int((t - sec) * 1e9))
+        flags = TFD_TIMER_ABSTIME | (TFD_TIMER_CANCEL_ON_SET if name == "wall" else 0)
+        its = _its(_ts(0, 0), _ts(sec, nsec))
+        if self.lib.timerfd_settime(fd, flags, ctypes.byref(its), None) != 0:
+            self.counts["timer_arm_error"] += 1
+            self.armed.pop(name, None)
+            return
+        self.armed[name] = t_abs
+
+    def ready(self, fd):
+        try:
+            os.read(fd, 8)
+            return "fired"
+        except BlockingIOError:
+            return None
+        except OSError as e:
+            if e.errno == errno.ECANCELED:
+                self.armed.clear()
+                return "cancelled"
+            raise
+
+    def name_of(self, fd):
+        for k, v in self.fds.items():
+            if v == fd:
+                return k
+        return "?"
+
+
+# ───────────────────────────── resolver pool ──────────────────────────────
+
+class Resolver:
+    """DNS_THREADS threads (started at the first name), a queue cap and a
+    token bucket (Pentest F5). A thread stuck in getaddrinfo keeps its slot,
+    so a hung resolver fills the pool and further names are answered
+    busy/rate: bounded, never unbounded threads."""
+
+    def __init__(self, wake):
+        self.wake, self.jobs, self.done = wake, queue.Queue(), collections.deque()
+        self.lock, self.inflight, self.started = threading.Lock(), 0, False
+        self.tokens, self.t = DNS_BURST, now()
+
+    def admit(self):
+        t = now()
+        self.tokens = min(DNS_BURST, self.tokens + (t - self.t) * DNS_RATE)
+        self.t = t
+        if self.tokens < 1.0:
+            return "dns_rate_limited"
+        with self.lock:
+            if self.inflight >= DNS_THREADS + DNS_QUEUE_MAX:
+                return "dns_pool_full"
+            self.inflight += 1
+        self.tokens -= 1.0
+        return None
+
+    def submit(self, cid, name):
+        if not self.started:
+            self.started = True
+            for _ in range(DNS_THREADS):
+                threading.Thread(target=self._work, daemon=True).start()
+        self.jobs.put((cid, name))
+
+    def _work(self):
+        while True:
+            cid, name = self.jobs.get()
+            res = resolve(name)
+            with self.lock:
+                self.inflight -= 1
+                self.done.append((cid, res))
+            try:
+                self.wake.send(b"r")
+            except OSError:
+                pass
+
+    def results(self):
+        out = []
+        with self.lock:
+            while self.done:
+                out.append(self.done.popleft())
+        return out
+
+
+# ─────────────────────────────── helper ───────────────────────────────────
+
+def swr1(seq, status, reason, addr=None):
+    """SWR1; every non-OK reply carries 0.0.0.0 (F11)."""
+    a = addr.packed if (addr is not None and status == ST_OK) else b"\0\0\0\0"
+    return R_MAGIC + struct.pack(">IBB", seq, status, reason) + a
+
+
+def outcome_of(err):
+    if err in (errno.ECONNREFUSED, errno.ECONNRESET):
+        return ST_REFUSED
+    if err == errno.ETIMEDOUT:
+        return ST_TIMEOUT
+    return ST_UNREACH
+
+
+def reset(s):
+    """Close a target leg with RST: nothing still buffered is sent."""
+    if s is None:
+        return
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    except OSError:
+        pass
+    try:
+        s.close()
+    except OSError:
+        pass
+
+
+class Conn:
+    __slots__ = ("id", "sock", "tgt", "st", "buf", "need", "deadline", "seq", "addr", "name", "port",
+                 "busy", "cands", "tried", "outcome", "total_dl", "taddr", "c2t", "t2c", "cout",
+                 "c_eof", "t_eof", "t_shut", "c_shut", "shut_after", "drained", "closed", "masks")
+
+    def __init__(self, cid, sock, deadline, busy):
+        self.id, self.sock, self.tgt, self.st = cid, sock, None, FRAME
+        self.buf, self.need, self.deadline = bytearray(), 10, deadline
+        self.seq, self.addr, self.name, self.port, self.busy = 0, None, None, 0, busy
+        self.cands, self.tried, self.outcome, self.total_dl, self.taddr = [], 0, None, 0.0, None
+        self.c2t, self.t2c, self.cout = bytearray(), bytearray(), bytearray()
+        self.c_eof = self.t_eof = self.t_shut = self.c_shut = self.shut_after = False
+        self.drained, self.closed, self.masks = 0, False, {}
+
+
+class Helper:
+    def __init__(self, listen_port):
+        self.counts = collections.Counter()
+        self.sel = selectors.DefaultSelector()
+        self.conns, self.by_id, self.next_id = set(), {}, 0
+        self.n_live = self.n_busy = 0
+        self.paused = False
+        self.scope, self.scope_state = None, "none"
+        self.window = Window()
+        self.local = LocalCheck(self.counts)
+        self.timers = Timers(self.counts)
+        self.started = now()
+        self.stopping, self.stop, self.rc = None, False, 0
+        self.ibuf, self.obuf, self.discarding = bytearray(), bytearray(), False
+        self.out_reg = False
+        self.sig = None
+        self.last_view = None
+        self.nofile = self._raise_nofile()
+        soft = self.nofile[0]
+        self.data_max = (DATA_MAX if soft == resource.RLIM_INFINITY
+                         else max(1, min(DATA_MAX, (soft - 64 - BUSY_MAX) // 2)))
+        self.listen_port = listen_port
+
+    @staticmethod
+    def _raise_nofile():
+        """Soft RLIMIT_NOFILE toward the hard limit, this process only."""
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = hard if hard != resource.RLIM_INFINITY else max(soft, 65536)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+            except (ValueError, OSError):
+                pass
+        return resource.getrlimit(resource.RLIMIT_NOFILE)
+
+    # ── output (stdout) ──
+    def emit(self, d):
+        b = (json.dumps(d, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        if len(self.obuf) + len(b) > CTRL_OUT_MAX:
+            self.counts["ctrl_out_dropped"] += 1
+            return
+        self.obuf += b
+        self.flush_out()
+
+    def flush_out(self):
+        while self.obuf:
+            try:
+                n = os.write(1, self.obuf)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:
+                self.obuf = bytearray()
+                return self.shutdown("stdout_closed")
+            del self.obuf[:n]
+        want = bool(self.obuf)
+        if want != self.out_reg and not self.stop:
+            try:
+                if want:
+                    self.sel.register(1, selectors.EVENT_WRITE, ("stdout", None))
+                else:
+                    self.sel.unregister(1)
+                self.out_reg = want
+            except (KeyError, ValueError, OSError):
+                pass
+
+    # ── input (stdin) ──
+    def on_stdin(self):
+        try:
+            b = os.read(0, 65536)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            return self.shutdown("stdin_error")
+        if not b:
+            return self.shutdown("eof")
+        self.ibuf += b
+        while self.ibuf and not self.stop:
+            i = self.ibuf.find(b"\n")
+            if self.discarding:
+                if i < 0:
+                    self.ibuf = bytearray()
+                    return
+                del self.ibuf[:i + 1]
+                self.discarding = False
+                continue
+            if i < 0:
+                if len(self.ibuf) > CTRL_MAX:
+                    self.ibuf, self.discarding = bytearray(), True
+                    self.oversize()
+                return
+            line = bytes(self.ibuf[:i])
+            del self.ibuf[:i + 1]
+            if len(line) > CTRL_MAX:
+                self.oversize()
+                continue
+            if line.strip():
+                self.control(line)
+
+    def oversize(self):
+        self.counts["ctrl_oversize"] += 1
+        self.scope, self.scope_state = None, "oversize"
+        self.recheck_scope()
+        self.emit({"type": "ACK", "of": "SCOPE", "ok": False, "why": "oversize"})
+
+    def control(self, line):
+        try:
+            f = json.loads(line.decode("ascii"))
+            if not isinstance(f, dict) or not isinstance(f.get("type"), str):
+                raise ValueError("not a frame")
+        except Exception:                    # RecursionError, MemoryError, anything
+            return self.corrupt("unparseable")
+        t = f["type"]
+        self.counts["ctrl_" + t.lower()[:16] if t in ("SCOPE", "WINDOW", "PING", "CLOSE", "LISTEN")
+                    else "ctrl_unknown"] += 1
+        if t == "SCOPE":
+            return self.on_scope(f)
+        if t == "WINDOW":
+            return self.on_window(f)
+        if t == "PING":
+            return self.emit(self.pong(f.get("n")))
+        if t == "CLOSE":
+            return self.shutdown("close")
+        if t == "LISTEN":                    # A3 not built
+            return self.emit({"type": "REFUSED", "of": "LISTEN", "reason": "listen_unavailable"})
+        return self.corrupt("unknown_type")
+
+    def corrupt(self, why):
+        """Fail closed: no scope, window unknown, every relay closes."""
+        self.counts["ctrl_corrupt"] += 1
+        self.scope, self.scope_state = None, "corrupt"
+        self.window.known, self.window.state = False, "corrupt"
+        self.close_all("ctrl_corrupt")
+        self.emit({"type": "REJECT", "why": why})
+
+    def on_scope(self, f):
+        try:
+            sc = parse_scope(f)
+        except Exception as e:              # one bad entry rejects the whole frame
+            self.counts["scope_rejected"] += 1
+            self.scope, self.scope_state = None, "invalid"
+            self.recheck_scope()
+            return self.emit({"type": "ACK", "of": "SCOPE", "ok": False,
+                              "why": (str(e.args[0]) if e.args else type(e).__name__)[:40]})
+        self.scope, self.scope_state = sc, "ok"
+        self.recheck_scope()
+        self.emit({"type": "ACK", "of": "SCOPE", "ok": True, "gen_id": sc.gen_id})
+
+    def on_window(self, f):
+        res = self.window.update(f, now(), time.time())
+        self.counts["window_" + res] += 1
+        self.housekeeping()
+        w = self.window
+        self.emit({"type": "ACK", "of": "WINDOW", "ok": res in ("ok", "closed"), "result": res,
+                   "state": w.state, "latched": w.latched})
+
+    def pong(self, n):
+        boot, wall = now(), time.time()
+        w = self.window
+        exp = w.expired(boot, wall)
+        return {"type": "PONG", "n": n if isinstance(n, int) and not isinstance(n, bool) else None,
+                "pid": os.getpid(), "build": BUILD,
+                "window": {"state": w.state, "known": w.known, "expired": exp, "latched": w.latched,
+                           "stale": w.stale(boot), "extend_id": w.extend_id,
+                           "boot_left": None if w.boot_dl == INF else round(w.boot_dl - boot, 3),
+                           "wall_left": None if w.wall_dl == INF else round(w.wall_dl - w.high, 3),
+                           "refresh_age": None if w.last_refresh is None else round(boot - w.last_refresh, 3)},
+                "scope": {"state": self.scope_state,
+                          "gen_id": self.scope.gen_id if self.scope is not None else None},
+                "conns": len(self.conns), "relays": sum(1 for c in self.conns if c.st == RELAY),
+                "live": self.n_live, "busy": self.n_busy, "paused": self.paused,
+                "tier_b": self.timers.label, "counts": dict(sorted(self.counts.items()))}
+
+    # ── window and scope enforcement ──
+    def refusing(self):
+        """W5a or staleness: every new request is refused (H6 a)."""
+        boot, wall = now(), time.time()
+        return self.window.expired(boot, wall) or self.window.stale(boot)
+
+    def refusal(self, a, port):
+        """None when (a, port) is admitted, else its reason. H1, precedence
+        N4 d: FLOOR, then jumpbox-local (asked now, per request), then the
+        scope lists."""
+        if in_floor(a):
+            return R_SCOPE
+        if self.local.is_local(a):
+            return R_LOCAL
+        if self.scope is None or not self.scope.admits(a, port):
+            return R_SCOPE
+        return None
+
+    def close_all(self, why):
+        """Tier B (H4): every relay closes (target leg reset), every request
+        still waiting is answered scope_denied/window."""
+        for c in list(self.conns):
+            if c.closed:
+                continue
+            if c.st == RELAY:
+                self.close(c, why, rst=True)
+            elif c.st in PENDING:
+                self.reply_fail(c, ST_SCOPE, R_WINDOW, why)
+
+    def recheck_scope(self):
+        """Pentest gate B2: every open relay's connected (address, port)
+        under H1 again; each failing one closes, reason scope_changed."""
+        for c in list(self.conns):
+            if c.st == RELAY and not c.closed and self.refusal(c.taddr, c.port) is not None:
+                self.close(c, "scope_changed", rst=True)
+
+    # ── selector plumbing ──
+    def _set(self, c, sock, mask, tag):
+        if sock is None:
+            return
+        cur = c.masks.get(tag, 0)
+        if mask == cur:
+            return
+        if cur == 0:
+            self.sel.register(sock, mask, (tag, c))
+        elif mask == 0:
+            self.sel.unregister(sock)
+        else:
+            self.sel.modify(sock, mask, (tag, c))
+        c.masks[tag] = mask
+
+    def rearm(self, c):
+        if c.closed:
+            return
+        R, Wm = selectors.EVENT_READ, selectors.EVENT_WRITE
+        tm = 0
+        if c.st == FRAME:
+            cm = R | (Wm if c.cout else 0)
+        elif c.st in (WAIT, RESOLVE):
+            cm = 0                                   # never read before the reply (F3)
+        elif c.st == CONNECT:
+            cm, tm = 0, Wm
+        elif c.st == DRAIN:
+            cm = Wm if c.cout else (0 if c.c_eof else R)
+        else:
+            cm = (R if not c.c_eof and len(c.c2t) < BUF else 0) | (Wm if c.t2c else 0)
+            tm = (R if not c.t_eof and len(c.t2c) < BUF else 0) | (Wm if c.c2t else 0)
+        self._set(c, c.sock, cm, "c")
+        self._set(c, c.tgt, tm, "t")
+
+    def _drop_tgt(self, c, rst=True):
+        if c.tgt is None:
+            return
+        if c.masks.get("t"):
+            try:
+                self.sel.unregister(c.tgt)
+            except (KeyError, ValueError):
+                pass
+        c.masks.pop("t", None)
+        if rst:
+            reset(c.tgt)
+        else:
+            try:
+                c.tgt.close()
+            except OSError:
+                pass
+        c.tgt = None
+
+    # ── lifecycle ──
+    def accept(self):
+        for _ in range(64):
+            if self.n_live >= self.data_max and self.n_busy >= BUSY_MAX:
+                return self.pause()
+            try:
+                s, _peer = self.lsock.accept()
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError as e:
+                self.counts["accept_error_%s" % errno.errorcode.get(e.errno, "x").lower()] += 1
+                if e.errno in (errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM):
+                    self.pause()
+                return
+            s.setblocking(False)
+            busy = self.n_live >= self.data_max         # Pentest F5: the data cap
+            self.next_id += 1
+            c = Conn(self.next_id, s, now() + FRAME_S, busy)
+            if busy:
+                self.n_busy += 1
+                self.counts["cap_busy"] += 1
+            else:
+                self.n_live += 1
+            self.conns.add(c)
+            self.by_id[c.id] = c
+            self.counts["accepted"] += 1
+            self.rearm(c)
+
+    def pause(self):
+        if not self.paused:
+            self.sel.unregister(self.lsock)
+            self.paused = True
+            self.counts["cap_paused"] += 1
+
+    def resume(self):
+        if self.paused and not self.stop and (self.n_live < self.data_max or self.n_busy < BUSY_MAX):
+            self.sel.register(self.lsock, selectors.EVENT_READ, ("listen", None))
+            self.paused = False
+
+    def close(self, c, why, rst=False):
+        if c.closed:
+            return
+        self.counts["closed_" + why] += 1
+        if c.masks.get("c"):
+            try:
+                self.sel.unregister(c.sock)
+            except (KeyError, ValueError):
+                pass
+        c.masks.pop("c", None)
+        try:
+            c.sock.close()
+        except OSError:
+            pass
+        self._drop_tgt(c, rst=rst)
+        c.closed = True
+        self.conns.discard(c)
+        self.by_id.pop(c.id, None)
+        if c.busy:
+            self.n_busy -= 1
+        else:
+            self.n_live -= 1
+        self.resume()
+
+    def malformed(self, c, why):
+        self.counts["malformed"] += 1
+        self.counts["malformed_" + why] += 1
+        self.close(c, "malformed")
+
+    def reply_fail(self, c, status, reason, key):
+        """A failure reply (0.0.0.0), then FIN, then bounded discard."""
+        if c.closed:
+            return
+        self.counts["reply_" + STATUS_NAMES[status]] += 1
+        self.counts["refused_" + key] += 1
+        self._drop_tgt(c, rst=True)
+        c.cout = bytearray(swr1(c.seq, status, reason))
+        c.shut_after = True
+        c.st = DRAIN                          # F3: nothing after a refused frame is parsed or forwarded
+        c.deadline = now() + DRAIN_S
+        self.rearm(c)
+
+    # ── data connection: frame ──
+    def on_client(self, c, mask):
+        if mask & selectors.EVENT_WRITE and c.cout:
+            try:
+                n = c.sock.send(c.cout)
+                del c.cout[:n]
+            except (BlockingIOError, InterruptedError):
+                pass
+            except OSError:
+                return self.close(c, "client_error")
+            if not c.cout and c.shut_after:
+                c.shut_after = False
+                try:
+                    c.sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+        if c.closed:
+            return
+        if mask & selectors.EVENT_READ:
+            if c.st == FRAME:
+                return self.frame_read(c)
+            if c.st == DRAIN:
+                try:
+                    b = c.sock.recv(4096)
+                except (BlockingIOError, InterruptedError):
+                    b = None
+                except OSError:
+                    return self.close(c, "drained")
+                if b is not None:
+                    c.drained += len(b)
+                    self.counts["drained_bytes"] += len(b)
+                    if not b or c.drained > DRAIN_MAX:
+                        return self.close(c, "drained")
+        self.rearm(c)
+
+    def frame_read(self, c):
+        try:
+            b = c.sock.recv(c.need - len(c.buf))      # exactly the frame, never past it (F3)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            return self.close(c, "client_error")
+        if not b:
+            return self.close(c, "client_eof")
+        c.buf += b
+        if len(c.buf) < c.need:
+            return
+        if c.need == 10:
+            if bytes(c.buf[:4]) != T_MAGIC:             # H5: unknown magic
+                return self.malformed(c, "magic")
+            atype, alen = c.buf[8], c.buf[9]
+            if not ((atype == 1 and alen == 4) or (atype == 3 and 1 <= alen <= 253)):
+                return self.malformed(c, "atype")       # 0xF0 and every other atype (H3)
+            c.need = 12 + alen
+            return
+        f, c.buf = bytes(c.buf), bytearray()
+        c.seq = struct.unpack(">I", f[4:8])[0]
+        alen = f[9]
+        c.port = struct.unpack(">H", f[10 + alen:12 + alen])[0]
+        if c.port == 0:
+            return self.malformed(c, "port")
+        if f[8] == 1:
+            c.addr = ipaddress.IPv4Address(f[10:14])
+        else:
+            p = parse_name(f[10:10 + alen])
+            if p is None:
+                return self.malformed(c, "name")
+            if p[0] == "v4":
+                c.addr = p[1]
+                self.counts["numeric_name"] += 1
+            else:
+                c.name = p[1]
+        self.counts["frames"] += 1
+        c.st = WAIT
+        self.rearm(c)
+        if c.busy:
+            return self.reply_fail(c, ST_BUSY, R_NONE, "cap_busy")
+        self.admit(c)
+
+    # ── the check order (module docstring, steps 3-8) ──
+    def admit(self, c):
+        if self.refusing():                                   # W5a + staleness, BEFORE any resolution
+            return self.reply_fail(c, ST_SCOPE, R_WINDOW, "window")
+        if self.scope is None:                                # Pentest F4
+            return self.reply_fail(c, ST_SCOPE, R_NO_SCOPE, "no_scope")
+        if c.addr is not None:
+            return self.check_candidates(c, [c.addr])
+        why = self.resolver.admit()
+        if why is not None:
+            self.counts[why] += 1
+            return self.reply_fail(c, ST_BUSY, R_RATE, why)
+        c.st = RESOLVE
+        c.deadline = now() + RESOLVE_BUDGET_S
+        self.counts["resolves"] += 1
+        self.resolver.submit(c.id, c.name)
+
+    def on_resolved(self, cid, res):
+        c = self.by_id.get(cid)
+        if c is None or c.closed or c.st != RESOLVE:
+            self.counts["resolve_late"] += 1
+            return
+        kind, addrs = res
+        if kind == "none":
+            return self.reply_fail(c, ST_NOADDR, R_NONE, "no_address")
+        if kind != "ok":
+            return self.reply_fail(c, ST_NOADDR, R_RESOLVE, "resolve_error")
+        self.check_candidates(c, addrs)
+
+    def check_candidates(self, c, cands):
+        """H1 on EVERY candidate BEFORE any connect; only admitted ones kept."""
+        kept, reasons = [], set()
+        for a in cands:
+            r = self.refusal(a, c.port)
+            if r is None:
+                kept.append(a)
+            else:
+                reasons.add(r)
+                self.counts["candidate_" + REASON_NAMES[r]] += 1
+        if not kept:
+            r = R_LOCAL if reasons == {R_LOCAL} else R_SCOPE
+            return self.reply_fail(c, ST_SCOPE, r, "denied_" + REASON_NAMES[r])
+        c.cands, c.tried, c.outcome = kept, 0, None
+        c.total_dl = now() + CONNECT_TOTAL_S
+        self.next_attempt(c)
+
+    def next_attempt(self, c):
+        t = now()
+        if c.tried >= len(c.cands):
+            st = c.outcome if c.outcome is not None else ST_UNREACH
+            return self.reply_fail(c, st, R_NONE, STATUS_NAMES[st])
+        if t >= c.total_dl:
+            self.counts["connect_budget_spent"] += 1
+            return self.reply_fail(c, ST_TIMEOUT, R_NONE, "timeout")
+        a = c.cands[c.tried]
+        c.tried += 1
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        s.setblocking(False)
+        self.counts["connect_attempts"] += 1
+        c.tgt, c.taddr, c.st = s, a, CONNECT
+        c.deadline = min(t + CONNECT_ATTEMPT_S, c.total_dl)
+        err = s.connect_ex((str(a), c.port))           # the checked numeric address itself (N4 a)
+        if err in (0, errno.EINPROGRESS):
+            return self.rearm(c)
+        self.attempt_failed(c, outcome_of(err))
+
+    def attempt_failed(self, c, outcome):
+        self._drop_tgt(c, rst=True)
+        c.outcome = outcome
+        self.counts["attempt_" + STATUS_NAMES[outcome]] += 1
+        self.next_attempt(c)
+
+    def on_target(self, c, mask):
+        if c.st == CONNECT:
+            err = c.tgt.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if err != 0:
+                return self.attempt_failed(c, outcome_of(err))
+            return self.connected(c)
+        self.relay(c, mask, tgt_side=True)
+
+    def connected(self, c):
+        """Step 8: W5a and staleness again, H1 again on what was connected."""
+        if self.refusing():
+            return self.reply_fail(c, ST_SCOPE, R_WINDOW, "window_at_reply")
+        r = self.refusal(c.taddr, c.port)
+        if r is not None:
+            return self.reply_fail(c, ST_SCOPE, r, "denied_at_reply")
+        self.counts["relays_opened"] += 1
+        c.t2c = bytearray(swr1(c.seq, ST_OK, R_NONE, c.taddr))
+        c.st = RELAY
+        self.rearm(c)
+
+    # ── relay ──
+    def relay(self, c, mask, tgt_side):
+        src = c.tgt if tgt_side else c.sock
+        inbuf, outbuf = (c.t2c, c.c2t) if tgt_side else (c.c2t, c.t2c)
+        if mask & selectors.EVENT_WRITE and outbuf:
+            try:
+                n = src.send(outbuf)
+                del outbuf[:n]
+            except (BlockingIOError, InterruptedError):
+                pass
+            except OSError:
+                return self.close(c, "relay_error", rst=True)
+        if mask & selectors.EVENT_READ and len(inbuf) < BUF:
+            try:
+                b = src.recv(BUF - len(inbuf))
+            except (BlockingIOError, InterruptedError):
+                b = None
+            except OSError:
+                return self.close(c, "relay_error", rst=True)
+            if b is not None:
+                if b:
+                    inbuf += b
+                elif tgt_side:
+                    c.t_eof = True
+                else:
+                    c.c_eof = True
+        if c.c_eof and not c.c2t and not c.t_shut:
+            c.t_shut = True
+            try:
+                c.tgt.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        if c.t_eof and not c.t2c and not c.c_shut:
+            c.c_shut = True
+            try:
+                c.sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        if c.c_shut and c.t_shut:
+            return self.close(c, "eof")
+        self.rearm(c)
+
+    # ── tick (Tier B) ──
+    def guard(self, name, fn):
+        """A timer-path exception never leaves the loop; it fails closed."""
+        try:
+            fn()
+            return
+        except Exception as e:
+            k = "tick_error_" + name
+            self.counts[k] += 1
+            if self.counts[k] == 1:
+                log("%s %s: %s" % (k, type(e).__name__, str(e)[:120]))
+        try:
+            if name == "exit":
+                self.shutdown("tick_error")          # cannot bound its own life: end it
+            else:
+                self.window.known, self.window.state = False, "error"
+                self.close_all("tick_error")
+        except Exception:
+            self.counts["tick_error_failclosed"] += 1
+            self.stop = True
+
+    def housekeeping(self):
+        self.guard("window", self._hk_window)
+        self.guard("deadlines", self._hk_deadlines)
+        self.guard("exit", self._hk_exit)
+        self.guard("timers", self._hk_timers)
+
+    def _hk_window(self):
+        boot, wall = now(), time.time()
+        w = self.window
+        exp = w.expired(boot, wall)
+        stale = w.stale(boot)
+        if exp or stale:
+            if any(c.st in PENDING or c.st == RELAY for c in self.conns):
+                self.close_all("window" if exp else "stale")
+        view = (exp, stale, w.latched, w.state)
+        if view != self.last_view:
+            self.last_view = view
+            self.emit({"type": "EVENT", "what": "window", "expired": exp, "stale": stale,
+                       "latched": w.latched, "state": w.state})
+
+    def _hk_deadlines(self):
+        t = now()
+        for c in list(self.conns):
+            if c.closed or t < c.deadline:
+                continue
+            if c.st == FRAME:
+                self.counts["frame_deadline"] += 1
+                self.close(c, "frame_deadline")
+            elif c.st == RESOLVE:
+                self.counts["resolve_timeout"] += 1
+                self.reply_fail(c, ST_NOADDR, R_RESOLVE, "resolve_timeout")
+            elif c.st == CONNECT:
+                self.attempt_failed(c, ST_TIMEOUT)
+            elif c.st == DRAIN:
+                self.close(c, "drained")
+
+    def exit_due(self, boot):
+        w = self.window
+        ref = w.last_refresh if w.last_refresh is not None else self.started
+        if boot >= ref + EXIT_STALE_S:
+            return "stale_exit"
+        if w.expired_at is not None and boot >= w.expired_at + END_GRACE_S:
+            return "window_end"
+        return None
+
+    def _hk_exit(self):
+        why = self.exit_due(now())
+        if why is not None:
+            self.shutdown(why)
+
+    def _hk_timers(self):
+        w = self.window
+        live = w.latched is None and w.known
+        self.timers.arm("boot", w.boot_dl if live else None)
+        self.timers.arm("wall", w.wall_dl if live else None)
+        ref = w.last_refresh if w.last_refresh is not None else self.started
+        life = [ref + EXIT_STALE_S]
+        if w.last_refresh is not None and not w.stale(now()):
+            life.append(w.last_refresh + STALE_S)
+        if w.expired_at is not None:
+            life.append(w.expired_at + END_GRACE_S)
+        self.timers.arm("life", min(life))
+
+    def on_timer(self, fd):
+        what = self.timers.ready(fd)
+        if what == "fired":
+            self.counts["timer_fired_" + self.timers.name_of(fd)] += 1
+        elif what == "cancelled":
+            self.counts["clock_set"] += 1
+
+    # ── start and stop ──
+    def shutdown(self, why):
+        if self.stopping is not None:
+            return
+        self.stopping, self.stop = why, True       # stop first: nothing re-registers now
+        self.rc = {"stale_exit": 3, "window_end": 4, "tick_error": 5}.get(why, 0)
+        for c in list(self.conns):
+            self.close(c, "exit", rst=True)
+        try:
+            if not self.paused:
+                self.sel.unregister(self.lsock)
+            self.lsock.close()
+        except (OSError, KeyError, ValueError, AttributeError):
+            pass
+        self.emit({"type": "BYE", "why": why, "counts": dict(sorted(self.counts.items()))})
+        end = now() + 1.0
+        while self.obuf and now() < end:
+            try:
+                n = os.write(1, self.obuf)
+                del self.obuf[:n]
+            except (BlockingIOError, InterruptedError):
+                time.sleep(0.01)
+            except OSError:
+                break
+
+    def hello(self):
+        return {"type": "HELLO", "v": 1, "writer": "sw-tcp-helper", "pid": os.getpid(), "build": BUILD,
+                "python": "%d.%d.%d" % sys.version_info[:3], "listen": "127.0.0.1:%d" % self.listen_port,
+                "tier_b": self.timers.label, "boot_clock": BOOT_CLOCK_NAME,
+                "stale_s": STALE_S, "exit_stale_s": EXIT_STALE_S, "end_grace_s": END_GRACE_S,
+                "frame_s": FRAME_S, "resolve_budget_s": RESOLVE_BUDGET_S,
+                "connect_attempt_s": CONNECT_ATTEMPT_S, "connect_total_s": CONNECT_TOTAL_S,
+                "data_max": self.data_max, "data_max_code": DATA_MAX, "busy_max": BUSY_MAX,
+                "dns_threads": DNS_THREADS, "dns_queue_max": DNS_QUEUE_MAX, "dns_rate": DNS_RATE,
+                "dns_burst": DNS_BURST, "nofile": list(self.nofile), "listen_frame": "refused_until_A3"}
+
+    def serve(self, lsock):
+        self.lsock = lsock
+        self.sel.register(lsock, selectors.EVENT_READ, ("listen", None))
+        wr, wk = socket.socketpair()
+        wr.setblocking(False)
+        wk.setblocking(False)
+        self.resolver = Resolver(wk)
+        sr, sw = socket.socketpair()
+        sr.setblocking(False)
+        sw.setblocking(False)
+        signal.set_wakeup_fd(sw.fileno())
+        self.sel.register(wr, selectors.EVENT_READ, ("wake", wr))
+        self.sel.register(sr, selectors.EVENT_READ, ("wake", sr))
+
+        def _sig(signum, _frame):
+            self.sig = signum
+        signal.signal(signal.SIGHUP, _sig)
+        signal.signal(signal.SIGTERM, _sig)
+        signal.signal(signal.SIGINT, _sig)
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+        for fd in self.timers.fds.values():
+            self.sel.register(fd, selectors.EVENT_READ, ("timer", fd))
+        os.set_blocking(0, False)
+        os.set_blocking(1, False)
+        self.sel.register(0, selectors.EVENT_READ, ("stdin", None))
+        self.emit(self.hello())
+        self.housekeeping()
+        while not self.stop:
+            try:
+                events = self.sel.select(TICK_S)
+            except InterruptedError:
+                continue
+            for key, mask in events:
+                what, c = key.data
+                try:
+                    if what == "listen":
+                        self.accept()
+                    elif what == "stdin":
+                        self.on_stdin()
+                    elif what == "stdout":
+                        self.flush_out()
+                    elif what == "wake":
+                        try:
+                            c.recv(4096)
+                        except OSError:
+                            pass
+                    elif what == "timer":
+                        self.on_timer(c)
+                    elif c.closed:
+                        continue
+                    elif what == "c":
+                        if c.st == RELAY:
+                            self.relay(c, mask, tgt_side=False)
+                        else:
+                            self.on_client(c, mask)
+                    elif what == "t":
+                        self.on_target(c, mask)
+                except Exception as e:          # one bad connection never stops the helper
+                    self.counts["handler_error"] += 1
+                    log("handler %s %s: %s" % (what, type(e).__name__, str(e)[:120]))
+                    if isinstance(c, Conn):
+                        self.close(c, "handler_error", rst=True)
+                if self.stop:
+                    break
+            if self.stop:
+                break
+            if self.sig is not None:
+                self.shutdown({signal.SIGHUP: "sighup", signal.SIGTERM: "sigterm"}.get(self.sig, "sigint"))
+                break
+            for cid, res in self.resolver.results():
+                try:
+                    self.on_resolved(cid, res)
+                except Exception as e:
+                    self.counts["handler_error"] += 1
+                    log("resolved %s: %s" % (type(e).__name__, str(e)[:120]))
+            self.housekeeping()
+        return self.rc
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    port = 0
+    if argv:
+        if len(argv) != 2 or argv[0] != "--listen" or not argv[1].startswith("tcp:127.0.0.1:"):
+            sys.stderr.write("usage: sw-tcp-helper.py [--listen tcp:127.0.0.1:<port>]\n")
+            return 2
+        p = argv[1].rsplit(":", 1)[1]
+        if not p.isdigit() or not 0 <= int(p) <= 65535:
+            sys.stderr.write("sw-tcp-helper: bad port\n")
+            return 2
+        port = int(p)
+    ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+    try:
+        ls.bind(("127.0.0.1", port))
+        ls.listen(1024)
+    except OSError as e:
+        sys.stdout.write(json.dumps({"type": "BYE", "why": "listen:%s" % type(e).__name__}) + "\n")
+        sys.stdout.flush()
+        return 2
+    ls.setblocking(False)
+    h = Helper(ls.getsockname()[1])
+    return h.serve(ls)
+
+
+if __name__ == "__main__":
+    rc = main()
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+    os._exit(rc)

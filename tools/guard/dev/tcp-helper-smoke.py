@@ -1,0 +1,1726 @@
+#!/usr/bin/env python3
+"""tcp-helper-smoke.py -- the driver of tcp-helper-smoke.sh. It runs INSIDE the
+namespace the wrapper creates (private user, mount, network and pid
+namespaces; uid 0 is the invoking user, uids 1 and 2 two subordinate ids), so
+nothing it starts can reach a real host or outlive it.
+
+Topology, all rootless:
+  L (the wrapper's netns, the laptop): this driver, the REAL sw-socks front
+     (uid 2, standing in for swtcp) on 127.0.0.1:1080, and the SOCKS clients.
+     /etc/hosts is a laptop fixture (split.test -> an in-scope address).
+  J (ip netns J, the jumpbox): the REAL sw-tcp-helper (uid 1, the operator's
+     jumpbox account) in its own mount namespace with a jumpbox fixture
+     /etc/hosts, nsswitch "files dns" and resolv.conf -> 127.0.0.1, where a
+     counting fixture DNS server answers (the resolver count is read there,
+     never from the helper). Its own addresses: lo and 10.200.0.1/30; a dummy
+     link drops SYNs to the filtered addresses; one address is `unreachable`.
+     The forward stand-in also runs here: it listens on sw-socks.py's
+     code-constant FWD_SOCK (a private /run) as uid 0 = operator_uid, its pid
+     is the front's master_pid (so the front's SO_PEERCRED check passes), and
+     it relays each connection to the helper's 127.0.0.1 port, as the
+     operator's ssh -L would.
+  T (ip netns T, the competition): echo listeners that count accepts.
+
+Every arm prints  ARM <group.sub> got="<reading>" want="<reading>" ok|MISMATCH
+Every go-red applies ONE control removal to a scratch copy (under /run/m,
+never the repo) of sw-tcp-helper.py (or, where named, sw-socks.py), runs that
+arm's group against it and prints
+  GORED <mutant> arm=<group.sub> landed=yes|NO clean="<r>" mutant="<r>" bites|DOES-NOT-BITE
+`landed` is read from what ran: the helper's HELLO `build` (or, in process,
+the module's BUILD; for the front, its status `build`) must be the sha256 of
+the mutant file, which must differ from the clean file's. A mutant reading
+that is `absent` or contains `error:` measured nothing and is DOES-NOT-BITE
+by construction (gored_bites, as socks-smoke). Groups that need short
+timers or small caps run a SHORT copy: the production file with only its
+constants replaced (short()), derived from whichever file is under test; no
+production knob exists.
+Last line: TCP-HELPER-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
+"""
+
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+SOCK = "/run/swarnam-tcp/fwd.sock"
+
+
+# ───────────────────────── forward stand-in mode ──────────────────────────
+
+def fwd_main(path, port):
+    """The operator's ssh -L stand-in: unix FWD_SOCK -> 127.0.0.1:port."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ls.bind(path)
+    os.chmod(path, 0o666)
+    ls.listen(4096)
+    sys.stdout.write("FWD ready\n")
+    sys.stdout.flush()
+
+    def pump(a, b):
+        try:
+            while True:
+                d = a.recv(65536)
+                if not d:
+                    break
+                b.sendall(d)
+        except OSError:
+            pass
+        try:
+            b.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def one(c):
+        try:
+            t = socket.create_connection(("127.0.0.1", port), timeout=5)
+            t.settimeout(None)
+        except OSError:
+            c.close()
+            return
+        th = threading.Thread(target=pump, args=(t, c), daemon=True)
+        th.start()
+        pump(c, t)
+        th.join()
+        c.close()
+        t.close()
+    while True:
+        c, _ = ls.accept()
+        threading.Thread(target=one, args=(c,), daemon=True).start()
+
+
+if len(sys.argv) > 1 and sys.argv[1] == "--fwd":
+    fwd_main(sys.argv[2], int(sys.argv[3]))
+    sys.exit(0)
+
+# ─────────────────────────────── setup ────────────────────────────────────
+
+SRC = sys.argv[1]           # sw-socks.py, swwindow.py, swcommon.py, sw-tcp-helper.py
+DEV = sys.argv[2]           # socks-client.py, tcp-helper-smoke.py
+ONLY = set(sys.argv[3].split(",")) if len(sys.argv) > 3 and sys.argv[3] else None
+
+G, M, D, FX, LOGS = "/run/g", "/run/m", "/run/d", "/run/fx", "/run/logs"
+NS_J, NS_T = "/run/netns/J", "/run/netns/T"
+TOKEN, SCOPE_F, CFG, STATUS = "/run/w/window.json", "/run/s/scope.json", "/run/c/cfg.json", "/run/st/status.json"
+FRONT = ("127.0.0.1", 1080)
+SELF = os.path.join(D, "tcp-helper-smoke.py")
+DEFAULT_SCOPE = {"allow": ["198.51.100.0/24", "10.200.0.0/30"], "deny": ["198.51.100.66/32"],
+                 "infra_tcp": ["192.0.2.5:7000"]}
+T_ADDRS = ["198.51.100.10", "198.51.100.20", "198.51.100.30", "198.51.100.31", "198.51.100.40",
+           "198.51.100.66", "198.51.100.77", "203.0.113.5", "192.0.2.5", "169.254.169.254"]
+T_LISTEN = [("198.51.100.10", 8080), ("203.0.113.5", 8080), ("198.51.100.66", 8080),
+            ("169.254.169.254", 80), ("198.51.100.30", 9100), ("198.51.100.31", 9100),
+            ("198.51.100.40", 9200), ("198.51.100.77", 8080), ("192.0.2.5", 7000)]
+J_LISTEN = [("127.0.0.2", 8080), ("10.200.0.1", 8080)]
+JB_HOSTS = """127.0.0.1 localhost
+169.254.169.254 floor.test
+127.0.0.2 lvh.test
+198.51.100.66 deny.test
+198.51.100.10 target.test
+203.0.113.5 offscope.test split.test
+::ffff:198.51.100.66 mapped.test
+::2 v6only.test
+"""
+LAP_HOSTS = "127.0.0.1 localhost\n198.51.100.10 split.test\n"
+DNS_A = {"dnsname.test": ["198.51.100.10"],
+         "multi.test": ["203.0.113.5", "198.51.100.66", "198.51.100.10"],
+         "filtmulti.test": ["198.51.100.99", "198.51.100.97", "198.51.100.96"],
+         "nodata.test": []}
+DNS_SLOW_S = 1.0
+
+
+def sh(*a):
+    subprocess.run(a, check=True, stdout=subprocess.DEVNULL)
+
+
+def setup():
+    sh("ip", "link", "set", "lo", "up")
+    sh("mount", "-t", "tmpfs", "-o", "mode=0755", "none", "/run")
+    for d, mode, uid in ((G, 0o755, 0), (M, 0o755, 0), (D, 0o755, 0), (FX, 0o755, 0),
+                         ("/run/swarnam-tcp", 0o755, 0), ("/run/w", 0o755, 0), ("/run/s", 0o755, 0),
+                         ("/run/c", 0o755, 0), ("/run/st", 0o755, 2), (LOGS, 0o777, 0),
+                         ("/run/wdiff", 0o755, 0)):
+        os.makedirs(d, exist_ok=True)
+        os.chown(d, uid, uid)
+        os.chmod(d, mode)
+    for f in ("sw-socks.py", "swwindow.py", "swcommon.py", "sw-tcp-helper.py"):
+        shutil.copyfile(os.path.join(SRC, f), os.path.join(G, f))
+        os.chmod(os.path.join(G, f), 0o644)
+    for f in ("socks-client.py", "tcp-helper-smoke.py"):
+        shutil.copyfile(os.path.join(DEV, f), os.path.join(D, f))
+        os.chmod(os.path.join(D, f), 0o644)
+    for name, text in (("hosts", JB_HOSTS), ("nss", "hosts: files dns\n"),
+                       ("resolv", "nameserver 127.0.0.1\noptions timeout:2 attempts:1\n"),
+                       ("lap-hosts", LAP_HOSTS)):
+        with open(os.path.join(FX, name), "w") as fh:
+            fh.write(text)
+        os.chmod(os.path.join(FX, name), 0o644)
+    sh("mount", "--bind", os.path.join(FX, "lap-hosts"), "/etc/hosts")   # the laptop's view
+    for n in ("J", "T"):
+        sh("ip", "netns", "add", n)
+    sh("ip", "link", "add", "vj", "netns", "J", "type", "veth", "peer", "name", "vt", "netns", "T")
+    for n, dev, a in (("J", "vj", "10.200.0.1/30"), ("T", "vt", "10.200.0.2/30")):
+        sh("ip", "-n", n, "link", "set", "lo", "up")
+        sh("ip", "-n", n, "addr", "add", a, "dev", dev)
+        sh("ip", "-n", n, "link", "set", dev, "up")
+    for a in T_ADDRS:
+        sh("ip", "-n", "T", "addr", "add", a + "/32", "dev", "lo")
+    sh("ip", "-n", "T", "route", "add", "default", "via", "10.200.0.1")
+    for net in ("198.51.100.0/24", "203.0.113.0/24", "192.0.2.0/24", "169.254.169.254/32"):
+        sh("ip", "-n", "J", "route", "add", net, "via", "10.200.0.2")
+    sh("ip", "-n", "J", "link", "add", "dum0", "type", "dummy")
+    sh("ip", "-n", "J", "link", "set", "dum0", "up")
+    for a in ("198.51.100.99", "198.51.100.97", "198.51.100.96"):       # filtered: SYNs dropped
+        sh("ip", "-n", "J", "route", "add", a + "/32", "dev", "dum0")
+    sh("ip", "-n", "J", "route", "add", "unreachable", "198.51.100.98/32")
+
+
+setup()
+sys.path.insert(0, G)
+import swwindow as W  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("socks_client", os.path.join(D, "socks-client.py"))
+SC = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(SC)
+
+
+def sha(p):
+    with open(p, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+CLEAN = os.path.join(G, "sw-tcp-helper.py")
+CLEAN_FRONT = os.path.join(G, "sw-socks.py")
+
+
+def in_ns(path, fn):
+    """fn() run on a thread that has joined netns `path` (sockets made there stay there)."""
+    box = {}
+
+    def run():
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            if hasattr(os, "setns"):
+                os.setns(fd, os.CLONE_NEWNET)
+            else:
+                import ctypes
+                if ctypes.CDLL(None, use_errno=True).setns(fd, 0x40000000) != 0:
+                    raise OSError(ctypes.get_errno(), "setns")
+        finally:
+            os.close(fd)
+        box["r"] = fn()
+    t = threading.Thread(target=run)
+    t.start()
+    t.join()
+    return box["r"]
+
+
+# ────────────────────────────── fixtures ──────────────────────────────────
+
+class Targets:
+    """Echo listeners counting accepts and bytes, keyed (ns, addr, port)."""
+
+    def __init__(self):
+        self.acc, self.bytes, self.lock, self.socks, self.open = {}, {}, threading.Lock(), {}, {}
+        for a in T_LISTEN:
+            self.listen("T", a)
+        for a in J_LISTEN:
+            self.listen("J", a)
+
+    def listen(self, ns, a):
+        def mk():
+            s = socket.socket()
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(a)
+            s.listen(256)
+            return s
+        s = in_ns(NS_J if ns == "J" else NS_T, mk)
+        k = (ns,) + a
+        self.acc.setdefault(k, 0)
+        self.bytes.setdefault(k, 0)
+        self.socks[k] = s
+        threading.Thread(target=self._accept, args=(s, k), daemon=True).start()
+
+    def unlisten(self, ns, a):
+        s = self.socks.pop((ns,) + a, None)
+        if s is not None:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            s.close()
+
+    def _accept(self, s, k):
+        while True:
+            try:
+                c, _ = s.accept()
+            except OSError:
+                return
+            with self.lock:
+                self.acc[k] += 1
+                self.open[k] = self.open.get(k, 0) + 1
+            threading.Thread(target=self._echo, args=(c, k), daemon=True).start()
+
+    def _echo(self, c, k):
+        try:
+            while True:
+                b = c.recv(65536)
+                if not b:
+                    break
+                with self.lock:
+                    self.bytes[k] += len(b)
+                c.sendall(b)
+        except OSError:
+            pass
+        c.close()
+        with self.lock:
+            self.open[k] -= 1
+
+    def live(self, ns, addr, port):
+        """Target-side connections still open (the target leg)."""
+        with self.lock:
+            return self.open.get((ns, addr, port), 0)
+
+    def a(self, ns, addr, port):
+        with self.lock:
+            return self.acc.get((ns, addr, port), 0)
+
+    def b(self, ns, addr, port):
+        with self.lock:
+            return self.bytes.get((ns, addr, port), 0)
+
+
+class DNS:
+    """The jumpbox's fixture resolver on J's 127.0.0.1:53: A records from
+    DNS_A, `rebind.test` alternating an in-scope and an off-limits answer,
+    `slow<n>.test` answered after DNS_SLOW_S, every other name NXDOMAIN.
+    It COUNTS queries per name: the resolver count arms read it here."""
+
+    def __init__(self):
+        def mk():
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.bind(("127.0.0.1", 53))
+            return s
+        self.s = in_ns(NS_J, mk)
+        self.q, self.lock = {}, threading.Lock()
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def count(self, name):
+        with self.lock:
+            return self.q.get(name, 0)
+
+    def _serve(self):
+        while True:
+            try:
+                data, peer = self.s.recvfrom(4096)
+            except OSError:
+                return
+            try:
+                self._one(data, peer)
+            except Exception:
+                pass
+
+    def _one(self, data, peer):
+        qid = data[:2]
+        off, labels = 12, []
+        while data[off]:
+            n = data[off]
+            labels.append(data[off + 1:off + 1 + n].decode("ascii").lower())
+            off += 1 + n
+        qend = off + 5
+        name = ".".join(labels)
+        qtype = struct.unpack(">H", data[off + 1:off + 3])[0]
+        with self.lock:
+            self.q[name] = self.q.get(name, 0) + 1
+            nth = self.q[name]
+        delay = 0.0
+        if name == "rebind.test":
+            ans = ["198.51.100.10"] if nth % 2 == 1 else ["203.0.113.5"]
+        elif re.fullmatch(r"slow\d+\.test", name):
+            ans, delay = ["198.51.100.10"], DNS_SLOW_S
+        else:
+            ans = DNS_A.get(name)
+        rcode = 3 if ans is None else 0
+        ans = (ans or []) if qtype == 1 else []
+        rr = b"".join(b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 0, 4) + socket.inet_aton(a) for a in ans)
+        resp = qid + struct.pack(">HHHHH", 0x8180 | rcode, 1, len(ans), 0, 0) + data[12:qend] + rr
+        if delay:
+            threading.Timer(delay, lambda: self.s.sendto(resp, peer)).start()
+        else:
+            self.s.sendto(resp, peer)
+
+
+TG = Targets()
+DNSQ = DNS()
+PROCS = []
+STATE = {"runs": []}
+LOGN = [0]
+
+
+def first_line(p, timeout=8.0):
+    r, _, _ = select.select([p.stdout], [], [], timeout)
+    return p.stdout.readline().decode(errors="replace").strip() if r else ""
+
+
+def logfile():
+    LOGN[0] += 1
+    return open(os.path.join(LOGS, "p%03d.log" % LOGN[0]), "wb")
+
+
+def stop(p):
+    if p is None or p.poll() is not None:
+        return
+    p.terminate()
+    try:
+        p.wait(3)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+
+
+def stop_all():
+    for p in PROCS:
+        stop(p)
+    PROCS.clear()
+    try:
+        os.unlink(SOCK)
+    except FileNotFoundError:
+        pass
+
+
+def put(path, data, mode=0o644, uid=0):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode())
+    os.chown(tmp, uid, uid)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def other_pid():
+    if "sleeper" not in STATE or STATE["sleeper"].poll() is not None:
+        STATE["sleeper"] = subprocess.Popen(["sleep", "1800"])
+    return STATE["sleeper"].pid
+
+
+class Helper:
+    """One real sw-tcp-helper in J, its stdout parsed, its stdin ours."""
+
+    def __init__(self, prog, uid=1, nofile=256, no_ctypes=False, argv=("--listen", "tcp:127.0.0.1:0")):
+        """no_ctypes: run the file through an exec bootstrap (as a stdin
+        payload would be) with `import ctypes` made to fail."""
+        run = ('python3 -I -c "$1" "$0"' if no_ctypes else 'python3 -I "$0"') + "".join(" " + a for a in argv)
+        script = ("mount --bind {fx}/hosts /etc/hosts && mount --bind {fx}/nss /etc/nsswitch.conf && "
+                  "mount --bind {fx}/resolv /etc/resolv.conf && ulimit -Sn {n} && "
+                  "exec setpriv --reuid={u} --regid={u} --clear-groups {run}").format(fx=FX, n=nofile, u=uid, run=run)
+        err = logfile()
+        self.p = subprocess.Popen(["nsenter", "--net=" + NS_J, "unshare", "--mount", "sh", "-c", script, prog,
+                                   NO_CTYPES_BOOT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
+        err.close()
+        PROCS.append(self.p)
+        self.prog, self.frames, self.cv, self.n = prog, [], threading.Condition(), 0
+        threading.Thread(target=self._read, daemon=True).start()
+        self.hello = self.wait(lambda f: f.get("type") == "HELLO", 8.0) or {}
+        if self.hello.get("build"):           # only a run that said HELLO shows what ran
+            STATE["runs"].append(("helper", prog, self.hello.get("build")))
+        self.port = int(self.hello["listen"].rsplit(":", 1)[1]) if self.hello.get("listen") else None
+        self.fwd = None
+        if self.port:
+            err = logfile()
+            self.fwd = subprocess.Popen(["nsenter", "--net=" + NS_J, "python3", "-I", SELF, "--fwd", SOCK,
+                                         str(self.port)], stdout=subprocess.PIPE, stderr=err)
+            err.close()
+            PROCS.append(self.fwd)
+            assert first_line(self.fwd) == "FWD ready"
+
+    def _read(self):
+        for line in self.p.stdout:
+            try:
+                f = json.loads(line.decode("ascii"))
+            except ValueError:
+                f = {"type": "_garbage", "line": line[:80].decode(errors="replace")}
+            with self.cv:
+                self.frames.append(f)
+                self.cv.notify_all()
+        with self.cv:
+            self.frames.append({"type": "_EOF"})
+            self.cv.notify_all()
+
+    def wait(self, pred, timeout, start=0):
+        end = time.monotonic() + timeout
+        i = start
+        with self.cv:
+            while True:
+                while i < len(self.frames):
+                    if pred(self.frames[i]):
+                        return self.frames[i]
+                    i += 1
+                left = end - time.monotonic()
+                if left <= 0:
+                    return None
+                self.cv.wait(left)
+
+    def raw(self, b):
+        try:
+            self.p.stdin.write(b)
+            self.p.stdin.flush()
+        except (OSError, ValueError):
+            pass
+
+    def send(self, d, of=None, timeout=3.0):
+        mark = len(self.frames)
+        self.raw(json.dumps(d).encode() + b"\n")
+        if of is None:
+            return None
+        return self.wait(lambda f: f.get("type") in ("ACK", "REJECT", "REFUSED") and
+                         (f.get("of") == of or f.get("type") == "REJECT"), timeout, mark)
+
+    def ping(self, timeout=3.0):
+        self.n += 1
+        n, mark = self.n, len(self.frames)
+        self.raw(json.dumps({"type": "PING", "n": n}).encode() + b"\n")
+        return self.wait(lambda f: f.get("type") == "PONG" and f.get("n") == n, timeout, mark) or {}
+
+    def counts(self):
+        return self.ping().get("counts", {})
+
+    def scope(self, sc=None, gen="g1"):
+        d = dict(type="SCOPE", v=1, gen_id=gen, **(sc or DEFAULT_SCOPE))
+        return self.send(d, of="SCOPE")
+
+    def window(self, state="OPEN", rem=3600.0, eid="e1", frame=None):
+        return self.send(frame or wopen(rem, eid, state), of="WINDOW")
+
+    def close_stdin(self):
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
+
+    def bye(self, timeout=2.0):
+        return self.wait(lambda f: f.get("type") == "BYE", timeout) or {}
+
+
+NO_CTYPES_BOOT = ("import sys; sys.modules['ctypes'] = None; p = sys.argv[1]; sys.argv = sys.argv[1:]; "
+                  "g = {'__name__': '__main__', '__file__': p}; exec(compile(open(p).read(), p, 'exec'), g)")
+
+
+def wopen(rem=3600.0, eid="e1", state="OPEN"):
+    t = time.time()
+    if state in ("OPEN", "CLOSING"):
+        return {"type": "WINDOW", "state": state, "remaining_s": rem, "end_wall": t + rem,
+                "laptop_wall_high": t, "extend_id": eid}
+    if state == "ABSENT":
+        return {"type": "WINDOW", "state": "ABSENT", "extend_id": eid}
+    return {"type": "WINDOW", "state": state}
+
+
+def helpers_alive():
+    """Live (non-zombie) processes running any sw-tcp-helper copy."""
+    n = 0
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                cmd = f.read()
+            with open("/proc/%s/stat" % pid) as f:
+                st = f.read().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            continue
+        if b"sw-tcp-helper" in cmd and st not in ("Z", "X"):
+            n += 1
+    return n
+
+
+def tok_open(end_in=3600):
+    now = int(time.time())
+    put(TOKEN, json.dumps(W.mint("/run/w", (now - 60, now + end_in))))
+
+
+def front_scope(sc=None, gen="g1"):
+    d = dict(v=1, gen_id=gen, **(sc or DEFAULT_SCOPE))
+    put(SCOPE_F, json.dumps(d))
+
+
+def front(prog, master_pid, **over):
+    cfg = {"listen": "%s:%d" % FRONT, "scope": SCOPE_F, "window_token": TOKEN, "status": STATUS,
+           "operator_uid": 0, "master_pid": master_pid}
+    cfg.update(over)
+    try:
+        os.unlink(STATUS)
+    except FileNotFoundError:
+        pass
+    put(CFG, json.dumps(cfg))
+    err = logfile()
+    p = subprocess.Popen(["setpriv", "--reuid=2", "--regid=2", "--clear-groups", "python3", "-I", prog,
+                          "--config", CFG], stdout=subprocess.PIPE, stderr=err)
+    err.close()
+    PROCS.append(p)
+    p.line = first_line(p)
+    if p.line.startswith("SW-SOCKS verdict=PASS"):
+        STATE["runs"].append(("front", prog, status().get("build")))
+    return p
+
+
+def status():
+    try:
+        with open(STATUS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def wait_status(pred, timeout=3.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        st = status()
+        if st and pred(st):
+            return st
+        time.sleep(0.1)
+    return status()
+
+
+def up(hp, fp=None, sc=None, win=True, with_front=True, nofile=256):
+    """A helper with SCOPE and an OPEN WINDOW pushed, and (by default) the
+    real front in front of it with an open laptop token and the same scope."""
+    h = Helper(hp, nofile=nofile)
+    if sc is not False:
+        h.scope(sc)
+    if win:
+        h.window()
+    f = None
+    if with_front:
+        tok_open()
+        front_scope(sc if sc else None)
+        f = front(fp or CLEAN_FRONT, h.fwd.pid if h.fwd else other_pid())
+    return h, f
+
+
+def via(host, port, name=True, timeout=12.0):
+    """(rep, bnd, sock) through the real front; never raises."""
+    try:
+        return SC.connect(FRONT, host, port, name=name, timeout=timeout)
+    except OSError:
+        return "noconn", "-", None
+
+
+def frame(atype, addr, port, seq=7):
+    body = socket.inet_aton(addr) if atype == 1 else (addr if isinstance(addr, bytes) else addr.encode())
+    return b"SWT1" + struct.pack(">IBB", seq, atype, len(body)) + body + struct.pack(">H", port)
+
+
+def direct(data, timeout=6.0):
+    """Raw bytes to the helper through the forward; (status, reason, resolved) or None, and the socket."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(SOCK)
+        s.sendall(data)
+    except OSError:
+        return None, s
+    r = SC.recv_exact(s, 14, timeout)
+    if len(r) < 14 or r[:4] != b"SWR1":
+        return None, s
+    return (r[8], r[9], socket.inet_ntoa(r[10:14])), s
+
+
+def dq(data, timeout=6.0):
+    """'<status>/<reason>' (or 'none') for one direct frame; the socket closed."""
+    r, s = direct(data, timeout)
+    s.close()
+    return "none" if r is None else "%d/%d" % (r[0], r[1])
+
+
+def eof_time(s, timeout):
+    t0 = time.monotonic()
+    end = t0 + timeout
+    while time.monotonic() < end:
+        r, _, _ = select.select([s], [], [], max(0.0, end - time.monotonic()))
+        if not r:
+            return None
+        try:
+            if not s.recv(65536):
+                return time.monotonic() - t0
+        except OSError:
+            return time.monotonic() - t0
+    return None
+
+
+def echo_ok(s):
+    try:
+        s.sendall(b"ping\n")
+        return SC.recv_exact(s, 5, 2.0) == b"ping\n"
+    except OSError:
+        return False
+
+
+def ring_dst(prefix, timeout=2.5):
+    def hit(x):
+        return [e for e in x.get("ring", []) if str(e.get("dst", "")).startswith(prefix)]
+    st = wait_status(lambda x: bool(hit(x)), timeout)
+    h = hit(st)
+    return h[-1] if h else {}
+
+
+def degenerate(reading):
+    return (reading == "absent" or "error:" in reading
+            or re.search(r"(^|[ =])absent( |$)", reading) is not None)
+
+
+def gored_bites(landed, pairs):
+    return bool(landed) and all(not degenerate(got) and got != want for got, want in pairs)
+
+
+SHORT = [("\nSTALE_S = 120.0 ", "\nSTALE_S = 2.0 "), ("\nEXIT_STALE_S = 900.0 ", "\nEXIT_STALE_S = 6.0 "),
+         ("\nEND_GRACE_S = 30.0 ", "\nEND_GRACE_S = 2.0 "), ("\nDATA_MAX = 768 ", "\nDATA_MAX = 8 "),
+         ("\nBUSY_MAX = 64 ", "\nBUSY_MAX = 4 "), ("\nDNS_THREADS = 8 ", "\nDNS_THREADS = 2 "),
+         ("\nDNS_QUEUE_MAX = 64 ", "\nDNS_QUEUE_MAX = 2 "), ("\nDNS_RATE = 20.0 ", "\nDNS_RATE = 5.0 "),
+         ("\nDNS_BURST = 40.0", "\nDNS_BURST = 10.0")]
+
+
+def short(prog):
+    """The file under test with ONLY its constants shortened (a scratch copy
+    beside it; never a production knob)."""
+    with open(prog) as f:
+        s = f.read()
+    for old, new in SHORT:
+        if s.count(old) != 1:
+            raise RuntimeError("short anchor %r count=%d" % (old.strip(), s.count(old)))
+        s = s.replace(old, new)
+    d = os.path.join(os.path.dirname(prog), "short")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, "sw-tcp-helper.py")
+    with open(p, "w") as f:
+        f.write(s)
+    os.chmod(d, 0o755)
+    os.chmod(p, 0o644)
+    return p
+
+
+# ──────────────────────────────── groups ──────────────────────────────────
+
+def g_sb3(hp, fp=None):
+    """Pentest SB3 repro: a name resolving to a floor or a deny address is
+    refused with 0 accepts at the target, even where the scope (an operator
+    mistake) allows the floor net. N4 d precedence: floor+local is scope."""
+    out = {}
+    sc = dict(DEFAULT_SCOPE, allow=DEFAULT_SCOPE["allow"] + ["169.254.0.0/16"])
+    h, f = up(hp, fp, sc=sc)
+
+    def probe(name, port, key):
+        a0 = TG.a(*key)
+        rep, _b, s = via(name, port)
+        if s:
+            s.close()
+        time.sleep(0.2)
+        return "rep=%s acc=%d" % (rep, TG.a(*key) - a0)
+    out["floor_name"] = (probe("floor.test", 80, ("T", "169.254.169.254", 80)), "rep=02 acc=0")
+    out["deny_name"] = (probe("deny.test", 8080, ("T", "198.51.100.66", 8080)), "rep=02 acc=0")
+    out["mapped_name"] = (probe("mapped.test", 8080, ("T", "198.51.100.66", 8080)), "rep=02 acc=0")
+    r = probe("lvh.test", 8080, ("J", "127.0.0.2", 8080))
+    e = ring_dst("lvh.test")
+    out["floor_and_local"] = ("%s reason=%s" % (r, e.get("reason")), "rep=02 acc=0 reason=scope_denied/scope")
+    a0 = TG.a("T", "198.51.100.10", 8080)
+    rep, bnd, s = via("target.test", 8080)
+    ok = echo_ok(s) if s else False
+    if s:
+        s.close()
+    out["in_scope"] = ("rep=%s bnd=%s acc=%d echo=%s" % (rep, bnd, TG.a("T", "198.51.100.10", 8080) - a0,
+                                                         "ok" if ok else "no"),
+                       "rep=00 bnd=198.51.100.10:8080 acc=1 echo=ok")
+    return out
+
+
+def g_names(hp, fp=None):
+    """T4, T4b (A2.3 directly: the laptop resolves split.test in scope, the
+    jumpbox off-limits), T5 multi-address, N4 a (no second resolution), H3."""
+    out = {}
+    h, f = up(hp, fp)
+
+    def acc(*k):
+        return TG.a("T", *k)
+    a203 = acc("203.0.113.5", 8080)
+    rep, _b, s = via("offscope.test", 8080)
+    s and s.close()
+    time.sleep(0.2)
+    out["t4"] = ("rep=%s acc203=%d" % (rep, acc("203.0.113.5", 8080) - a203), "rep=02 acc203=0")
+    lap = socket.gethostbyname("split.test")
+    a203, a10 = acc("203.0.113.5", 8080), acc("198.51.100.10", 8080)
+    rep, _b, s = via("split.test", 8080)
+    s and s.close()
+    time.sleep(0.2)
+    out["t4b"] = ("laptop=%s rep=%s acc203=%d acc10=%d" % (lap, rep, acc("203.0.113.5", 8080) - a203,
+                                                           acc("198.51.100.10", 8080) - a10),
+                  "laptop=198.51.100.10 rep=02 acc203=0 acc10=0")
+    a203, a66, a10 = acc("203.0.113.5", 8080), acc("198.51.100.66", 8080), acc("198.51.100.10", 8080)
+    rep, bnd, s = via("multi.test", 8080)
+    s and s.close()
+    time.sleep(0.2)
+    out["t5"] = ("rep=%s bnd=%s acc203=%d acc66=%d acc10=%d" % (
+        rep, bnd, acc("203.0.113.5", 8080) - a203, acc("198.51.100.66", 8080) - a66,
+        acc("198.51.100.10", 8080) - a10), "rep=00 bnd=198.51.100.10:8080 acc203=0 acc66=0 acc10=1")
+    q0, a203, a10 = DNSQ.count("rebind.test"), acc("203.0.113.5", 8080), acc("198.51.100.10", 8080)
+    rep, bnd, s = via("rebind.test", 8080)
+    s and s.close()
+    time.sleep(0.2)
+    out["n4a_no_reresolve"] = ("rep=%s acc10=%d acc203=%d queries=%d" % (
+        rep, acc("198.51.100.10", 8080) - a10, acc("203.0.113.5", 8080) - a203,
+        DNSQ.count("rebind.test") - q0), "rep=00 acc10=1 acc203=0 queries=1")
+    q0 = DNSQ.count("0xc6.51.100.10") + DNSQ.count("0x7f.1")
+    r1 = dq(frame(3, "0xc6.51.100.10", 8080))
+    r2 = dq(frame(3, "0x7f.1", 8080))
+    out["h3_numeric"] = ("in_scope=%s floor=%s dns=%d" % (r1, r2, DNSQ.count("0xc6.51.100.10")
+                                                          + DNSQ.count("0x7f.1") - q0),
+                         "in_scope=0/0 floor=4/2 dns=0")
+    return out
+
+
+def g_w5a(hp, fp=None):
+    """T8 W5a, B5 unknown state, F4 no scope, FL6 monotone, CLOSED for life."""
+    out = {}
+    h = Helper(hp)
+    h.scope()
+    a0 = TG.a("T", "198.51.100.10", 8080)
+    r = dq(frame(1, "198.51.100.10", 8080))
+    time.sleep(0.2)
+    out["none_yet"] = ("%s acc=%d" % (r, TG.a("T", "198.51.100.10", 8080) - a0), "4/1 acc=0")
+    stop_all()
+    h = Helper(hp)
+    h.window()
+    a0 = TG.a("T", "198.51.100.10", 8080)
+    r = dq(frame(1, "198.51.100.10", 8080))
+    time.sleep(0.2)
+    out["f4_no_scope"] = ("%s acc=%d" % (r, TG.a("T", "198.51.100.10", 8080) - a0), "4/3 acc=0")
+    stop_all()
+    h = Helper(hp)
+    h.scope()
+    h.window(state="CLOSED")
+    q0, a0 = DNSQ.count("dnsname.test"), TG.a("T", "198.51.100.10", 8080)
+    r = dq(frame(3, "dnsname.test", 8080))
+    time.sleep(0.4)
+    out["t8"] = ("%s resolves=%d acc=%d" % (r, DNSQ.count("dnsname.test") - q0,
+                                            TG.a("T", "198.51.100.10", 8080) - a0), "4/1 resolves=0 acc=0")
+    stop_all()
+    for state, sub in (("WEIRD", "b5_unknown"), ("MISSING", "b5_missing"), (None, "malformed")):
+        h = Helper(hp)
+        h.scope()
+        h.window()
+        r, s = direct(frame(1, "198.51.100.30", 9100))
+        if state is None:
+            h.send({"type": "WINDOW", "state": "OPEN", "remaining_s": 60, "end_wall": time.time() + 60,
+                    "laptop_wall_high": time.time()}, of="WINDOW")          # no extend_id
+        else:
+            h.send({"type": "WINDOW", "state": state}, of="WINDOW")
+        t = eof_time(s, 2.0)
+        s.close()
+        new = dq(frame(1, "198.51.100.10", 8080))
+        h.window()
+        again = dq(frame(1, "198.51.100.10", 8080))
+        out[sub] = ("open=%s eof=%s new=%s reopen=%s" % ("none" if r is None else "%d/%d" % r[:2],
+                                                         "yes" if t is not None else "no", new, again),
+                    "open=0/0 eof=yes new=4/1 reopen=0/0")
+        stop_all()
+    h = Helper(hp)
+    h.scope()
+    h.window(rem=1.5, eid="e1")
+    h.window(rem=3600.0, eid="e1")
+    time.sleep(2.0)
+    same = dq(frame(1, "198.51.100.10", 8080))
+    stop_all()
+    h = Helper(hp)
+    h.scope()
+    h.window(rem=1.5, eid="e1")
+    h.window(rem=3600.0, eid="e2")
+    time.sleep(2.0)
+    new = dq(frame(1, "198.51.100.10", 8080))
+    out["fl6_monotone"] = ("same_id=%s new_id=%s" % (same, new), "same_id=4/1 new_id=0/0")
+    stop_all()
+    h = Helper(hp)
+    h.scope()
+    h.window()
+    h.window(state="CLOSED")
+    h.window(eid="e2")
+    closed = dq(frame(1, "198.51.100.10", 8080))
+    stop_all()
+    h = Helper(hp)
+    h.scope()
+    h.window(rem=1.0)
+    time.sleep(1.4)
+    h.window(eid="e2")
+    passed = dq(frame(1, "198.51.100.10", 8080))
+    out["closed_for_life"] = ("closed_then_open=%s passed_then_extend=%s" % (closed, passed),
+                              "closed_then_open=4/1 passed_then_extend=4/1")
+    return out
+
+
+def g_tierb(hp, fp=None):
+    """T9: the helper's own timer closes an open relay at its deadline (the
+    laptop token stays open, so only the helper can close it)."""
+    out = {}
+    h, f = up(hp, fp, win=False)
+    h.window(rem=3.0)
+    t0 = time.monotonic()
+    rep, _b, s = via("198.51.100.30", 9100, name=False)
+    t = eof_time(s, 6.0) if s else None
+    el = time.monotonic() - t0                 # from the WINDOW push to the relay's EOF
+    if s:
+        s.close()
+    time.sleep(0.3)
+    tgt = TG.live("T", "198.51.100.30", 9100)
+    rep2, _b2, s2 = via("198.51.100.10", 8080, name=False)
+    s2 and s2.close()
+    c = h.counts()
+    timers = "yes" if c.get("timer_fired_boot", 0) >= 1 else "no"
+    ontime = "ontime" if (t is not None and 2.5 <= el <= 3.8) else ("none" if t is None else "late:%.1f" % el)
+    out["t9"] = ("rep=%s eof=%s target_leg_open=%d after=%s timer_fired=%s tier_b=%s" % (
+        rep, ontime, tgt, rep2, timers, h.hello.get("tier_b")),
+        "rep=00 eof=ontime target_leg_open=0 after=02 timer_fired=yes tier_b=timerfd:boottime+realtime")
+    stop_all()
+    h = Helper(hp, no_ctypes=True)                  # tick-only Tier B, reported (FL8)
+    h.scope()
+    h.window(rem=2.0)
+    t0 = time.monotonic()
+    r, s = direct(frame(1, "198.51.100.30", 9100))
+    t = eof_time(s, 4.0)
+    el = time.monotonic() - t0
+    s.close()
+    out["no_ctypes_tick"] = ("open=%s eof=%s tier_b=%s build_ok=%s" % (
+        "none" if r is None else "%d/%d" % r[:2], "ontime" if (t is not None and 1.7 <= el <= 2.8) else
+        ("none" if t is None else "%.1f" % el), h.hello.get("tier_b"),
+        "yes" if h.hello.get("build") == sha(hp) else "no"), "open=0/0 eof=ontime tier_b=tick build_ok=yes")
+    return out
+
+
+def g_g1stale(hp, fp=None):
+    """G1 (operator ruling C), on a SHORT copy (STALE_S 2): staleness closes
+    relays and refuses; a fresh refresh reopens."""
+    out = {}
+    h, f = up(short(hp), fp)
+    h.window()                                 # the last refresh: staleness counts from here
+    t0 = time.monotonic()
+    rep, _b, s = via("198.51.100.30", 9100, name=False)
+    t = eof_time(s, 4.0) if s else None
+    el = time.monotonic() - t0
+    if s:
+        s.close()
+    rep2, _b2, s2 = via("198.51.100.10", 8080, name=False)
+    s2 and s2.close()
+    out["stale_closes"] = ("rep=%s eof=%s new=%s" % (rep, "yes" if (t is not None and 1.5 <= el <= 3.0)
+                                                     else ("no" if t is None else "early:%.1f" % el), rep2),
+                           "rep=00 eof=yes new=02")
+    h.window()
+    rep3, _b3, s3 = via("198.51.100.10", 8080, name=False)
+    s3 and s3.close()
+    out["refresh_reopens"] = ("rep=%s" % rep3, "rep=00")
+    return out
+
+
+def g_g1exit(hp, fp=None):
+    """G1 exit bound, SHORT copy (EXIT_STALE_S 6): measured from the LAST
+    refresh, not from start; process count 0 afterwards."""
+    out = {}
+    h = Helper(short(hp))
+    h.scope()
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 4.0:
+        h.window()
+        time.sleep(1.0)
+    while time.monotonic() - t0 < 7.0:
+        time.sleep(0.1)
+    alive7 = "yes" if h.p.poll() is None else "no"
+    while time.monotonic() - t0 < 11.5:
+        time.sleep(0.1)
+    h.p.poll()
+    out["exit_stale"] = ("alive_at_7=%s procs_at_11.5=%d why=%s rc=%s" % (
+        alive7, helpers_alive(), h.bye(0.5).get("why"), h.p.poll()),
+        "alive_at_7=yes procs_at_11.5=0 why=stale_exit rc=3")
+    return out
+
+
+def g_g1end(hp, fp=None):
+    """G1 window end plus grace, SHORT copy (END_GRACE_S 2): exits 2 s after
+    the window latched, refreshes notwithstanding; and after a pushed CLOSED."""
+    out = {}
+    h = Helper(short(hp))
+    h.scope()
+    fr = wopen(2.0)
+    t0 = time.monotonic()
+    alive3 = None
+    while time.monotonic() - t0 < 5.5:
+        h.send(fr)                              # refreshes keep coming; no ACK awaited
+        time.sleep(0.4)
+        if alive3 is None and time.monotonic() - t0 >= 3.0:
+            alive3 = "yes" if h.p.poll() is None else "no"
+    h.p.poll()
+    out["exit_window_end"] = ("alive_at_3=%s procs_at_5.5=%d why=%s rc=%s" % (
+        alive3, helpers_alive(), h.bye(0.5).get("why"), h.p.poll()),
+        "alive_at_3=yes procs_at_5.5=0 why=window_end rc=4")
+    stop_all()
+    h = Helper(short(hp))
+    h.scope()
+    h.window()
+    h.window(state="CLOSED")
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 3.5:
+        h.send(wopen(state="CLOSED"))
+        time.sleep(0.4)
+    h.p.poll()
+    out["closed_exit"] = ("procs_at_3.5=%d why=%s" % (helpers_alive(), h.bye(0.5).get("why")),
+                          "procs_at_3.5=0 why=window_end")
+    return out
+
+
+def g_g1eof(hp, fp=None):
+    """Stdin EOF and SIGHUP: everything closed, exit at once (SHORT copy, so
+    a mutant that ignores them is still bounded)."""
+    out = {}
+    h, f = up(short(hp), fp)
+    rep, _b, s = via("198.51.100.30", 9100, name=False)
+    h.close_stdin()
+    t = eof_time(s, 1.5) if s else None
+    if s:
+        s.close()
+    time.sleep(0.3)
+    h.p.poll()
+    out["eof_exit"] = ("rep=%s relay_eof=%s procs_at_1=%d why=%s" % (
+        rep, "yes" if t is not None else "no", helpers_alive(), h.bye(0.3).get("why")),
+        "rep=00 relay_eof=yes procs_at_1=0 why=eof")
+    stop_all()
+    h = Helper(short(hp))
+    h.scope()
+    h.window()
+    os.kill(h.p.pid, signal.SIGHUP)
+    time.sleep(1.0)
+    h.p.poll()
+    out["hup_exit"] = ("procs_at_1=%d why=%s" % (helpers_alive(), h.bye(0.3).get("why")),
+                       "procs_at_1=0 why=sighup")
+    return out
+
+
+def g_consts(hp, fp=None):
+    """The production numbers, as the shipped file reports them (H7, H9), and
+    no knob (Shielding B7 applied to the helper): an extra argument is
+    refused, and the file reads no environment at all."""
+    h = Helper(hp, argv=("--listen", "tcp:127.0.0.1:0", "--stale-s", "100000"))
+    try:
+        rc = h.p.wait(3)
+    except subprocess.TimeoutExpired:
+        rc = "running"
+    stop_all()
+    with open(hp) as fh:
+        src = fh.read()
+    env_reads = len(re.findall(r"\benviron\b|\bgetenv\b|\benvironb\b", src))
+    knob = ("extra_arg=%s env_reads=%d" % ("refused" if rc == 2 else "rc:%s" % rc, env_reads),
+            "extra_arg=refused env_reads=0")
+    h = Helper(hp)
+    x = h.hello
+    return {"no_knob": knob, "hello": ("stale_s=%s exit_stale_s=%s end_grace_s=%s attempt_s=%s total_s=%s resolve_s=%s "
+                      "frame_s=%s tier_b=%s" % (x.get("stale_s"), x.get("exit_stale_s"), x.get("end_grace_s"),
+                                                x.get("connect_attempt_s"), x.get("connect_total_s"),
+                                                x.get("resolve_budget_s"), x.get("frame_s"), x.get("tier_b")),
+                      "stale_s=120.0 exit_stale_s=900.0 end_grace_s=30.0 attempt_s=1.5 total_s=4.5 "
+                      "resolve_s=3.0 frame_s=5.0 tier_b=timerfd:boottime+realtime")}
+
+
+MALFORMED_ROWS = [
+    ("bad_magic", b"SWT2" + frame(1, "198.51.100.10", 8080)[4:]),
+    ("json_line", b'{"type":"SCOPE","v":1}\n'),
+    ("atype_f0", b"SWT1" + struct.pack(">IBB", 7, 0xF0, 4) + socket.inet_aton("198.51.100.10") + b"\x1f\x90"),
+    ("atype_4", b"SWT1" + struct.pack(">IBB", 7, 4, 16) + b"\0" * 16 + b"\x1f\x90"),
+    ("alen_5", b"SWT1" + struct.pack(">IBB", 7, 1, 5) + b"\xc6\x33\x64\x0a\x00" + b"\x1f\x90"),
+    ("alen_0", b"SWT1" + struct.pack(">IBB", 7, 3, 0) + b"\x1f\x90"),
+    ("name_space", frame(3, b"a b.test", 8080)),
+    ("name_trailing_dot", frame(3, b"target.test.", 8080)),
+    ("port0", frame(1, "198.51.100.10", 0)),
+]
+
+
+def g_frames(hp, fp=None):
+    """T19 hostile frames and Pentest F3 (bytes after a refused frame never
+    reach any target, a pipelined second frame is never acted on)."""
+    out = {}
+    h, f = up(hp, fp, with_front=False)
+    a203, a10, b10 = TG.a("T", "203.0.113.5", 8080), TG.a("T", "198.51.100.10", 8080), TG.b("T", "198.51.100.10", 8080)
+    # a refused frame, then a pipelined frame for an ADMITTED target, then data for it
+    data = frame(1, "203.0.113.5", 8080) + frame(1, "198.51.100.10", 8080) + b"x" * 100
+    r, s = direct(data)
+    time.sleep(0.6)
+    s.close()
+    out["f3_pipelined"] = ("reply=%s acc203=%d acc10=%d bytes10=%d" % (
+        "none" if r is None else "%d/%d" % r[:2], TG.a("T", "203.0.113.5", 8080) - a203,
+        TG.a("T", "198.51.100.10", 8080) - a10, TG.b("T", "198.51.100.10", 8080) - b10),
+        "reply=4/2 acc203=0 acc10=0 bytes10=0")
+    r1, s1 = direct(frame(3, "deny.test", 8080))
+    s1.close()
+    r2, s2 = direct(frame(1, "203.0.113.5", 8080))
+    s2.close()
+    out["f11_zero_address"] = ("name=%s addr=%s" % ("none" if r1 is None else "%d/%d/%s" % r1,
+                                                    "none" if r2 is None else "%d/%d/%s" % r2),
+                               "name=4/2/0.0.0.0 addr=4/2/0.0.0.0")
+    m0 = h.counts().get("malformed", 0)
+    closed = 0
+    bad = []
+    for name, data in MALFORMED_ROWS:
+        r, s = direct(data, timeout=2.0)
+        t = eof_time(s, 1.0) if r is None else None
+        s.close()
+        if r is None and t is not None:
+            closed += 1
+        else:
+            bad.append(name)
+    out["rows"] = ("closed_noreply=%d/%d malformed=+%d bad=%s" % (
+        closed, len(MALFORMED_ROWS), h.counts().get("malformed", 0) - m0, ",".join(bad) or "-"),
+        "closed_noreply=%d/%d malformed=+%d bad=-" % ((len(MALFORMED_ROWS),) * 3))
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(SOCK)
+    s.sendall(frame(1, "198.51.100.10", 8080)[:6])
+    t = eof_time(s, 7.0)
+    s.close()
+    out["slow_frame"] = ("closed=%s" % ("none" if t is None else ("ontime" if 4.5 <= t <= 6.0 else "%.1f" % t)),
+                         "closed=ontime")
+    return out
+
+
+def g_ctrl(hp, fp=None):
+    """T20 control channel: a SCOPE with one bad entry is rejected WHOLE and
+    leaves no scope; oversize; a corrupt line fails closed; LISTEN refused."""
+    out = {}
+    h, f = up(hp, fp, with_front=False)
+    before = dq(frame(1, "198.51.100.10", 8080))
+    r, s = direct(frame(1, "198.51.100.30", 9100))
+    ack = h.send(dict(type="SCOPE", v=1, gen_id="g2", allow=["198.51.100.0/24", "198.51.100.0/33"],
+                      deny=[], infra_tcp=[]), of="SCOPE") or {}
+    t = eof_time(s, 1.5)
+    s.close()
+    after = dq(frame(1, "198.51.100.10", 8080))
+    st = h.ping().get("scope", {}).get("state")
+    out["bad_entry"] = ("before=%s ack_ok=%s relay_eof=%s after=%s state=%s" % (
+        before, ack.get("ok"), "yes" if t is not None else "no", after, st),
+        "before=0/0 ack_ok=False relay_eof=yes after=4/3 state=invalid")
+    h.scope()
+    h.raw(b'{"type":"SCOPE","pad":"' + b"x" * ((1 << 20) + 8192) + b'"}\n')
+    ack = h.wait(lambda x: x.get("type") == "ACK" and x.get("why") == "oversize", 3.0)
+    out["oversize"] = ("ack=%s after=%s" % ("oversize" if ack else "none", dq(frame(1, "198.51.100.10", 8080))),
+                       "ack=oversize after=4/3")
+    h.scope()
+    h.window()
+    mark = len(h.frames)
+    h.raw(b"this is not a frame\n")
+    rej = h.wait(lambda x: x.get("type") == "REJECT", 2.0, mark)
+    after = dq(frame(1, "198.51.100.10", 8080))
+    h.scope()
+    h.window()
+    rec = dq(frame(1, "198.51.100.10", 8080))
+    out["corrupt"] = ("reject=%s after=%s recovered=%s" % ("yes" if rej else "no", after, rec),
+                      "reject=yes after=4/1 recovered=0/0")
+    h.raw(b"[" * 100000 + b"\n")
+    after = dq(frame(1, "198.51.100.10", 8080))
+    out["deep_nesting"] = ("alive=%s after=%s" % ("yes" if h.p.poll() is None else "no", after),
+                           "alive=yes after=4/1")
+    ref = h.send({"type": "LISTEN", "port": 4444}, of="LISTEN") or {}
+    pong = h.ping()
+    out["listen_and_ping"] = ("listen=%s:%s pong_n=%s counts=%s" % (
+        ref.get("type"), ref.get("reason"), pong.get("n"), "yes" if "accepted" in pong.get("counts", {}) else "no"),
+        "listen=REFUSED:listen_unavailable pong_n=%d counts=yes" % h.n)
+    return out
+
+
+def g_local(hp, fp=None):
+    """Pentest F2: an address local to the jumpbox is refused, evaluated per
+    request: one added AFTER start is refused from the next request on."""
+    out = {}
+    h, f = up(hp, fp, with_front=False)
+    a0 = TG.a("J", "10.200.0.1", 8080)
+    r = dq(frame(1, "10.200.0.1", 8080))
+    time.sleep(0.2)
+    out["preexisting"] = ("%s acc=%d" % (r, TG.a("J", "10.200.0.1", 8080) - a0), "4/4 acc=0")
+    before = dq(frame(1, "198.51.100.77", 8080))
+    sh("ip", "-n", "J", "addr", "add", "198.51.100.77/32", "dev", "lo")
+    try:
+        TG.listen("J", ("198.51.100.77", 8080))
+        aj, at = TG.a("J", "198.51.100.77", 8080), TG.a("T", "198.51.100.77", 8080)
+        after = dq(frame(1, "198.51.100.77", 8080))
+        time.sleep(0.2)
+        out["added_after_start"] = ("before=%s after=%s accJ=%d accT=%d" % (
+            before, after, TG.a("J", "198.51.100.77", 8080) - aj, TG.a("T", "198.51.100.77", 8080) - at),
+            "before=0/0 after=4/4 accJ=0 accT=0")
+    finally:
+        TG.unlisten("J", ("198.51.100.77", 8080))
+        sh("ip", "-n", "J", "addr", "del", "198.51.100.77/32", "dev", "lo")
+    a0 = TG.a("J", "127.0.0.2", 8080)
+    r = dq(frame(1, "127.0.0.2", 8080))
+    out["precedence_floor_local"] = ("%s acc=%d" % (r, TG.a("J", "127.0.0.2", 8080) - a0), "4/2 acc=0")
+    return out
+
+
+def g_recheck(hp, fp=None):
+    """Pentest gate B2: narrowing the scope closes the relay that now fails
+    H1 and keeps the one that still passes."""
+    out = {}
+    h, f = up(hp, fp, with_front=False)
+    r1, s1 = direct(frame(1, "198.51.100.30", 9100))
+    r2, s2 = direct(frame(1, "198.51.100.31", 9100))
+    ok0 = echo_ok(s1) and echo_ok(s2)
+    h.scope(dict(DEFAULT_SCOPE, deny=DEFAULT_SCOPE["deny"] + ["198.51.100.30/32"]), gen="g2")
+    t = eof_time(s1, 1.5)
+    kept = echo_ok(s2)
+    s1.close()
+    s2.close()
+    out["narrowed"] = ("open=%s narrowed_eof=%s kept=%s closed_scope_changed=%d" % (
+        "yes" if ok0 else "no", "yes" if t is not None else "no", "yes" if kept else "no",
+        h.counts().get("closed_scope_changed", 0)), "open=yes narrowed_eof=yes kept=yes closed_scope_changed=1")
+    return out
+
+
+def g_caps(hp, fp=None):
+    """Pentest F5 on a SHORT copy (DATA_MAX 8, BUSY_MAX 4, DNS 2 threads + 2
+    queued, 5/s burst 10): the data cap answers busy and then pauses, the
+    pool and the rate are bounded and counted; the fd limit is raised."""
+    out = {}
+    h, f = up(short(hp), fp, with_front=False)
+    alive = threading.Event()
+
+    def keepalive():                     # the SHORT copy goes stale in 2 s: keep refreshing
+        while not alive.is_set():
+            h.send(wopen())
+            alive.wait(0.5)
+    threading.Thread(target=keepalive, daemon=True).start()
+    try:
+        return _caps(h, out)
+    finally:
+        alive.set()
+
+
+def _caps(h, out):
+    socks = []
+    for _ in range(8):
+        r, s = direct(frame(1, "198.51.100.40", 9200))
+        socks.append(s)
+    ninth = dq(frame(1, "198.51.100.40", 9200))
+    idle = []
+    for _ in range(4):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(SOCK)
+        idle.append(s)
+    time.sleep(0.3)
+    r, s = direct(frame(1, "198.51.100.40", 9200), timeout=1.0)
+    paused = "yes" if r is None else "no"
+    s.close()
+    c = h.counts()
+    out["data_cap"] = ("ninth=%s paused=%s cap_busy=%s cap_paused=%s" % (
+        ninth, paused, "yes" if c.get("cap_busy", 0) >= 1 else "no",
+        "yes" if c.get("cap_paused", 0) >= 1 else "no"), "ninth=5/0 paused=yes cap_busy=yes cap_paused=yes")
+    for s in socks + idle:
+        s.close()
+    time.sleep(2.5)                                   # bucket refills (5/s, burst 10)
+    res, ths = [], []
+
+    def one(i):
+        res.append(dq(frame(3, "slow%d.test" % i, 9200), timeout=5.0))
+    for i in range(6):
+        th = threading.Thread(target=one, args=(i,))
+        th.start()
+        ths.append(th)
+        time.sleep(0.02)
+    for th in ths:
+        th.join()
+    c = h.counts()
+    out["dns_pool"] = ("busy_rate=%d pool_full=%d" % (res.count("5/6"), c.get("dns_pool_full", 0)),
+                       "busy_rate=2 pool_full=2")
+    time.sleep(2.5)
+    reps = [dq(frame(3, "dnsname.test", 9200), timeout=3.0) for _ in range(16)]
+    c = h.counts()
+    out["dns_rate"] = ("limited=%s" % ("yes" if c.get("dns_rate_limited", 0) >= 2 and "5/6" in reps else "no"),
+                       "limited=yes")
+    nf = h.hello.get("nofile") or [0, 0]
+    out["nofile"] = ("soft_raised=%s" % ("yes" if nf[0] > 256 and nf[0] == nf[1] else "no:%s" % nf),
+                     "soft_raised=yes")
+    return out
+
+
+def g_timing(hp, fp=None):
+    """Pentest B4 / Shielding re-check gap 4: a filtered port comes back as
+    timeout within the helper's budget, so the front's guard ring holds no
+    helper_timeout; and the other target outcomes map as the table says."""
+    out = {}
+    h, f = up(hp, fp)
+    reps, ts = [], []
+    for port in (80, 81):
+        t0 = time.monotonic()
+        rep, _b, s = via("198.51.100.99", port, name=False)
+        ts.append(time.monotonic() - t0)
+        reps.append(rep)
+        s and s.close()
+    st = wait_status(lambda x: x.get("targets", {}).get("timeout", 0) >= 2, 2.0)
+    ring_ht = sum(1 for e in st.get("ring", []) if e.get("reason") == "helper_timeout")
+    out["filtered"] = ("reps=%s t=%s ring_helper_timeout=%d targets_timeout=%s" % (
+        ",".join(reps), "ok" if all(1.2 <= t <= 2.6 for t in ts) else ",".join("%.1f" % t for t in ts),
+        ring_ht, st.get("targets", {}).get("timeout")), "reps=06,06 t=ok ring_helper_timeout=0 targets_timeout=2")
+    a0 = h.counts().get("connect_attempts", 0)
+    t0 = time.monotonic()
+    rep, _b, s = via("filtmulti.test", 80)
+    t = time.monotonic() - t0
+    s and s.close()
+    out["filtered_multi"] = ("rep=%s t=%s attempts=%d" % (rep, "ok" if 4.2 <= t <= 5.8 else "%.1f" % t,
+                                                          h.counts().get("connect_attempts", 0) - a0),
+                             "rep=06 t=ok attempts=3")
+    outc = []
+    for host, port, isname in (("198.51.100.10", 1, False), ("198.51.100.98", 80, False),
+                               ("nodata.test", 80, True), ("v6only.test", 80, True)):
+        rep, _b, s = via(host, port, name=isname)
+        s and s.close()
+        outc.append(rep)
+    out["outcomes"] = ("refused=%s unreachable=%s nodata=%s v6only=%s" % tuple(outc),
+                       "refused=05 unreachable=04 nodata=04 v6only=04")
+    return out
+
+
+# ───────────────────── differentials (in process) ─────────────────────────
+
+def load_helper(path):
+    name = "h_%s" % hashlib.sha256(path.encode()).hexdigest()[:10]
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    STATE["runs"].append(("helper", path, mod.BUILD))
+    return mod
+
+
+def t21(HM):
+    """The helper's Window against swwindow.evaluate on a case table minted
+    by swwindow itself (Shielding Q2), equality boundaries included.
+    Laptop side: the token is minted by W.mint, evaluated by W.evaluate
+    (persist=False) with its own clock sources set, and mapped to the WINDOW
+    frame sw-tunnel sends (the helper docstring's mapping). Helper side: one
+    Window gets that frame at receipt and is evaluated as both clocks advance
+    by the same delta. Variants: lockstep (must equal swwindow at every
+    instant), jb_back (the jumpbox clock set back after receipt: must still
+    equal), jb_fwd (set forward: must equal swwindow OR the W5a wall clause
+    on the jumpbox clocks, i.e. it may only be EARLIER, never later)."""
+    clock = {"bn": 0, "bid": "boot-A"}
+    saved = (W.boottime_ns, W.boot_id)
+    W.boottime_ns = lambda: clock["bn"]
+    W.boot_id = lambda: clock["bid"]
+    run = "/run/wdiff"
+    T0, BN0, NS = 1900000000, 5000 * 10 ** 9, 10 ** 9
+    checks = mism = later = 0
+    bounds = set()
+    ncases = 0
+
+    def clean_run():
+        for fn in os.listdir(run):
+            os.unlink(os.path.join(run, fn))
+        W._SEEN_HIGH.update(epoch=None, val=0)
+
+    def mint(end_in, state=None, absent=False):
+        clock["bn"], clock["bid"] = BN0, "boot-A"
+        clean_run()
+        tok = W.mint(run, None if absent else (T0 - 60, T0 + end_in), now=T0)
+        clean_run()
+        if state:
+            tok["state"] = state
+        return tok
+
+    def lap(tok, t, bn, hw, bid="boot-A"):
+        clock["bn"], clock["bid"] = bn, bid
+        W._SEEN_HIGH.update(epoch=None, val=hw)
+        return W.evaluate(tok, run, now=t, persist=False)
+
+    def frame_of(tok, ev, bn, bid):
+        if tok is None:
+            return {"type": "WINDOW", "state": "MISSING"}
+        if ev["state"] == "ABSENT":
+            return {"type": "WINDOW", "state": "ABSENT", "extend_id": tok["window_id"]}
+        if tok.get("end_wall") is None:
+            return {"type": "WINDOW", "state": "CLOSED"}
+        if tok["state"] == "CLOSED":
+            return {"type": "WINDOW", "state": "CLOSED"}
+        end = ev["end_wall"]
+        wh = end - ev["remaining_s"]
+        boot_left = (tok["end_boot_ns"] - bn) / 1e9 if bid == tok["boot_id"] else 0.0
+        return {"type": "WINDOW", "state": tok["state"], "end_wall": end, "laptop_wall_high": wh,
+                "remaining_s": min(end - wh, boot_left), "extend_id": tok["window_id"]}
+
+    try:
+        cases = []
+        for state in ("OPEN", "CLOSING"):
+            for end_in in (1, 7, 3600):
+                for lapc in ("normal", "fwd", "back"):
+                    for skew in (0, 37, -1000):
+                        cases.append((state, end_in, lapc, skew, "boot-A"))
+        for end_in in (7, 3600):
+            cases.append(("OPEN", end_in, "normal", 0, "boot-B"))       # token outlived its boot
+        cases += [("CLOSED", 7, "normal", 0, "boot-A"), ("CLOSED", 3600, "normal", 5, "boot-A"),
+                  ("CLOSED_NOEND", 0, "normal", 0, "boot-A"), ("ABSENT", 0, "normal", 0, "boot-A"),
+                  ("ABSENT", 0, "normal", -1000, "boot-A"), ("MISSING", 0, "normal", 0, "boot-A")]
+        for state, end_in, lapc, skew, bid in cases:
+            ncases += 1
+            if state == "MISSING":
+                tok = None
+            elif state == "ABSENT":
+                tok = mint(0, absent=True)
+            elif state == "CLOSED_NOEND":
+                tok = {"state": "CLOSED", "boot_id": "boot-A", "end_wall": None, "window_id": "w"}
+            else:
+                tok = mint(end_in, state=state)
+            # the laptop's clocks at the send instant
+            if lapc == "normal":
+                t_s, bn_s, hw = T0 + 0, BN0, T0
+            elif lapc == "fwd":                           # stepped forward 2 s before the send
+                t_s, bn_s, hw = T0 + 2, BN0, T0 + 2
+            else:                                         # stepped back 4 s after 1 s; sent at 2 s real
+                t_s, bn_s, hw = T0 - 2, BN0 + 2 * NS, T0 + 1
+            ev = lap(tok, t_s, bn_s, hw, bid)
+            fr = frame_of(tok, ev, bn_s, bid)
+            boot_rx, wall_rx = 777.0, float(t_s + skew)
+            cand = {0}
+            if tok is not None and tok.get("end_wall") is not None:
+                end = W.parse_utc(tok["end_wall"])
+                wh_s = max(t_s, hw)
+                cand |= {end - t_s, end - wh_s}
+                if bid == tok["boot_id"]:
+                    cand.add((tok["end_boot_ns"] - bn_s) // NS)
+                if fr.get("laptop_wall_high") is not None:
+                    cand.add(int(end - fr["laptop_wall_high"]) - 3)
+            deltas = sorted({d + k for d in cand for k in (-1, 0, 1) if d + k >= 0} | {10 ** 6})
+            bounds |= {(ncases, d) for d in cand}
+            for variant in ("lockstep", "jb_back", "jb_fwd"):
+                w = HM.Window()
+                w.update(fr, boot_rx, wall_rx)
+                for d in deltas:
+                    ref = lap(tok, t_s + d, bn_s + d * NS, hw, bid)["expired"]
+                    # jb_back: the jumpbox clock is set back 100 s just after receipt
+                    jw = wall_rx + d + (-100 if variant == "jb_back" and d >= 1 else 0) \
+                        + (3 if variant == "jb_fwd" else 0)
+                    got = w.expired(boot_rx + d, jw)
+                    want = ref
+                    if variant == "jb_fwd" and fr.get("laptop_wall_high") is not None:
+                        # the W5a wall clause on the jumpbox clocks: may only be EARLIER
+                        want = ref or (wall_rx + d + 3 >= fr["end_wall"] - fr["laptop_wall_high"] + wall_rx)
+                    checks += 1
+                    if got != want:
+                        mism += 1
+                    if ref and not got:
+                        later += 1
+    finally:
+        W.boottime_ns, W.boot_id = saved
+        W._SEEN_HIGH.update(epoch=None, val=0)
+    return "cases=%d checks=%d mismatch=%d helper_later=%d boundaries=%d" % (
+        ncases, checks, mism, later, len(bounds))
+
+
+def h1_diff(HM):
+    """H1: the helper's admitted(a, p) and its SCOPE parser against
+    sw-socks.py's, on every edge of a set of scopes (and the floor)."""
+    spec = importlib.util.spec_from_file_location("front_mod", CLEAN_FRONT)
+    FM = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(FM)
+    import ipaddress
+    scopes = [DEFAULT_SCOPE,
+              {"allow": ["10.0.0.0/8", "169.254.0.0/16", "127.0.0.0/8"], "deny": ["10.1.0.0/16", "10.1.2.3/32"],
+               "infra_tcp": ["10.1.2.3:443", "8.8.8.8:53", "127.0.0.1:22", "169.254.169.254:80"]},
+              {"allow": [], "deny": [], "infra_tcp": ["203.0.113.9:1", "203.0.113.9:65535"]},
+              {"allow": ["0.0.0.0/0"], "deny": ["224.0.0.0/3", "192.168.0.0/16"], "infra_tcp": ["192.168.1.1:22"]}]
+    ports = (1, 22, 53, 80, 443, 7000, 65535)
+    pairs = mism = 0
+    for sc in scopes:
+        d = dict(v=1, gen_id="g", **sc)
+        fs = FM.parse_scope(json.dumps(d).encode())
+        hs = HM.parse_scope(dict(d, type="SCOPE"))
+        addrs = set()
+        for x in sc["allow"] + sc["deny"] + [n.with_prefixlen for n in FM.FLOOR]:
+            n = ipaddress.IPv4Network(x)
+            for a in (int(n.network_address), int(n.broadcast_address)):
+                for k in (-1, 0, 1):
+                    if 0 <= a + k < 2 ** 32:
+                        addrs.add(ipaddress.IPv4Address(a + k))
+        for x in sc["infra_tcp"]:
+            a = int(ipaddress.IPv4Address(x.rpartition(":")[0]))
+            addrs |= {ipaddress.IPv4Address(a + k) for k in (-1, 0, 1)}
+        for a in addrs:
+            for p in ports + tuple(int(x.rpartition(":")[2]) for x in sc["infra_tcp"]):
+                pairs += 1
+                if fs.admits(a, p) != hs.admits(a, p):
+                    mism += 1
+    bad_docs = [{"allow": ["10.0.0.0/33"]}, {"allow": ["10.0.0.1/8"]}, {"allow": ["10.0.0"]},
+                {"infra_tcp": ["10.0.0.1:0"]}, {"infra_tcp": ["10.0.0.1:07000"]}, {"infra_tcp": ["10.0.0.1"]},
+                {"infra_tcp": ["10.0.0.1:65536"]}, {"allow": [5]}, {"deny": "10.0.0.0/8"},
+                {"ruleset_sha": "x" * 129}, {"gen_id": ""}, {"gen_id": "a\nb"}, {"v": True}, {"v": 2},
+                {"extra": 1}, {"allow": ["10.0.0.0/8"], "ruleset_sha": "ok"}, {}]
+    rows = pmism = 0
+    for over in bad_docs:
+        d = dict(v=1, gen_id="g", allow=[], deny=[], infra_tcp=[])
+        d.update(over)
+        try:
+            FM.parse_scope(json.dumps(d).encode())
+            fa = True
+        except Exception:
+            fa = False
+        try:
+            HM.parse_scope(dict(d, type="SCOPE"))
+            ha = True
+        except Exception:
+            ha = False
+        rows += 1
+        pmism += fa != ha
+    return "pairs=%d mismatch=%d parse_rows=%d parse_mismatch=%d" % (pairs, mism, rows, pmism)
+
+
+def g_diff(hp, fp=None):
+    HM = load_helper(hp)
+    return {"t21": (t21(HM), None), "h1": (h1_diff(HM), None)}
+
+
+GROUPS = {"sb3": g_sb3, "names": g_names, "w5a": g_w5a, "tierb": g_tierb, "g1stale": g_g1stale,
+          "g1exit": g_g1exit, "g1end": g_g1end, "g1eof": g_g1eof, "consts": g_consts, "frames": g_frames,
+          "ctrl": g_ctrl, "local": g_local, "recheck": g_recheck, "caps": g_caps, "timing": g_timing,
+          "diff": g_diff}
+
+# the in-process differentials' wants are computed, not fixed: mismatch=0 and helper_later=0
+DIFF_WANT = {"t21": re.compile(r"cases=\d+ checks=\d+ mismatch=0 helper_later=0 boundaries=\d+$"),
+             "h1": re.compile(r"pairs=\d+ mismatch=0 parse_rows=\d+ parse_mismatch=0$")}
+
+# (mutant, group.sub[,group.sub] that must flip, target file, [(old, new, count)])
+H = "helper"
+MUTANTS = [
+    ("check_after_connect", "sb3.floor_name,sb3.deny_name", H,
+     [("            if r is None:\n                kept.append(a)", "            if True:\n                kept.append(a)", 1)]),
+    ("no_floor", "sb3.floor_name", H,
+     [("        if in_floor(a):\n            return R_SCOPE\n", "        if False:\n            return R_SCOPE\n", 1),
+      ("        if any(a in n for n in FLOOR) or any(a in n for n in self.deny):",
+       "        if any(a in n for n in self.deny):", 1)]),
+    ("check_after_connect_names", "names.t4,names.t4b,names.t5", H,
+     [("            if r is None:\n                kept.append(a)", "            if True:\n                kept.append(a)", 1)]),
+    ("reresolve", "names.n4a_no_reresolve", H,
+     [("        err = s.connect_ex((str(a), c.port))", "        err = s.connect_ex((c.name or str(a), c.port))", 1)]),
+    ("front_resolves", "names.t4b", "front",
+     [("        else:\n            c.name = val\n        self.connect_fwd(c)",
+       "        else:\n            try:\n                c.addr = ipaddress.IPv4Address(socket.gethostbyname(val))\n"
+       "            except (OSError, ValueError):\n                return self.fail(c, 0x04, \"no_address\")\n"
+       "            if not self.admits(c.addr, c.port):\n                return self.fail(c, 0x02, \"scope\")\n"
+       "        self.connect_fwd(c)", 1)]),
+    ("expired_after_resolve", "w5a.t8", H,
+     [("        if self.refusing():                                   # W5a + staleness, BEFORE any resolution\n"
+       "            return self.reply_fail(c, ST_SCOPE, R_WINDOW, \"window\")\n", "", 1),
+      ('        """H1 on EVERY candidate BEFORE any connect; only admitted ones kept."""\n',
+       '        """H1 on EVERY candidate BEFORE any connect; only admitted ones kept."""\n'
+       "        if self.refusing():\n            return self.reply_fail(c, ST_SCOPE, R_WINDOW, \"window\")\n", 1)]),
+    ("expired_deleted", "w5a.t8", H,
+     [("        if self.refusing():                                   # W5a + staleness, BEFORE any resolution\n"
+       "            return self.reply_fail(c, ST_SCOPE, R_WINDOW, \"window\")\n", "", 1)]),
+    ("no_window_yet", "w5a.none_yet", H,
+     [("        self.known = False           # a usable WINDOW frame is in force",
+       "        self.known = True", 1)]),
+    ("permissive_start", "w5a.f4_no_scope", H,
+     [('        self.scope, self.scope_state = None, "none"',
+       '        self.scope, self.scope_state = parse_scope({"type": "SCOPE", "v": 1, "gen_id": "p", '
+       '"allow": ["0.0.0.0/0"], "deny": [], "infra_tcp": []}), "ok"', 1)]),
+    ("unknown_is_open", "w5a.b5_unknown,w5a.b5_missing", H,
+     [("        if st not in KNOWN_STATES:                 # MISSING or anything else: expired (B5)\n"
+       "            self.known, self.state = False, \"unknown\"\n",
+       "        if st not in KNOWN_STATES:\n", 1)]),
+    ("not_monotone", "w5a.fl6_monotone", H,
+     [("        if self.extend_id is None or eid == self.extend_id:", "        if False:", 1)]),
+    ("closed_reopens", "w5a.closed_for_life", H,
+     [("        if self.latched is not None:\n            return True\n        if not self.known:",
+       "        if self.latched is not None and False:\n            return True\n        if not self.known:", 1)]),
+    ("no_tier_b_close", "tierb.t9", H,
+     [("        still waiting is answered scope_denied/window.\"\"\"\n",
+       "        still waiting is answered scope_denied/window.\"\"\"\n        return\n", 1)]),
+    ("no_timers", "tierb.t9", H,
+     [("        if ctypes is None:\n            return\n        made = {}",
+       "        if True:\n            return\n        made = {}", 1)]),
+    ("no_staleness", "g1stale.stale_closes", H,
+     [("        return self.last_refresh is not None and boot - self.last_refresh >= STALE_S",
+       "        return False", 1)]),
+    ("stale_latches", "g1stale.refresh_reopens", H,
+     [("        return self.last_refresh is not None and boot - self.last_refresh >= STALE_S",
+       "        if self.last_refresh is not None and boot - self.last_refresh >= STALE_S:\n"
+       "            self.latch(\"stale\", boot)\n"
+       "        return self.last_refresh is not None and boot - self.last_refresh >= STALE_S", 1)]),
+    ("no_stale_exit", "g1exit.exit_stale", H,
+     [("        if boot >= ref + EXIT_STALE_S:\n            return \"stale_exit\"",
+       "        if False:\n            return \"stale_exit\"", 1)]),
+    ("exit_from_start", "g1exit.exit_stale", H,
+     [("        ref = w.last_refresh if w.last_refresh is not None else self.started\n"
+       "        if boot >= ref + EXIT_STALE_S:",
+       "        ref = self.started\n        if boot >= ref + EXIT_STALE_S:", 1)]),
+    ("no_window_end_exit", "g1end.exit_window_end,g1end.closed_exit", H,
+     [("        if w.expired_at is not None and boot >= w.expired_at + END_GRACE_S:\n            return \"window_end\"",
+       "        if False:\n            return \"window_end\"", 1)]),
+    ("eof_ignored", "g1eof.eof_exit", H,
+     [("        if not b:\n            return self.shutdown(\"eof\")",
+       "        if not b:\n            return self.sel.unregister(0)", 1)]),
+    ("hup_ignored", "g1eof.hup_exit", H,
+     [("        signal.signal(signal.SIGHUP, _sig)", "        signal.signal(signal.SIGHUP, signal.SIG_IGN)", 1)]),
+    ("stale_300", "consts.hello", H, [("\nSTALE_S = 120.0 ", "\nSTALE_S = 300.0 ", 1)]),
+    ("env_knob", "consts.no_knob", H,
+     [("\nSTALE_S = 120.0 ", "\nSTALE_S = float(os.environ.get(\"SW_STALE_S\", \"120\")) ", 1)]),
+    ("resolved_leaked", "frames.f11_zero_address", H,
+     [("            r = R_LOCAL if reasons == {R_LOCAL} else R_SCOPE\n",
+       "            r = R_LOCAL if reasons == {R_LOCAL} else R_SCOPE\n            c.taddr = cands[0]\n", 1),
+      ("        c.cout = bytearray(swr1(c.seq, status, reason))",
+       "        c.cout = bytearray(R_MAGIC + struct.pack(\">IBB\", c.seq, status, reason)\n"
+       "                           + (c.taddr.packed if c.taddr is not None else b\"\\0\\0\\0\\0\"))", 1)]),
+    ("pipelined_parsed", "frames.f3_pipelined", H,
+     [("        c.st = DRAIN                          # F3: nothing after a refused frame is parsed or forwarded",
+       "        c.st, c.need, c.buf = FRAME, 10, bytearray()", 1)]),
+    ("no_frame_deadline", "frames.slow_frame", H,
+     [("            if c.st == FRAME:\n                self.counts[\"frame_deadline\"] += 1\n"
+       "                self.close(c, \"frame_deadline\")",
+       "            if c.st == FRAME:\n                pass", 1)]),
+    ("atype_f0_lenient", "frames.rows", H,
+     [("            if not ((atype == 1 and alen == 4) or (atype == 3 and 1 <= alen <= 253)):",
+       "            if not ((atype in (1, 0xF0) and alen == 4) or (atype == 3 and 1 <= alen <= 253)):", 1),
+      ("        if f[8] == 1:\n", "        if f[8] in (1, 0xF0):\n", 1)]),
+    ("scope_keep_on_reject", "ctrl.bad_entry", H,
+     [('            self.scope, self.scope_state = None, "invalid"', '            self.scope_state = "invalid"', 1)]),
+    ("corrupt_ignored", "ctrl.corrupt", H,
+     [('            return self.corrupt("unparseable")', '            return self.emit({"type": "REJECT"})', 1)]),
+    ("local_cached", "local.added_after_start", H,
+     [("    def is_local(self, a):\n        self.counts[\"local_checks\"] += 1\n",
+       "    def is_local(self, a, _memo={}):\n        if a not in _memo:\n            _memo[a] = self._is_local(a)\n"
+       "        return _memo[a]\n\n    def _is_local(self, a):\n        self.counts[\"local_checks\"] += 1\n", 1)]),
+    ("no_local", "local.preexisting", H,
+     [("        if self.local.is_local(a):\n            return R_LOCAL", "        if False:\n            return R_LOCAL", 1)]),
+    ("no_recheck", "recheck.narrowed", H,
+     [("        under H1 again; each failing one closes, reason scope_changed.\"\"\"\n",
+       "        under H1 again; each failing one closes, reason scope_changed.\"\"\"\n        return\n", 1)]),
+    ("no_data_cap", "caps.data_cap", H,
+     [("            busy = self.n_live >= self.data_max         # Pentest F5: the data cap",
+       "            busy = False", 1)]),
+    ("no_dns_pool_cap", "caps.dns_pool", H,
+     [("            if self.inflight >= DNS_THREADS + DNS_QUEUE_MAX:\n                return \"dns_pool_full\"",
+       "            if False:\n                return \"dns_pool_full\"", 1)]),
+    ("no_dns_rate", "caps.dns_rate", H,
+     [("        if self.tokens < 1.0:\n            return \"dns_rate_limited\"",
+       "        if False:\n            return \"dns_rate_limited\"", 1)]),
+    ("no_nofile_raise", "caps.nofile", H,
+     [("        if soft != resource.RLIM_INFINITY and soft < want:\n            try:\n"
+       "                resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))",
+       "        if False:\n            try:\n                resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))", 1)]),
+    ("slow_attempt", "timing.filtered", H,
+     [("\nCONNECT_ATTEMPT_S = 1.5 ", "\nCONNECT_ATTEMPT_S = 12.0 ", 1),
+      ("\nCONNECT_TOTAL_S = 4.5 ", "\nCONNECT_TOTAL_S = 30.0 ", 1)]),
+    ("boot_arm_gt", "diff.t21", H, [("        if boot >= self.boot_dl:", "        if boot > self.boot_dl:", 1)]),
+    ("wall_arm_removed", "diff.t21", H,
+     [("        if wh >= self.wall_dl:\n            self.latch(\"wall\", boot)",
+       "        if False:\n            self.latch(\"wall\", boot)", 1)]),
+    ("helper_no_deny", "diff.h1", H,
+     [("        if any(a in n for n in FLOOR) or any(a in n for n in self.deny):",
+       "        if any(a in n for n in FLOOR):", 1)]),
+]
+
+
+def build_mutant(name, target, edits):
+    src = CLEAN if target == H else CLEAN_FRONT
+    with open(src) as f:
+        s = f.read()
+    for old, new, n in edits:
+        if s.count(old) != n:
+            return None, "anchor_count=%d" % s.count(old)
+        s = s.replace(old, new)
+    d = os.path.join(M, name)
+    os.makedirs(d, exist_ok=True)
+    for fn in ("swwindow.py", "swcommon.py"):
+        shutil.copyfile(os.path.join(G, fn), os.path.join(d, fn))
+    p = os.path.join(d, os.path.basename(src))
+    with open(p, "w") as f:
+        f.write(s)
+    for fn in os.listdir(d):
+        if os.path.isfile(os.path.join(d, fn)):
+            os.chmod(os.path.join(d, fn), 0o644)
+    os.chmod(d, 0o755)
+    return p, None
+
+
+def judge(sub, got, want):
+    if want is None:
+        return DIFF_WANT[sub].match(got) is not None, DIFF_WANT[sub].pattern
+    return got == want, want
+
+
+def main():
+    arms = mism = 0
+    clean = {}
+    for g, fn in GROUPS.items():
+        if ONLY and g not in ONLY:
+            continue
+        try:
+            res = fn(CLEAN)
+        except Exception as e:
+            res = {"harness": ("error:%s:%s" % (type(e).__name__, str(e)[:100]), "no-error")}
+        finally:
+            stop_all()
+        for sub, (got, want) in res.items():
+            clean["%s.%s" % (g, sub)] = got
+            ok, wshow = judge(sub, got, want) if want is None else (got == want, want)
+            arms += 1
+            mism += 0 if ok else 1
+            print('ARM %s.%s got="%s" want="%s" %s' % (g, sub, got, wshow, "ok" if ok else "MISMATCH"))
+            sys.stdout.flush()
+    for name, arm, target, edits in MUTANTS:
+        subs = [a.split(".", 1)[1] for a in arm.split(",")]
+        g = arm.split(",")[0].split(".", 1)[0]
+        if ONLY and g not in ONLY:
+            continue
+        arms += 1
+        p, why = build_mutant(name, target, edits)
+        if p is None:
+            mism += 1
+            print("GORED %s arm=%s landed=NO reason=%s DOES-NOT-BITE" % (name, arm, why))
+            continue
+        STATE["runs"] = []
+        try:
+            res = GROUPS[g](p, None) if target == H else GROUPS[g](CLEAN, p)
+        except Exception as e:
+            res = {s: ("error:%s:%s" % (type(e).__name__, str(e)[:100]), "") for s in subs}
+        finally:
+            stop_all()
+        kind = "helper" if target == H else "front"
+        mine = [(path, b) for k, path, b in STATE["runs"] if k == kind]
+        clean_sha = sha(CLEAN if target == H else CLEAN_FRONT)
+        landed = (bool(mine) and all(b is not None and b == sha(path) for path, b in mine)
+                  and all(path.startswith(os.path.join(M, name) + "/") for path, _b in mine)
+                  and all(b != clean_sha for _p, b in mine))
+        pairs = []
+        for x in subs:
+            got = res.get(x, ("absent", ""))[0]
+            pairs.append((got, clean.get("%s.%s" % (g, x), "?")))
+        bites = gored_bites(landed, pairs)
+        if g == "diff":                               # a differential bites when it now reports mismatches
+            bites = bool(landed) and all(not degenerate(got) and not judge(x, got, None)[0]
+                                         for (got, _c), x in zip(pairs, subs))
+        mism += 0 if bites else 1
+        print('GORED %s arm=%s landed=%s clean="%s" mutant="%s" %s' % (
+            name, arm, "yes" if landed else "NO", " | ".join(c for _g, c in pairs),
+            " | ".join(got for got, _c in pairs), "bites" if bites else "DOES-NOT-BITE"))
+        sys.stdout.flush()
+    print("TCP-HELPER-SMOKE verdict=%s arms=%d mismatches=%d" % ("PASS" if mism == 0 else "FAIL", arms, mism))
+    sys.stdout.flush()
+    return 0 if mism == 0 else 1
+
+
+if __name__ == "__main__":
+    rc = 1
+    try:
+        rc = main()
+    finally:
+        stop_all()
+        if "sleeper" in STATE:
+            stop(STATE["sleeper"])
+    sys.exit(rc)
