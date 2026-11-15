@@ -19,8 +19,10 @@ side of C8). Root, operator-run. Value-free.
                                     measured: each bound path is the host inode inside
                                     its view; "SW-GUARD view-check verdict=PASS|FAIL ..."
   sudo sw-guard window-close [--by timer|operator|watchdog|restart_expired]
-                                    s4e3 W2, takes NO FILE INPUT (FM1): flush allow4 and
-                                    infra4, check found sets = expected (FL-1), confirm
+                                    s4e3 W2, takes NO FILE INPUT (FM1): flush every reach
+                                    set the generator's REACH_SETS names (allow4, infra4*,
+                                    front4, exec's DNS set; s4e8 W1), check found sets =
+                                    expected (FL-1), confirm
                                     blackholes, cgroup.kill the request subtree; D1-A:
                                     a confirmed close keeps exec's link up, a doubted
                                     one (rc bit 1|2, discovery=fallback) downs it; other
@@ -1437,8 +1439,37 @@ def _nft_json(args):
         return 1, []
 
 
+# s4e8 W1 (Shielding A2 gate B6): the close handles these REACH_SETS kinds in
+# their own steps (1, 1b, 1d below); every OTHER kind the generator's table
+# names is flushed and counted by step 1e, derived from the table.
+CLOSE_OWN_KINDS = ("allow", "infra", "dns")
+
+
+def _reach_kind_fn():
+    """name -> REACH_SETS kind (gen.reach_kind, bound to sw-ns's DNS set
+    name). If the generator cannot be imported (an upgrade caught half-way,
+    which is doubt: discovery=fallback, coarse), the literal names of the
+    kinds built today."""
+    try:
+        gen = H.gen_module()
+        dns = dns_comp_names()[2]
+        return lambda n: gen.reach_kind(n, dns)
+    except Exception:  # noqa: BLE001
+        return lambda n: ({"allow4": "allow", "front4": "front"}.get(n)
+                          or ("infra" if n == "infra4" or n.startswith("infra4_") else None))
+
+
+def reach_kinds_other():
+    """The REACH_SETS kinds step 1e flushes (every kind but CLOSE_OWN_KINDS);
+    the literal ("front",) when the generator cannot be imported."""
+    try:
+        return [r["kind"] for r in H.gen_module().REACH_SETS if r["kind"] not in CLOSE_OWN_KINDS]
+    except Exception:  # noqa: BLE001
+        return ["front"]
+
+
 def _is_infra4(name):
-    return name == "infra4" or name.startswith("infra4_")
+    return _reach_kind_fn()(name) == "infra"
 
 
 def _kernel_sets(match, ours):
@@ -1467,7 +1498,8 @@ def allow4_sets(ours=None):
     cannot narrow what is flushed or counted (Geiger O26). A table outside
     both is never touched. ours: a set of "family table" names (empty: the
     family alone, when the generator cannot be imported); None: from code."""
-    return [(f, t, n) for f, t, _s, n in _kernel_sets(lambda x: x == "allow4", ours)]
+    k = _reach_kind_fn()
+    return [(f, t, n) for f, t, _s, n in _kernel_sets(lambda x: k(x) == "allow", ours)]
 
 
 def infra4_sets(ours=None):
@@ -1475,7 +1507,22 @@ def infra4_sets(ours=None):
     in a principal's netdev table, `infra4_<principal>` in inet sw_guard),
     over the same kernel union as allow4_sets (D1-A: the close flushes them,
     which is what cuts an infra pivot without downing exec's link)."""
-    return _kernel_sets(_is_infra4, ours)
+    k = _reach_kind_fn()
+    return _kernel_sets(lambda x: k(x) == "infra", ours)
+
+
+def reach_other_sets(kind, ours=None):
+    """[(family, table, set_name, n_elements)] for every kernel set of REACH
+    kind `kind` (step 1e: today `front`, front4 in inet sw_guard), over the
+    same kernel union as allow4_sets."""
+    k = _reach_kind_fn()
+    return _kernel_sets(lambda x: k(x) == kind, ours)
+
+
+def reach_other_left(kind):
+    """Elements left in every set of kind `kind`, from a FRESH kernel read and
+    table derivation (as allow4_left)."""
+    return sum(n for _f, _t, _s, n in reach_other_sets(kind, _ours_fresh()))
 
 
 def _ours_fresh():
@@ -1542,15 +1589,16 @@ def expected_close_sets():
     bit 1, so a renamed or missing table can no longer read as a clean close,
     and (D1-A) the close falls back to downing exec's link."""
     gen = H.gen_module()
-    allow = {"inet sw_guard"}
-    infra = set()
-    for p in gen.PRINCIPALS:
-        if p.get("competition") == "allow":
-            allow.add("netdev sw_p_%s" % p["name"])
-        if p.get("infra"):
-            infra.add(("netdev", "sw_p_%s" % p["name"], "infra4"))
-            infra.add(("inet", "sw_guard", "infra4_%s" % p["name"]))
-    return allow, infra, {dns_comp_names()}
+    # s4e8 W1 (Shielding A2 gate B6): derived from the generator's REACH_SETS
+    # (gen.expected_reach_sets), never listed here. The fourth member is every
+    # other reach kind (today front4), compared the same way.
+    e = gen.expected_reach_sets(dns_comp_names())
+    allow = {"%s %s" % (f, t) for f, t, _s in e["allow"]}
+    other = set()
+    for kind, sets in e.items():
+        if kind not in CLOSE_OWN_KINDS:
+            other |= sets
+    return allow, e["infra"], e["dns"], other
 
 
 def allow4_left():
@@ -1587,7 +1635,8 @@ def window_close_actions(c):
     """FM1: NO FILE INPUT. Already-loaded kernel sets, already-installed ip
     rules, the cgroup subtree, two links. No site.yaml, no profile, no
     /run/swarnam/gen, no generator, no state file. Returns (rc, facts).
-    rc bits: 1 an allow4, infra4 or exec DNS set flush failed or left elements, or the sets
+    rc bits: 1 a reach-set flush (allow4, infra4, exec's DNS set, or another REACH_SETS kind
+    such as front4) failed or left elements, or the sets
     found differ from the ones the code expects (FL-1); 2 a blackhole rule is
     missing for a link that exists; 4 the request subtree could not be killed;
     8 a link could not be downed; 32 a principal or contract link could not be
@@ -1660,6 +1709,27 @@ def window_close_actions(c):
     if dleft:
         rc |= 1
     f.update(dns_sets=len(dsets), dns_flushed=dflushed, dns_left=dleft)
+    # 1e. (s4e8 W1, Shielding A2 gate B6) every other reach kind REACH_SETS
+    #     names, today `front` (front4: exec to the TCP-ONLY SOCKS front;
+    #     empty outside TCP-ONLY). Flushed and re-counted from a fresh kernel
+    #     read like the others; a flush failure or leftover is rc bit 1. The
+    #     kinds come from the generator's table, so a new kind is flushed here
+    #     with no edit to this function.
+    found_o = set()
+    f["other_kinds"] = reach_kinds_other()
+    for kind in f["other_kinds"]:
+        osets = reach_other_sets(kind, ours)
+        oflushed = 0
+        for fam, table, name, n in osets:
+            if run(["nft", "flush", "set", fam, table, name], check=False).returncode == 0:
+                oflushed += 1
+            else:
+                rc |= 1
+        oleft = reach_other_left(kind)
+        if oleft:
+            rc |= 1
+        f.update({"%s_sets" % kind: len(osets), "%s_flushed" % kind: oflushed, "%s_left" % kind: oleft})
+        found_o |= {(fam, t, s_) for fam, t, s_, _n in osets}
     # 1c. FL-1: what was FOUND must be what the code EXPECTS, both ways; a
     #     difference is rc bit 1 (the close then downs exec's link, D1-A).
     #     No expectation under discovery=fallback, which is doubt already.
@@ -1668,7 +1738,8 @@ def window_close_actions(c):
         found_a = {"%s %s" % (fam, t) for fam, t, _n in sets}
         found_i = {(fam, t, s_) for fam, t, s_, _n in isets}
         found_d = {(fam, t, s_) for fam, t, s_, _n in dsets}
-        mism = len(found_a ^ expected[0]) + len(found_i ^ expected[1]) + len(found_d ^ expected[2])
+        mism = (len(found_a ^ expected[0]) + len(found_i ^ expected[1]) + len(found_d ^ expected[2])
+                + len(found_o ^ expected[3]))
         if mism:
             rc |= 1
     f["sets_mismatch"] = mism
@@ -1815,19 +1886,23 @@ def window_close(c, by, locked=False):
                     "veths_down": f["veths_down"], "boot_ns": W.boottime_ns(),
                     # D1-A: verify grades exec's link by this (precise: up; coarse: down)
                     "coarse": f["close"] != "precise", "discovery": f["discovery"],
-                    "infra4_flushed": f["infra4_flushed"], "dns_flushed": f["dns_flushed"]}
+                    "infra4_flushed": f["infra4_flushed"], "dns_flushed": f["dns_flushed"],
+                    "other_flushed": {k: f.get("%s_flushed" % k) for k in f.get("other_kinds", [])}}
     if not _write_token(c.P, tok):
         rc |= 16
         tok["close"]["rc"] = rc
     f["digest_recorded"] = _rerecord_digest(c, locked)
     line = ("SW-GUARD window-close verdict=%s by=%s allow4_sets=%d allow4_flushed=%d allow4_left=%d "
-            "infra4_sets=%d infra4_flushed=%d infra4_left=%d dns_sets=%d dns_flushed=%d dns_left=%d "
+            "infra4_sets=%d infra4_flushed=%d infra4_left=%d dns_sets=%d dns_flushed=%d dns_left=%d%s "
             "sets_mismatch=%d "
             "blackhole=%d/%d killed=%d alive_after=%d veths_down=%d/%d veths_kept=%d close=%s "
             "links_unmapped=%d token=CLOSED digest_recorded=%d discovery=%s rc=%d"
             % ("PASS" if rc == 0 else "FAIL", by, f["allow4_sets"], f["allow4_flushed"],
                f["allow4_left"], f["infra4_sets"], f["infra4_flushed"], f["infra4_left"],
                f["dns_sets"], f["dns_flushed"], f["dns_left"],
+               "".join(" %s_sets=%d %s_flushed=%d %s_left=%d" % (k, f["%s_sets" % k], k, f["%s_flushed" % k],
+                                                                 k, f["%s_left" % k])
+                       for k in f.get("other_kinds", [])),
                f["sets_mismatch"], f["blackhole"], f["blackhole_want"], f["killed"], f["alive_after"],
                f["veths_down"], f["veths_want"], f["veths_kept"], f["close"], f["links_unmapped"],
                f["digest_recorded"], f["discovery"], rc))
@@ -1953,40 +2028,21 @@ def apply_verdict(wline):
 
 def allow4_tables_in(text):
     """[(family, table)] of every table that DECLARES an allow4 set in a
-    ruleset text, derived from the transaction itself (the generator's own
-    `table <family> <name> {` and `    set allow4 {` lines), so no table list
-    is kept beside it."""
-    out, cur = [], None
-    for line in text.splitlines():
-        m = re.match(r"^table (\S+) (\S+) \{\s*$", line)
-        if m:
-            cur = (m.group(1), m.group(2))
-            continue
-        if re.match(r"^\}\s*$", line):
-            cur = None
-            continue
-        if cur and re.match(r"^\s+set allow4 \{", line) and cur not in out:
-            out.append(cur)
+    ruleset text, derived from the transaction itself: the allow kind of
+    gen.reach_sets_in (s4e8 W1), so no table list is kept beside it."""
+    k = _reach_kind_fn()
+    out = []
+    for fam, table, name in H.gen_module().reach_sets_in(text):
+        if k(name) == "allow" and (fam, table) not in out:
+            out.append((fam, table))
     return out
 
 
 def infra4_sets_in(text):
-    """[(family, table, set)] of every infra set a ruleset text DECLARES
-    (`set infra4 {` / `set infra4_<p> {` inside a `table <f> <n> {`), the
-    infra counterpart of allow4_tables_in (D1-A)."""
-    out, cur = [], None
-    for line in text.splitlines():
-        m = re.match(r"^table (\S+) (\S+) \{\s*$", line)
-        if m:
-            cur = (m.group(1), m.group(2))
-            continue
-        if re.match(r"^\}\s*$", line):
-            cur = None
-            continue
-        m = re.match(r"^\s+set (infra4(?:_\S+)?) \{", line)
-        if cur and m and cur + (m.group(1),) not in out:
-            out.append(cur + (m.group(1),))
-    return out
+    """[(family, table, set)] of every infra set a ruleset text DECLARES, the
+    infra kind of gen.reach_sets_in (D1-A; s4e8 W1)."""
+    k = _reach_kind_fn()
+    return [x for x in H.gen_module().reach_sets_in(text) if k(x[2]) == "infra"]
 
 
 def load_and_window(c, decl, rs):
@@ -2006,8 +2062,10 @@ def load_and_window(c, decl, rs):
         with open(rs, "rb") as f:
             data = f.read()
         txt = data.decode("utf-8", "replace")
-        tail = "".join("flush set %s %s allow4\n" % t for t in allow4_tables_in(txt))
-        tail += "".join("flush set %s %s %s\n" % t for t in infra4_sets_in(txt))   # D1-A
+        # s4e8 W1 (Shielding A2 gate B6): every reach set the transaction
+        # declares (gen.reach_sets_in, from REACH_SETS: allow4, infra4*,
+        # front4), so a new reach set is flushed here with no edit
+        tail = "".join("flush set %s %s %s\n" % t for t in H.gen_module().reach_sets_in(txt))
         path = os.path.join(P.gen, "ruleset-closed.nft")
         H.write_atomic(path, data + ("\n# sw-guard apply: window_end has passed; allow4 flushed in this "
                                      "same transaction\n" + tail).encode(), 0o600)

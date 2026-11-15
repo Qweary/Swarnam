@@ -131,6 +131,15 @@ AGENT = {"kind": "agent", "host_if": "sw-ag0", "peer_if": "sw-ag0p", "link": "16
 # legitimate socket in the host netns: the C1 generator keys its host output
 # drop on these (Shielding F1 cure a), resolving uids from the account database.
 AGENT_ACCOUNTS = ("swarnam", "swrelay")
+# s4e8 W1 (A2 plan section 1, the contract row): the TCP-ONLY SOCKS front.
+# It is NOT a namespace principal (Shielding Q3): `account` runs in the HOST
+# netns and listens on exec's host-side link address (dns.exec_listen) at
+# `socks_port`, and at `transparent_port` when the site opts into the
+# transparent path (Pentest A2 gate B1: off by default). The generator renders
+# the front's kernel rules from this row (front4, the F22 input drop, the
+# account's output chain); nothing here is loaded unless the mode is TCP-ONLY.
+# Not in host_netns_absent: the front owns a legitimate host-netns socket.
+FRONT = {"account": "swtcp", "socks_port": 1080, "transparent_port": 1081}
 
 # Mount points the explicit-base views (exec and agent) replace with their
 # own private filesystem, so a host path under one is not that path inside a
@@ -2610,6 +2619,9 @@ def cmd_contract(a):
                               "every packet with that ct mark `meta mark set ct mark`; inbound DNAT to exec sets both",
         "sysctl_changed": ["net.ipv4.ip_forward=1", "net.ipv4.conf.all.src_valid_mark=1 (both restored at down)"],
         "default_conntrack_sets": {"allow": "allow4", "deny": "deny4"},
+        "front": dict(FRONT, listen=link_addrs(PRINCIPALS["swexec"]["link"])[0],
+                      note=("TCP-ONLY SOCKS front (s4e8 W1): a host-netns account, not a principal; listens on "
+                            "exec's host-side link address only; rendered by the generator in TCP-ONLY only")),
         "seccomp": {"refuses": "socket(AF_NETLINK, *, NETLINK_NETFILTER)", "errno": "EPERM",
                     "abis": {ARCH: [hex(x) for x, _ in SECCOMP_ABIS.get(ARCH, [])]},
                     "residual": ["i386 socketcall (pointer args)", "io_uring IORING_OP_SOCKET"]},

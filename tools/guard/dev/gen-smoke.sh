@@ -155,6 +155,193 @@ total=$((total+1)); out=$(pj "$P" '" ".join(d["sw_ns_dns_up_args"][:2])')
 [ "$out" = "--internet-interface fixinet0" ] && pass=$((pass+1)) && r=ok || r=BAD; echo "arm=egress_dns_up_internet_interface $r :: $out"
 total=$((total+1)); out=$(grep -cF 'oifname != "fixinet0" ip daddr . meta l4proto . th dport @infra4_swexec accept' "$(dirname "$P")/ruleset.nft")
 [ "$out" = 1 ] && pass=$((pass+1)) && r=ok || r=BAD; echo "arm=egress_infra_accept_pinned $r :: $out"
+# ==== s4e8 W1: TCP-ONLY rules (A2 plan step 2), F22, and FL-A (T14) ====
+# The shipped generator still refuses TCP-ONLY (arm tcponly above). These
+# arms generate through dev/gen-tcponly.py, which widens MODES_BUILT in its
+# own process only (Shielding A2 gate B7: no production knob).
+chk() { total=$((total+1)); if [ "$2" = "$3" ]; then pass=$((pass+1)); r=ok; else r=BAD; fi; echo "arm=$1 want=$2 got=$3 $r"; }
+ROE="$HERE/../../roe-lint.py"
+ACCT="$W/acc-tcp.json"
+printf '[["swarnam", 2100, 2100], ["swrelay", 2200, 2200], ["swexec", 2000, 2000], ["swtcp", 2600, 2600]]\n' > "$ACCT"
+tco() { # generator site out [extra...] -- TCP-ONLY through the harness entry
+  local g="$1" st="$2" o="$3"; shift 3
+  python3 -I "$HERE/gen-tcponly.py" "$g" gen "${base[@]}" --accounts "$ACCT" --site "$st" --out "$o" "$@" 2>&1; }
+TS=$(mut 's/^mode: L3/mode: TCP-ONLY/' tcp2)
+TST="$W/tcpt.yaml"; { cat "$TS"; echo "tcp_transparent: true"; } > "$TST"
+# exec-side DNS as sw-ns would load it: the element count of its
+# competition-resolver set, rendered by sw-ns's own dns_egress_ruleset from a
+# plan's DNS inputs
+FENCE="$W/fence.py"
+cat > "$FENCE" <<'PYC'
+import importlib.util, json, re, sys
+spec = importlib.util.spec_from_file_location("swns_fence", sys.argv[1]); ns = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ns)
+d = json.load(open(sys.argv[2]))
+t = ns.dns_egress_ruleset({"agent": {"uid": 2500}, "exec": {"uid": 2501}}, {}, d["dns"]["upstreams"],
+                          d["dns"]["zones"], True, d["internet_interface"])
+m = re.search(r"set %s \{[^}]*?elements = \{ ([^}]*) \}" % ns.DNS_COMP_SET, t)
+print(len(m.group(1).split(",")) if m else 0)
+PYC
+pz() { python3 -c 'import json,sys;d=json.load(open(sys.argv[1]))["dns"];a=d["sw_ns_dns_up_args"]
+print(len(d["zones"]), a.count("--zone"), (d.get("tcp_only") or {}).get("exec_comp_dns", "none"))' "$1"; }
+vd() { tail -1 <<<"$1" | grep -o 'verdict=[A-Z]*' | cut -d= -f2; }
+# T23: TCP-ONLY generates and passes nft -c; Q1 option A under D4-B
+out=$(tco "$GEN" "$TS" "$W/t23"); rc=$?; last=$(tail -1 <<<"$out")
+chk t23_tcponly_generates "0 PASS ok socks" "$rc $(vd "$out") $(grep -o 'nft_check=[a-z]*' <<<"$last" | cut -d= -f2) $(grep -o ' front=[a-z+]*' <<<"$last" | cut -d= -f2)"
+chk t23_comp_dns_empty_and_warned "0 0 empty 0 1" "$(pz "$W/t23/plan.json") $(python3 -I "$FENCE" "$HERE/../sw-ns.py" "$W/t23/plan.json") $(grep -c '^warn tcp_only_dns exec_comp_dns=empty zones_not_forwarded=1 reverse_zones_not_forwarded=2 ' <<<"$out")"
+# capability control, the opposite verdict from the same instrument: L3
+# forwards the competition zone and its reverse zones; the set holds the resolver
+chk t23_l3_control_filled "3 3 none 1" "$(pz "$W/out-pass/plan.json") $(python3 -I "$FENCE" "$HERE/../sw-ns.py" "$W/out-pass/plan.json")"
+chk t23_agent_still_refuses 1 "$(python3 -c 'import json,sys;a,b=(json.load(open(x))["dns"]["agent_refuse"] for x in sys.argv[1:]);print(int(a==b and len(a)==3))' "$W/t23/plan.json" "$W/out-pass/plan.json")"
+chk t23_no_infra_routes 0 "$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["infra_routes"]))' "$W/t23/plan.json")"
+# mutant copies: the generator and the modules it loads beside it
+mkmut() { local d="$W/mut-$1"; mkdir -p "$d"
+  for f in sw-guard-gen.py swcommon.py sw-ns.py swhost.py swwindow.py sw-guard; do cp "$HERE/../$f" "$d/"; done; echo "$d"; }
+# mutate FILE: stdin holds python (anchor, replacement) tuples; prints yes only
+# when EVERY anchor matched exactly once and the file changed (LANDED)
+mutate() {
+  python3 -c '
+import hashlib, sys
+p = sys.argv[1]; s = open(p).read(); t = s; ok = True
+for a, b in eval("[" + sys.stdin.read() + "]"):
+    ok = ok and t.count(a) == 1
+    t = t.replace(a, b)
+open(p, "w").write(t)
+print("yes" if ok and hashlib.sha256(t.encode()).digest() != hashlib.sha256(s.encode()).digest() else "no")' "$1"; }
+# go-red: the TCP-ONLY branch keeps the zones (the competition zone only: the
+# reverse zones sit behind the elif the mutant does not reach), and the set fills
+MZ=$(mkmut zones)
+chk t23_gored_landed yes "$(mutate "$MZ/sw-guard-gen.py" <<<'("        zones = {}\n", "        pass\n")')"
+out=$(tco "$MZ/sw-guard-gen.py" "$TS" "$W/t23m" --sw-ns "$MZ/sw-ns.py" --roe-lint "$ROE")
+chk t23_gored_reads_filled "PASS 1 1 1" "$(vd "$out") $(pz "$W/t23m/plan.json" | cut -d' ' -f1,2) $(python3 -I "$FENCE" "$MZ/sw-ns.py" "$W/t23m/plan.json")"
+# the front account: resolved, never uid 0, the operator, or inside a host-absent range
+printf '[["swarnam", 2100, 2100], ["swrelay", 2200, 2200], ["swexec", 2000, 2000]]\n' > "$W/acc-nofront.json"
+out=$(python3 -I "$HERE/gen-tcponly.py" "$GEN" gen "${base[@]}" --accounts "$W/acc-nofront.json" --site "$TS" --out "$W/t23a" 2>&1)
+chk t23_front_account_missing_fails "FAIL 1 0" "$(vd "$out") $(grep -c 'front account swtcp does not exist' <<<"$out") $(ls "$W/t23a" 2>/dev/null | wc -l)"
+for c in "subrange 3005 host-netns-absent range of swexec" "operator 1000 uid 0 and the operator" "agent 2100 host-netns-absent range of swarnam"; do
+  set -- $c; n=$1; u=$2; shift 2
+  printf '[["swarnam", 2100, 2100], ["swrelay", 2200, 2200], ["swexec", 2000, 2000], ["swtcp", %s, %s]]\n' "$u" "$u" > "$W/acc-$n.json"
+  out=$(python3 -I "$HERE/gen-tcponly.py" "$GEN" gen "${base[@]}" --accounts "$W/acc-$n.json" --site "$TS" --out "$W/t23-$n" 2>&1)
+  chk "t23_front_uid_${n}_fails" "FAIL 1" "$(vd "$out") $(grep -c "$*" <<<"$out")"
+done
+tco "$GEN" "$TST" "$W/t23t" >/dev/null
+nsx() { unshare -Urn sh -c 'ip link add fixinet0 type dummy; ip link add sw-ex0 type veth peer name sw-ex0p; ip link add sw-ag0 type veth peer name sw-ag0p; '"$1"; }
+cnt() { nsx "nft -f '$1' && nft -j list table inet sw_guard" | python3 -c 'import json,sys
+it=json.load(sys.stdin)["nftables"]
+fe=[len(x["set"].get("elem",[])) for x in it if "set" in x and x["set"]["name"]=="front4"]
+ch={x["chain"]["name"] for x in it if "chain" in x}
+red=sum(1 for x in it if "rule" in x and any("redirect" in e for e in x["rule"]["expr"]))
+f22=sum(1 for x in it if "rule" in x and x["rule"]["chain"]=="input" and "1080" in json.dumps(x["rule"]["expr"]))
+print(fe[0] if len(fe)==1 else "missing", int("tcp_front_out" in ch), int("pre_tcp" in ch), red, f22)'; }
+# front4 is declared in every mode, empty and unused outside TCP-ONLY; the
+# transparent path is OFF unless the site opts in (Pentest A2 gate B1)
+chk t23_l3_front4_declared_empty "0 0 0 0 0" "$(cnt "$W/out-pass/ruleset.nft")"
+chk t23_direct_front4_declared_empty "0 0 0 0 0" "$(cnt "$W/out-direct/ruleset.nft")"
+chk t23_tcponly_default_no_transparent "1 1 0 0 1" "$(cnt "$W/t23/ruleset.nft")"
+chk t23_tcponly_transparent_opt_in "2 1 1 2 1" "$(cnt "$W/t23t/ruleset.nft")"
+chk t23_tcponly_netns_load_twice 0 "$(nsx "nft -f '$W/t23t/ruleset.nft' && nft -f '$W/t23t/ruleset.nft'" >/dev/null 2>&1; echo $?)"
+
+# F22 (Geiger N-1, kernel half), at the rendered-rule level as the kernel
+# holds it (reach arms come with tcp-smoke): input's FIRST rule drops the
+# front's ports on exec's host link address from every interface but exec's
+# veth (lo included); in_swexec's front accept and port drop come BEFORE ct
+# state established; the front account's output chain accepts only
+# established on exec's veth, then drops.
+FRONTCHK="$W/frontchk.py"
+cat > "$FRONTCHK" <<'PYC'
+import json, sys
+host, uid, veth = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+it = json.load(sys.stdin)["nftables"]
+R = {}
+for x in it:
+    if "rule" in x:
+        R.setdefault(x["rule"]["chain"], []).append(x["rule"]["expr"])
+C = {x["chain"]["name"]: x["chain"] for x in it if "chain" in x}
+def m(e):
+    return {(json.dumps(z["match"]["left"], sort_keys=True), z["match"]["op"], json.dumps(z["match"]["right"], sort_keys=True))
+            for z in e if "match" in z}
+def has(e, k):
+    return any(k in z for z in e)
+L = lambda **kw: json.dumps(kw, sort_keys=True)
+daddr = (L(payload={"protocol": "ip", "field": "daddr"}), "==", json.dumps(host))
+dport = (L(payload={"protocol": "tcp", "field": "dport"}), "==", json.dumps({"set": [1080, 1081]}, sort_keys=True))
+notif = (L(meta={"key": "iifname"}), "!=", json.dumps(veth))
+inp = R.get("input", [])
+f22 = int(bool(inp) and {daddr, dport, notif} <= m(inp[0]) and has(inp[0], "drop") and len(m(inp[0])) == 3)
+ex = R.get("in_swexec", [])
+idx = lambda p: next((i for i, e in enumerate(ex) if p(e)), None)
+i_acc = idx(lambda e: has(e, "accept") and any(t[2] == json.dumps("@front4") for t in m(e)))
+i_drop = idx(lambda e: has(e, "drop") and m(e) == {dport})
+i_est = idx(lambda e: any(t[0] == L(ct={"key": "state"}) for t in m(e)))
+order = int(None not in (i_acc, i_drop, i_est) and i_acc < i_drop < i_est)
+o = R.get("tcp_front_out", [])
+sk = (L(meta={"key": "skuid"}), "==", json.dumps(uid))
+out = int(C.get("tcp_front_out", {}).get("hook") == "output" and C["tcp_front_out"].get("policy") == "accept"
+          and len(o) == 2 and m(o[0]) == {sk, (L(meta={"key": "oifname"}), "==", json.dumps(veth)),
+                                             (L(ct={"key": "state"}), "in", json.dumps("established"))}
+          and has(o[0], "accept") and m(o[1]) == {sk} and has(o[1], "drop"))
+print("f22=%d order=%d out=%d" % (f22, order, out))
+PYC
+fch() { nsx "nft -f '$1' && nft -j list table inet sw_guard" | python3 "$FRONTCHK" 169.254.73.1 2600 sw-ex0; }
+chk f22_front_structure "f22=1 order=1 out=1" "$(fch "$W/t23/ruleset.nft")"
+# go-reds on what the kernel reads; each asserted to have LANDED (the line
+# matched exactly once and the file changed)
+gr() { # name src-ruleset then (anchor, replacement) tuples on stdin
+  cp "$2" "$W/gr-$1.nft"; mutate "$W/gr-$1.nft"; }
+chk f22_gored_input_drop_removed "yes f22=0 order=1 out=1" "$(gr f22 "$W/t23/ruleset.nft" <<<"('        ip daddr 169.254.73.1 tcp dport { 1080, 1081 } iifname != \"sw-ex0\" counter drop\n', '')") $(fch "$W/gr-f22.nft")"
+chk f22_gored_front_after_established "yes f22=1 order=0 out=1" "$(gr ord "$W/t23/ruleset.nft" <<<"('        tcp dport { 1080, 1081 } ip daddr . tcp dport @front4 accept\n        tcp dport { 1080, 1081 } drop\n        ct state established,related accept\n', '        ct state established,related accept\n        tcp dport { 1080, 1081 } ip daddr . tcp dport @front4 accept\n        tcp dport { 1080, 1081 } drop\n')") $(fch "$W/gr-ord.nft")"
+chk f22_gored_front_out_drop_removed "yes f22=1 order=1 out=0" "$(gr out "$W/t23/ruleset.nft" <<<"('        meta skuid 2600 counter drop\n', '')") $(fch "$W/gr-out.nft")"
+
+# T14 FL-A (Shielding A2 gate B6): every reach-granting rule (accept,
+# redirect, dnat) in the generator's tables and sw-ns's fence names only
+# REACH_SETS members or comp4/deny4, no literal inside comp4, no comp4 match
+# without a reach set; expected_close_sets equals the kernel's reach sets
+fla() { # gen ns ruleset plan
+  nsx "python3 -I '$HERE/fla-check.py' --gen '$1' --guard '$(dirname "$1")/sw-guard' --ns '$2' --ruleset '$3' --plan '$4'" 2>&1; }
+fv() { echo "$(vd "$1") $(tail -1 <<<"$1" | grep -o " $2=[0-9]*" | cut -d= -f2)"; }
+G0=$(mkmut clean)
+for c in "l3 out-pass" "direct out-direct" "tcponly t23" "tcponly_transparent t23t"; do
+  set -- $c; out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/$2/ruleset.nft" "$W/$2/plan.json")
+  chk "fla_$1" "PASS 1" "$(fv "$out" expected_eq)"
+done
+# mutants of the generator (and one of sw-ns), each LANDED, each read FAIL by
+# the field it exists for
+flm() { # name mode(tcp|tcpt|l3) field want; tuples on stdin
+  local d; d=$(mkmut "fla-$1"); local landed; landed=$(mutate "$d/sw-guard-gen.py")
+  if [ "$2" = l3 ]; then python3 -I "$d/sw-guard-gen.py" gen "${base[@]}" --site "$HERE/fixture-site.yaml" --out "$W/fm-$1" --sw-ns "$d/sw-ns.py" --roe-lint "$ROE" >/dev/null 2>&1
+  else tco "$d/sw-guard-gen.py" "$([ "$2" = tcpt ] && echo "$TST" || echo "$TS")" "$W/fm-$1" --sw-ns "$d/sw-ns.py" --roe-lint "$ROE" >/dev/null; fi
+  local out; out=$(fla "$d/sw-guard-gen.py" "$d/sw-ns.py" "$W/fm-$1/ruleset.nft" "$W/fm-$1/plan.json")
+  chk "fla_gored_$1" "yes FAIL $4" "$landed $(fv "$out" "$3")"; }
+flm new_named_accept_set tcp bad_sets 1 <<'TUP'
+('    t.append(_front_set("front4", front_elements(m)).rstrip("\\n"))\n',
+ '    t.append(_front_set("front4", front_elements(m)).rstrip("\\n"))\n    t.append(_set("extra4", m["allow"]).rstrip("\\n"))\n'),
+('            t.append("        tcp dport %s drop" % fports)\n',
+ '            t.append("        tcp dport %s drop" % fports)\n            t.append("        ip daddr @extra4 accept")\n')
+TUP
+flm literal_accept_in_comp tcp literal_in_comp 1 <<'TUP'
+('            t.append("        tcp dport %s drop" % fports)\n',
+ '            t.append("        tcp dport %s drop" % fports)\n            t.append("        ip daddr %s accept" % m["resolvers"][0])\n')
+TUP
+flm redirect_comp_without_reach tcpt comp_without_reach 1 <<'TUP'
+('ip daddr @allow4 redirect to :%d', 'ip daddr @comp4 redirect to :%d')
+TUP
+flm reach_row_removed tcp bad_sets 1 <<'TUP'
+('    {"kind": "front", "name": "front4"},\n', '')
+TUP
+flm front4_mode_dependent l3 expected_eq 0 <<'TUP'
+('    t.append(_front_set("front4", front_elements(m)).rstrip("\\n"))\n',
+ '    if m.get("front"):\n        t.append(_front_set("front4", front_elements(m)).rstrip("\\n"))\n')
+TUP
+# FBA-10's own shape: sw-ns's fence accepting the competition resolvers by an
+# anonymous literal instead of the named set the close flushes
+d=$(mkmut fla-dnslit)
+landed=$(mutate "$d/sw-ns.py" <<'TUP'
+('ip daddr @{DNS_COMP_SET} "', 'ip daddr {{ {", ".join(comp)} }} "')
+TUP
+)
+out=$(fla "$d/sw-guard-gen.py" "$d/sw-ns.py" "$W/out-pass/ruleset.nft" "$W/out-pass/plan.json")
+chk fla_gored_dns_literal_resolver "yes FAIL 1" "$landed $(fv "$out" literal_in_comp)"
+
 # ---- every address these fixtures name is reserved space (public repo) ----
 # The rule is a property of the whole PREFIX, not of its network address: a
 # prefix anchored one /24 below a documentation range straddles it and names
