@@ -1132,7 +1132,7 @@ def g_status(prog):
     c = ((TN.read_status(t.sdir) or {}).get("helper") or {}).get("counts") or {}
     out["counts"] = (",".join("%s:%s" % kv for kv in sorted(c.items())),
                      "auth_fail:3,cap_busy:None,cap_paused:2,clamp_error:None,frame_deadline:None,"
-                     "local_check_error:None,preauth_evicted:None")
+                     "local_check_error:0,preauth_evicted:0")
     return out
 
 

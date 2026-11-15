@@ -171,7 +171,9 @@ jumpbox sends can grow the file or change its shape (Shielding FL-2).
               "scope_gen": the gen_id the helper last ACKed or null,
               "counts": null or exactly the keys auth_fail, cap_busy,
                 cap_paused, frame_deadline, clamp_error, local_check_error,
-                preauth_evicted, each an int or null (Pentest F-E)}
+                preauth_evicted, each an int (0 when the helper has not
+                counted it) or null when the helper sent a value that is
+                not a non-negative int (Pentest F-E)}
   scope      {"state": "pending"|"ok"|"invalid", "gen_id", "pushed_t"}
   window     {"state": OPEN|CLOSING|CLOSED|ABSENT|MISSING, "expired",
               "pushed_t"}: sw-tunnel's OWN reading of the root-owned token
@@ -426,8 +428,9 @@ def clean_window(w):
 def clean_counts(c):
     if not isinstance(c, dict):
         return None
-    return {k: (c.get(k) if isinstance(c.get(k), int) and not isinstance(c.get(k), bool)
-                and 0 <= c.get(k) < (1 << 53) else None) for k in HELPER_COUNT_KEYS}
+    # the helper's counters omit a counter that never fired: absent reads 0
+    return {k: (c.get(k, 0) if isinstance(c.get(k, 0), int) and not isinstance(c.get(k, 0), bool)
+                and 0 <= c.get(k, 0) < (1 << 53) else None) for k in HELPER_COUNT_KEYS}
 
 
 def clean_gen(sc):
