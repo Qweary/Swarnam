@@ -12,7 +12,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$(cd "$HERE/.." && pwd)
 if [ "${SW_PF_INNER:-}" != 1 ]; then
-  SW_PF_INNER=1 exec unshare -Urn -- "$0" "$@"
+  SW_PF_INNER=1 exec unshare -Urn -- bash "$HERE/$(basename "$0")" "$@"
 fi
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 ARMS=0; BAD=0
