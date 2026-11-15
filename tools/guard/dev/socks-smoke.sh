@@ -14,9 +14,14 @@
 # and prints GORED ... clean="..." mutant="..." bites|DOES-NOT-BITE.
 # The pid namespace dies with the driver, so nothing it started can outlive it.
 #
+# Frames are version 2 (s4e8 W2): the stub answers with SWC2/SWR2 under the
+# smoke's key; the front reads that key, the master's pid and the helper's
+# nonce from a fixture TUNNEL_CRED. Groups peer (Geiger N-1), auth (Pentest
+# L1, Shielding FL9) and cred (the credential's checks) are new.
+#
 # Usage: socks-smoke.sh [group,...]   (layer1 expired impostor early corpus
 #        slowloris exhaust scope tierb reply status noknob ring heartbeat
-#        parse fifo pending accounting; default all)
+#        parse fifo pending accounting peer auth cred; default all)
 # Last line: SOCKS-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)

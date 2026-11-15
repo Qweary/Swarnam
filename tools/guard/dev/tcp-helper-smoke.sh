@@ -30,9 +30,14 @@
 # clamp.error (one raise in the tick clamp). The fixture DNS also answers over
 # TCP, for an answer too large for UDP.
 #
+# Frames are version 2 (s4e8 W2: Pentest L1 + Shielding FL9): the driver
+# sends the helper a KEY over its stdin, answers each SWC2 challenge with a
+# MACed SWT2 and checks each SWR2's MAC; the front reads the same key from a
+# fixture TUNNEL_CRED. Groups auth and imperson arm the authentication.
+#
 # Usage: tcp-helper-smoke.sh [group,...]   (sb3 names w5a tierb race nlslow
 #        step8 inflight clamp g1stale g1exit g1end g1eof consts frames ctrl
-#        local order recheck caps timing diff scope; default all)
+#        local order recheck caps timing diff scope auth imperson; default all)
 # Last line: TCP-HELPER-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)

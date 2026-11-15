@@ -5,14 +5,18 @@ S4E7-A2-PLAN-SE.md section 1 "Jumpbox helper" and section 2 "Helper, per
 frame", as amended by the Shielding and Penetration Tester gates and by the
 operator's ruling G1).
 
-THE CONTRACT IS sw-socks.py's MODULE DOCSTRING: the SWT1/SWR1 frames, the
-reason PAIRING rule and the normative HELPER OBLIGATIONS H1-H9. That text is
-authoritative. This docstring says how this file meets it, and it specifies
-the control channel, which is this file's own.
+THE CONTRACT IS sw-socks.py's MODULE DOCSTRING: the SWC2/SWT2/SWR2 frames
+(Pentest L1 authenticated frames and Shielding FL9's per-helper nonce, under
+new magics per H5), the reason PAIRING rule and the normative HELPER
+OBLIGATIONS H1-H10. That text is authoritative. This docstring says how this
+file meets it, and it specifies the control channel, which is this file's
+own.
 
-STANDALONE in this build: it is wired into nothing (no sw-tunnel, bootstrap,
-unit, apply, generator, verify or watchdog). The TCP-ONLY refusal in
-sw-guard, sw-guard-gen.py and sw-preflight stands.
+Started by sw-tunnel (`sw-tunnel tcp`) over the operator's ssh through a
+stdin bootstrap; wired into no unit, apply, generator, verify or watchdog.
+The TCP-ONLY refusal in sw-guard, sw-guard-gen.py and sw-preflight stands,
+and sw-tunnel refuses unless the applied mode is TCP-ONLY, so nothing starts
+this helper on a jumpbox while that refusal stands.
 
 Runs as the operator's own account on the jumpbox, in the foreground of the
 operator's ssh session. Python >= 3.7 standard library, ONE file, no Swarnam
@@ -39,6 +43,14 @@ fresh SCOPE and WINDOW frames arrive. Nothing is accepted before the first
 valid SCOPE and WINDOW (H6).
 
 Laptop -> helper:
+  KEY     {"type":"KEY","k":"<64 lowercase hex>"}, key-closed: the 32-byte
+          session key of Pentest L1, sent by sw-tunnel once, first, over this
+          stdin (never argv or the environment block, so never readable
+          under /proc/<pid>). A second KEY is refused (the first stays); a malformed
+          one sets none. Until a key is set every data frame is malformed
+          (closed, no reply, counted malformed_no_key). The key is never
+          echoed: HELLO, ACK, PONG and BYE carry only whether one is set.
+          Answer: ACK {"of":"KEY","ok":true|false,..}.
   SCOPE   {"type":"SCOPE","v":1,"gen_id":..,"allow":[..],"deny":[..],
            "infra_tcp":[..],"ruleset_sha":..(optional)}
           exactly scope.json's schema and checks (sw-socks.py parse_scope),
@@ -75,21 +87,30 @@ Laptop -> helper:
   CLOSE   {"type":"CLOSE"}  -> every connection closed, BYE, exit 0.
   LISTEN  reserved for A3: refused, REFUSED {"of":"LISTEN","reason":
           "listen_unavailable"}; the helper never listens for anyone else.
-Helper -> laptop: HELLO (once, first: pid, build, the bound listener, the
-Tier B label, every constant below and the fd limit), ACK, PONG, REFUSED,
+Helper -> laptop: HELLO (once, first: pid, build, helper_nonce, the bound
+listener, the Tier B label, every constant below and the fd limit; `build`
+is the bootstrap's verified digest under sw-tunnel, Shielding B4), ACK, PONG, REFUSED,
 REJECT, EVENT (window, staleness and exit transitions) and BYE (the last
 line, with the exit reason and the counters). Output is buffered without
 blocking; past CTRL_OUT_MAX it is dropped and counted ctrl_out_dropped.
 
 ═════════════════════════ PER DATA CONNECTION ═══════════════════════════════
-  1. accept. Past DATA_MAX live connections a new one is still accepted, its
-     frame read and answered status 5 busy (counted cap_busy); past BUSY_MAX
-     of those the listener pauses (counted cap_paused). Pentest F5.
-  2. read EXACTLY one SWT1 by length under FRAME_S from accept (H4, Pentest
-     F3): the 10-byte header, then alen + 2. An unknown magic (H5), an atype
-     other than 1 and 3 (0xF0 included, H3), a bad length, port 0 or a bad
-     name is malformed: closed, no reply. The client is not read again before
-     the reply.
+  1. accept, and send the SWC2 challenge at once (C_MAGIC, HELPER_NONCE, a
+     fresh per-connection nonce; L1, FL9). Past DATA_MAX live connections a
+     new one is still accepted, its frame read and verified and answered
+     status 5 busy (counted cap_busy); past BUSY_MAX of those the listener
+     pauses (counted cap_paused). Pentest F5.
+  2. read EXACTLY one SWT2 by length under FRAME_S from accept (H4, Pentest
+     F3): the 4-byte magic (checked alone, so a wrong one closes at once),
+     the rest of the T_HEAD-byte header, then alen + 2 + MAC_LEN. An unknown magic
+     (H5; SWT1 is retired and counted magic_retired), an atype other than 1
+     and 3 (0xF0 included, H3) or a bad length is malformed: closed, no
+     reply. Then the MAC over L_REQ, THIS connection's challenge and the
+     frame (H10): no key yet, or a MAC that does not verify (a co-tenant
+     without the key; a frame replayed from another connection, whose
+     challenge differs) is malformed, closed with no reply and nothing done
+     (counted malformed_no_key, auth_fail). Only then port 0 or a bad name
+     is malformed likewise. The client is not read again before the reply.
   3. W5a, then staleness (H6 a, H7) -> scope_denied/window. BEFORE any
      resolution.
   4. no scope (H6 b, Pentest F4) -> scope_denied/no_scope.
@@ -114,8 +135,10 @@ blocking; past CTRL_OUT_MAX it is dropped and counted ctrl_out_dropped.
         admits() does), on EVERY candidate. Both are pure: no syscall. The
         lists are looked up by bisection over their merged, sorted ranges,
         O(log n) per candidate, with the answer sw-socks.py's linear
-        admits() gives (Pentest PN3; pinned by the smoke's diff.h1 and
-        scope.bisect differentials). A failure is reason scope. None left
+        admits() gives (Pentest PN3). The smoke's diff.h1 and scope.bisect
+        differentials pin it at the lookup's edges, at a one-address gap
+        between merged ranges, and on non-IPv4 input (Shielding S1); they
+        sample, so they pin those cases, not every scope. A failure is reason scope. None left
         -> scope_denied/scope ("nothing
         this resolves to is yours to touch"), with NO netlink lookup, so
         jumpbox locality is never disclosed for an out-of-scope address.
@@ -146,7 +169,8 @@ blocking; past CTRL_OUT_MAX it is dropped and counted ctrl_out_dropped.
      LAST, W5a and staleness (Shielding B1 = Pentest HB1; Pentest RN1 =
      Shielding R1: the clock is read after the netlink lookup, which can
      take up to NETLINK_S). Between that read and connect_ex there is no
-     blocking syscall, only socket() and the non-blocking connect_ex. That
+     blocking syscall, only socket(), setblocking(False) (an fcntl) and the
+     non-blocking connect_ex (Shielding S3). That
      holds for syscalls: the interpreter can still switch the GIL to a
      resolver thread in that span, which can delay the SYN (its switch
      interval is 5 ms by default; the delay is not measured here).
@@ -160,7 +184,8 @@ blocking; past CTRL_OUT_MAX it is dropped and counted ctrl_out_dropped.
      LAST, W5a and staleness. Window failing -> scope_denied/window, which
      outranks H1's reason; else H1 failing -> scope_denied with its reason.
      Either way the target leg is reset and no OK reply is sent.
-  9. SWR1 ok with the connected address, then a byte relay: BUF per
+  9. SWR2 ok with the connected address (its MAC binds the challenge and the
+     front's nonce, H10), then a byte relay: BUF per
      direction, reads paused while a buffer is full, half-close propagated,
      no idle timeout. A failure reply carries 0.0.0.0 (F11), is followed by
      FIN, and whatever the client still sends is DISCARDED (bounded,
@@ -228,21 +253,16 @@ taken last, refuses it in both modes (Shielding B1 = Pentest HB1, RN1 = R1).
 The soft RLIMIT_NOFILE is raised toward the hard limit (this process only)
 and DATA_MAX is clamped to what it allows (HELLO data_max).
 
+Built in s4e8 W2 (were deferred): Pentest L1's authenticated frames and
+FL9's per-helper nonce (SWC2/SWT2/SWR2, H5, H10); the KEY control frame;
+HELLO's build from the bootstrap digest (B4). L1 does NOT cure the front's
+Geiger N-1: the front MACs whatever request it admits, an outsider's
+included, so N-1 is cured at the front by peer admission (sw-socks.py) and
+by the kernel input drop (the generator), never here.
 Deferred (not this build), each with its firing condition:
-  - FL9's per-helper nonce in the data frame and Pentest L1's authenticated
-    frames (both a new magic, H5). Fire with sw-tunnel's build, before any
-    code can start the helper, and at the latest in the commit that adds
-    TCP-ONLY to MODES_BUILT (sw-guard-gen.py). NEVER-CUT for wiring step 8.
-    L1 does not cure the front's N-1 (the front would MAC an outsider's
-    request); wiring takes N-1 and L1 together.
-  - The stdin bootstrap and its manifest digest (Shielding B4, FL8): fire
-    when sw-tunnel is built. Under a stdin bootstrap there is no __file__,
-    so HELLO's `build` (today the sha256 of __file__, "unknown" without one)
-    must become B4's digest: the bootstrap's digest IS the build identity.
-  - sw-tunnel itself. When it is built it must drop the operator's forward
-    when the helper exits (Pentest N3: after the helper exits, another
-    jumpbox uid can rebind its port and capture the agent's bytes).
-  - The F9 PROBE frame: with apply's front=ok. LISTEN: A3.
+  - The F9 PROBE frame: with apply's front=ok (sw-tunnel's forward=ok uses
+    an ordinary authenticated request for a floor address instead, which
+    connects to nothing). LISTEN: A3.
   - Per-candidate netlink lookups block the loop for at most NETLINK_S each
     on a hung netlink socket. The counts are UPPER BOUNDS, read from the
     code (Shielding R3 and N3c) and pinned by the smoke's `order` arms: 0
@@ -255,9 +275,11 @@ Deferred (not this build), each with its firing condition:
     never attempted, 0 for one out of scope, and at most
     2 * MAX_CANDIDATES + 1 per request; recheck_scope adds at most 1 per
     open relay per SCOPE frame (0 for a relay the new scope refuses on the
-    pure checks, and 0 with no scope). Fires on any local_check_error above 0 on a real
-    jumpbox; local_check_policy (blackhole/prohibit routes) is counted apart
-    and does not fire it.
+    pure checks, and 0 with no scope). Fires on any local_check_error above 0,
+    or any clamp_error above 0 (Shielding S4: a persistent clamp error
+    silently reverts tick mode to the wait before RN2), on a real jumpbox;
+    local_check_policy (blackhole/prohibit routes) is counted apart and does
+    not fire it.
 
 Value-free: no addresses, hostnames or tokens.
 """
@@ -266,6 +288,7 @@ import bisect
 import collections
 import errno
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -288,7 +311,7 @@ except ImportError:                  # tick-only Tier B, reported in HELLO
 STALE_S = 120.0              # H7: no WINDOW refresh this long -> close and refuse
 EXIT_STALE_S = 900.0         # H7: exit this long after the last refresh (or start)
 END_GRACE_S = 30.0           # H7: exit this long after the window latched
-FRAME_S = 5.0                # H4: the whole SWT1 within this of accept
+FRAME_S = 5.0                # H4: the whole SWT2 within this of accept
 RESOLVE_BUDGET_S = 3.0       # H9
 CONNECT_ATTEMPT_S = 1.5      # H9, Pentest B4
 CONNECT_TOTAL_S = 4.5        # H9
@@ -311,7 +334,14 @@ NETLINK_S = 0.5
 FLOOR = tuple(ipaddress.IPv4Network(n) for n in
               ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"))
 
-T_MAGIC, R_MAGIC = b"SWT1", b"SWR1"
+# L1 + FL9 (H5: the magic IS the version; SWT1/SWR1 are retired and read as
+# malformed): SWC2 challenge, SWT2 authenticated request, SWR2 authenticated reply
+C_MAGIC, T_MAGIC, R_MAGIC = b"SWC2", b"SWT2", b"SWR2"
+NONCE_LEN, MAC_LEN, KEY_LEN = 16, 16, 32
+T_HEAD = 4 + 4 + NONCE_LEN + 2          # magic, seq, front nonce, atype, alen
+R_LEN = 14 + MAC_LEN
+L_REQ, L_REP = b"swarnam-l1-req\0", b"swarnam-l1-rep\0"
+HELPER_NONCE = os.urandom(NONCE_LEN)    # FL9: this helper instance, fixed for its life
 ST_OK, ST_REFUSED, ST_UNREACH, ST_TIMEOUT, ST_SCOPE, ST_BUSY, ST_NOADDR = range(7)
 STATUS_NAMES = {ST_OK: "ok", ST_REFUSED: "refused", ST_UNREACH: "unreachable",
                 ST_TIMEOUT: "timeout", ST_SCOPE: "scope_denied", ST_BUSY: "busy",
@@ -320,6 +350,7 @@ R_NONE, R_WINDOW, R_SCOPE, R_NO_SCOPE, R_LOCAL, R_MALFORMED, R_RATE, R_RESOLVE =
 REASON_NAMES = {R_NONE: "none", R_WINDOW: "window", R_SCOPE: "scope", R_NO_SCOPE: "no_scope",
                 R_LOCAL: "local", R_MALFORMED: "malformed", R_RATE: "rate", R_RESOLVE: "resolve"}
 
+KEY_KEYS = {"type", "k"}
 SCOPE_KEYS = {"type", "v", "gen_id", "allow", "deny", "infra_tcp", "ruleset_sha"}
 SCOPE_REQUIRED = {"type", "v", "gen_id", "allow", "deny", "infra_tcp"}
 WINDOW_KEYS = {"type", "state", "remaining_s", "end_wall", "laptop_wall_high", "extend_id"}
@@ -337,6 +368,15 @@ PENDING = (WAIT, RESOLVE, CONNECT)
 
 
 def _build():
+    """The build identity HELLO reports (Shielding B4). Under sw-tunnel's
+    stdin bootstrap there is no __file__: the bootstrap has checked the
+    payload's sha256 against the digest it carries (taken by sw-tunnel from
+    the root-owned install manifest) and passes that digest in as
+    __sw_build__, so the bootstrap's digest IS the build. Run from a file,
+    the build is the file's sha256 (the same value for the same bytes)."""
+    b = globals().get("__sw_build__")
+    if isinstance(b, str) and len(b) == 64 and all(c in "0123456789abcdef" for c in b):
+        return b
     p = globals().get("__file__")
     if not p:
         return "unknown"
@@ -392,17 +432,19 @@ class Ranges:
 
 
 class Scope:
-    """admitted(a, p) EXACTLY as sw-socks.py's Scope.admits (H1): the same
-    answer as its linear scan, with the deny and allow lists looked up by
-    bisection (Ranges). Only an IPv4Address is admitted: every caller passes
-    one, and the linear form admits no IPv6Address either."""
+    """admitted(a, p) as sw-socks.py's Scope.admits (H1): for an
+    IPv4Address, the same answer as its linear scan, with the deny and allow
+    lists looked up by bisection (Ranges). Anything that is not an
+    IPv4Address (an IPv6Address, an IPv4Network, a str) is refused, never
+    raised on (Shielding S2): every caller passes an IPv4Address today, and
+    a raise in recheck_scope would end its sweep early."""
 
     def __init__(self, gen_id, allow, deny, infra):
         self.gen_id, self.allow, self.deny, self.infra = gen_id, allow, deny, infra
         self.allow_r, self.deny_r = Ranges(allow), Ranges(deny)
 
     def admits(self, a, port):
-        if a.version != 4:
+        if not isinstance(a, ipaddress.IPv4Address):     # Shielding S2: refuse, never raise
             return False
         x = int(a)
         if any(a in n for n in FLOOR) or self.deny_r.has(x):
@@ -804,10 +846,19 @@ class Resolver:
 
 # ─────────────────────────────── helper ───────────────────────────────────
 
-def swr1(seq, status, reason, addr=None):
-    """SWR1; every non-OK reply carries 0.0.0.0 (F11)."""
+def mac16(key, *parts):
+    """HMAC-SHA256 over the parts, truncated to MAC_LEN (L1)."""
+    return hmac.new(key, b"".join(parts), hashlib.sha256).digest()[:MAC_LEN]
+
+
+def swr2(key, chal, fnonce, seq, status, reason, addr=None):
+    """SWR2: the 14-byte SWR1 body under the new magic, then its MAC over
+    L_REP, this connection's challenge and the front's nonce, so a reply is
+    bound to one request on one connection to this helper (L1). Every
+    non-OK reply carries 0.0.0.0 (F11)."""
     a = addr.packed if (addr is not None and status == ST_OK) else b"\0\0\0\0"
-    return R_MAGIC + struct.pack(">IBB", seq, status, reason) + a
+    body = R_MAGIC + struct.pack(">IBB", seq, status, reason) + a
+    return body + mac16(key, L_REP, chal, fnonce, body)
 
 
 def outcome_of(err):
@@ -835,16 +886,20 @@ def reset(s):
 class Conn:
     __slots__ = ("id", "sock", "tgt", "st", "buf", "need", "deadline", "seq", "addr", "name", "port",
                  "busy", "cands", "tried", "outcome", "total_dl", "taddr", "c2t", "t2c", "cout",
-                 "c_eof", "t_eof", "t_shut", "c_shut", "shut_after", "drained", "closed", "masks")
+                 "c_eof", "t_eof", "t_shut", "c_shut", "shut_after", "drained", "closed", "masks",
+                 "chal", "fnonce")
 
     def __init__(self, cid, sock, deadline, busy):
         self.id, self.sock, self.tgt, self.st = cid, sock, None, FRAME
-        self.buf, self.need, self.deadline = bytearray(), 10, deadline
+        self.buf, self.need, self.deadline = bytearray(), 4, deadline       # the magic first
         self.seq, self.addr, self.name, self.port, self.busy = 0, None, None, 0, busy
         self.cands, self.tried, self.outcome, self.total_dl, self.taddr = [], 0, None, 0.0, None
         self.c2t, self.t2c, self.cout = bytearray(), bytearray(), bytearray()
         self.c_eof = self.t_eof = self.t_shut = self.c_shut = self.shut_after = False
         self.drained, self.closed, self.masks = 0, False, {}
+        # L1: the challenge sent at accept (C_MAGIC, HELPER_NONCE, a fresh nonce)
+        self.chal = C_MAGIC + HELPER_NONCE + os.urandom(NONCE_LEN)
+        self.fnonce = None
 
 
 class Helper:
@@ -855,6 +910,7 @@ class Helper:
         self.n_live = self.n_busy = 0
         self.paused = False
         self.scope, self.scope_state = None, "none"
+        self.key = None                      # L1: set once by a KEY frame; never echoed
         self.window = Window()
         self.local = LocalCheck(self.counts)
         self.timers = Timers(self.counts)
@@ -959,8 +1015,10 @@ class Helper:
         except Exception:                    # RecursionError, MemoryError, anything
             return self.corrupt("unparseable")
         t = f["type"]
-        self.counts["ctrl_" + t.lower()[:16] if t in ("SCOPE", "WINDOW", "PING", "CLOSE", "LISTEN")
+        self.counts["ctrl_" + t.lower()[:16] if t in ("KEY", "SCOPE", "WINDOW", "PING", "CLOSE", "LISTEN")
                     else "ctrl_unknown"] += 1
+        if t == "KEY":
+            return self.on_key(f)
         if t == "SCOPE":
             return self.on_scope(f)
         if t == "WINDOW":
@@ -972,6 +1030,22 @@ class Helper:
         if t == "LISTEN":                    # A3 not built
             return self.emit({"type": "REFUSED", "of": "LISTEN", "reason": "listen_unavailable"})
         return self.corrupt("unknown_type")
+
+    def on_key(self, f):
+        """L1: the session key, once, over stdin only (never argv or env). A
+        second KEY is refused and the first stays; a malformed one sets none.
+        The key is never echoed (HELLO, ACK, PONG, BYE and stderr carry only
+        whether one is set)."""
+        if self.key is not None:
+            self.counts["key_rejected"] += 1
+            return self.emit({"type": "ACK", "of": "KEY", "ok": False, "why": "key_set"})
+        k = f.get("k")
+        if (set(f) != KEY_KEYS or not isinstance(k, str) or len(k) != 2 * KEY_LEN
+                or any(ch not in "0123456789abcdef" for ch in k)):
+            self.counts["key_rejected"] += 1
+            return self.emit({"type": "ACK", "of": "KEY", "ok": False, "why": "malformed"})
+        self.key = bytes.fromhex(k)
+        self.emit({"type": "ACK", "of": "KEY", "ok": True})
 
     def corrupt(self, why):
         """Fail closed: no scope, window unknown, every relay closes."""
@@ -1007,7 +1081,7 @@ class Helper:
         w = self.window
         exp = w.expired(boot, wall)
         return {"type": "PONG", "n": n if isinstance(n, int) and not isinstance(n, bool) else None,
-                "pid": os.getpid(), "build": BUILD,
+                "pid": os.getpid(), "build": BUILD, "key": self.key is not None,
                 "window": {"state": w.state, "known": w.known, "expired": exp, "latched": w.latched,
                            "stale": w.stale(boot), "extend_id": w.extend_id,
                            "boot_left": None if w.boot_dl == INF else round(w.boot_dl - boot, 3),
@@ -1137,6 +1211,7 @@ class Helper:
                 self.counts["cap_busy"] += 1
             else:
                 self.n_live += 1
+            c.cout = bytearray(c.chal)              # L1: the challenge first, before any frame
             self.conns.add(c)
             self.by_id[c.id] = c
             self.counts["accepted"] += 1
@@ -1189,7 +1264,7 @@ class Helper:
         self.counts["reply_" + STATUS_NAMES[status]] += 1
         self.counts["refused_" + key] += 1
         self._drop_tgt(c, rst=True)
-        c.cout = bytearray(swr1(c.seq, status, reason))
+        c.cout = bytearray(swr2(self.key, c.chal, c.fnonce, c.seq, status, reason))
         c.shut_after = True
         c.st = DRAIN                          # F3: nothing after a refused frame is parsed or forwarded
         c.deadline = now() + DRAIN_S
@@ -1242,24 +1317,39 @@ class Helper:
         c.buf += b
         if len(c.buf) < c.need:
             return
-        if c.need == 10:
-            if bytes(c.buf[:4]) != T_MAGIC:             # H5: unknown magic
+        if c.need == 4:                                  # the magic alone, so a wrong one closes at once
+            if bytes(c.buf[:4]) != T_MAGIC:             # H5: unknown magic (SWT1 included: retired)
+                if bytes(c.buf[:4]) == b"SWT1":
+                    self.counts["magic_retired"] += 1
                 return self.malformed(c, "magic")
-            atype, alen = c.buf[8], c.buf[9]
+            c.need = T_HEAD
+            return
+        if c.need == T_HEAD:
+            atype, alen = c.buf[T_HEAD - 2], c.buf[T_HEAD - 1]
             if not ((atype == 1 and alen == 4) or (atype == 3 and 1 <= alen <= 253)):
                 return self.malformed(c, "atype")       # 0xF0 and every other atype (H3)
-            c.need = 12 + alen
+            c.need = T_HEAD + alen + 2 + MAC_LEN
             return
         f, c.buf = bytes(c.buf), bytearray()
+        # L1: nothing in the frame is acted on before its MAC verifies under the
+        # session key, over this connection's own challenge (a replay from any
+        # other connection carries another challenge's MAC)
+        if self.key is None:
+            return self.malformed(c, "no_key")
+        if not hmac.compare_digest(f[-MAC_LEN:], mac16(self.key, L_REQ, c.chal, f[:-MAC_LEN])):
+            self.counts["auth_fail"] += 1
+            return self.malformed(c, "auth")
         c.seq = struct.unpack(">I", f[4:8])[0]
-        alen = f[9]
-        c.port = struct.unpack(">H", f[10 + alen:12 + alen])[0]
+        c.fnonce = f[8:8 + NONCE_LEN]
+        alen = f[T_HEAD - 1]
+        a0 = T_HEAD + alen
+        c.port = struct.unpack(">H", f[a0:a0 + 2])[0]
         if c.port == 0:
             return self.malformed(c, "port")
-        if f[8] == 1:
-            c.addr = ipaddress.IPv4Address(f[10:14])
+        if f[T_HEAD - 2] == 1:
+            c.addr = ipaddress.IPv4Address(f[T_HEAD:T_HEAD + 4])
         else:
-            p = parse_name(f[10:10 + alen])
+            p = parse_name(f[T_HEAD:T_HEAD + alen])
             if p is None:
                 return self.malformed(c, "name")
             if p[0] == "v4":
@@ -1350,8 +1440,8 @@ class Helper:
             return self.reply_fail(c, ST_SCOPE, R_WINDOW, "window_at_syn")
         if r is not None:                              # the window outranks the candidate's own reason
             return self.reply_fail(c, ST_SCOPE, r, "denied_at_syn_" + REASON_NAMES[r])
-        # no blocking syscall from refusing() to connect_ex: socket() and a
-        # non-blocking connect_ex only (a slow netlink answer above is read
+        # no blocking syscall from refusing() to connect_ex: socket(),
+        # setblocking(False) (an fcntl; Shielding S3) and a non-blocking connect_ex only (a slow netlink answer above is read
         # BEFORE the clock, Pentest RN1 = Shielding R1). GIL switches to a
         # resolver thread can still fall here (module docstring, step 7).
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
@@ -1389,7 +1479,7 @@ class Helper:
         if r is not None:
             return self.reply_fail(c, ST_SCOPE, r, "denied_at_reply")
         self.counts["relays_opened"] += 1
-        c.t2c = bytearray(swr1(c.seq, ST_OK, R_NONE, c.taddr))
+        c.t2c = bytearray(swr2(self.key, c.chal, c.fnonce, c.seq, ST_OK, R_NONE, c.taddr))
         c.st = RELAY
         self.rearm(c)
 
@@ -1535,24 +1625,36 @@ class Helper:
         and a high-water at or past the deadline has already latched it (the
         handler that raised the high-water or lowered the deadline runs
         expired() before it returns), so while the member exists, realtime
-        reaching the deadline is when the wall arm can fire. A clock set
+        reaching the deadline is when the wall arm can fire. The realtime
+        read here ALSO raises the high-water (Pentest PN6): a read at or past
+        the wall deadline is therefore seen by the next housekeeping, which
+        latches, even when realtime reads earlier again by then. A clock set
         back therefore moves the wake later (TICK_S and the boottime deadline
-        still bound it), never into a run of short waits; a clock set
-        forward brings it nearer.
+        still bound it), never into a run of short waits. A clock set forward
+        BEFORE this read brings the wake nearer; one set forward DURING a
+        wait is seen only at the wake, up to TICK_S later, as before RN2
+        (root-only on the jumpbox; timerfd mode sees it at once through
+        TFD_TIMER_CANCEL_ON_SET).
         An instant already passed is KEPT, not dropped (Shielding N1 =
         Pentest PN1), so one that passed after housekeeping read its clock
-        gives a wait of 0, not TICK_S. That cannot spin: a member found
-        passed here is either ended by the next housekeeping, the boottime
-        and wall deadlines by latching (after which they are no longer
-        members) and the exit and grace instants by exiting, or no longer
-        passed at the next read (a refresh moves the exit instant later; the
-        realtime clock set back in between moves the wall one)."""
+        gives a wait of 0, not TICK_S. A member found passed here is either
+        ended by the next housekeeping (the boottime and wall deadlines by
+        latching, after which they are no longer members; the exit and grace
+        instants by exiting) or no longer passed at the next read (a refresh
+        moves the exit instant later; the realtime clock set back in between
+        moves the wall one). The spin Pentest PN6 measured (a realtime
+        phase-locked to read past the deadline here and before it in
+        housekeeping, 90,871 wakes) is closed by the high-water raise above,
+        and the smoke's clamp.oscillating arm pins it; that is a claim about
+        that clock, not a proof that no clock can make this loop spin."""
         w = self.window
         ds = self._life(t)
         if w.latched is None and w.known:
             ds.append(w.boot_dl)
             if w.wall_dl != INF:
-                ds.append(t + (w.wall_dl - time.time()))
+                wn = time.time()
+                w.wall_high(wn)          # Pentest PN6: this read raises the high-water too
+                ds.append(t + (w.wall_dl - wn))
         ds = [d for d in ds if d < INF]
         return min(ds) if ds else None
 
@@ -1605,7 +1707,8 @@ class Helper:
                 break
 
     def hello(self):
-        return {"type": "HELLO", "v": 1, "writer": "sw-tcp-helper", "pid": os.getpid(), "build": BUILD,
+        return {"type": "HELLO", "v": 2, "writer": "sw-tcp-helper", "pid": os.getpid(), "build": BUILD,
+                "helper_nonce": HELPER_NONCE.hex(), "frames": "SWC2/SWT2/SWR2", "key": self.key is not None,
                 "python": "%d.%d.%d" % sys.version_info[:3], "listen": "127.0.0.1:%d" % self.listen_port,
                 "tier_b": self.timers.label, "boot_clock": BOOT_CLOCK_NAME,
                 "stale_s": STALE_S, "exit_stale_s": EXIT_STALE_S, "end_grace_s": END_GRACE_S,

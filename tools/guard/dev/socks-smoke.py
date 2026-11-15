@@ -52,6 +52,9 @@ ONLY = set(sys.argv[3].split(",")) if len(sys.argv) > 3 and sys.argv[3] else Non
 
 G, M, D = "/run/g", "/run/m", "/run/d"
 SOCK = "/run/swarnam-tcp/fwd.sock"
+CRED = "/run/swarnam-tcp/tunnel.json"       # sw-socks.py's TUNNEL_CRED (code constant)
+KEY_HEX = bytes(range(0x40, 0x60)).hex()    # the smoke's session key (test value)
+NONCE_HEX = bytes(range(0x10, 0x20)).hex()  # the stub helper's nonce (test value)
 TOKEN, SCOPE, CFG = "/run/w/window.json", "/run/s/scope.json", "/run/c/cfg.json"
 STATUS, LOGS, H = "/run/st/status.json", "/run/logs", "/run/h"
 FRONT = ("127.0.0.1", 1080)
@@ -234,7 +237,8 @@ def stub(uid=0, mode="connect"):
     except FileNotFoundError:
         pass
     p = spawn(["python3", "-I", os.path.join(D, "socks-stub-helper.py"), "--sock", SOCK, "--stats", st,
-               "--mode", os.path.join(H, "mode"), "--names", json.dumps(NAMES)], uid)
+               "--mode", os.path.join(H, "mode"), "--names", json.dumps(NAMES),
+               "--key", KEY_HEX, "--nonce", NONCE_HEX], uid)
     line = first_line(p)
     assert line.startswith("STUB ready"), line
     p.stats = st
@@ -253,9 +257,24 @@ def frames(p):
         return {"frames": 0, "extra_bytes": 0, "last": None}
 
 
-def front(prog, raw=None, cfg_uid=0, cfg_mode=0o644, **over):
-    cfg = {"listen": "%s:%d" % FRONT, "scope": SCOPE, "window_token": TOKEN, "status": STATUS,
-           "operator_uid": 0, "master_pid": other_pid()}
+def cred(master_pid, key=KEY_HEX, nonce=NONCE_HEX, uid=0, mode=0o640, raw=None):
+    """sw-tunnel's credential as the front reads it (TUNNEL_CRED): owner the
+    operator (uid 0 here), group 2 (the front's), 0640."""
+    d = raw if raw is not None else {"v": 1, "key": key, "master_pid": master_pid, "helper_nonce": nonce}
+    tmp = CRED + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(d if isinstance(d, str) else json.dumps(d))
+    os.chown(tmp, uid, 2)
+    os.chmod(tmp, mode)
+    os.replace(tmp, CRED)
+
+
+def front(prog, raw=None, cfg_uid=0, cfg_mode=0o644, master_pid=None, **over):
+    """The front under test. master_pid goes into the credential (as
+    sw-tunnel writes it), never into the config (s4e8 W2)."""
+    cred(other_pid() if master_pid is None else master_pid)
+    cfg = {"listen": "%s:%d" % FRONT, "exec_peer": "127.0.0.1", "scope": SCOPE, "window_token": TOKEN,
+           "status": STATUS, "operator_uid": 0}
     cfg.update(over)
     if raw is not None:
         cfg = raw
@@ -880,8 +899,8 @@ def g_noknob(prog, only=None):
     out = {}
     tok_open()
     scope()
-    base = {"listen": "%s:%d" % FRONT, "scope": SCOPE, "window_token": TOKEN, "status": STATUS,
-            "operator_uid": 0, "master_pid": other_pid()}
+    base = {"listen": "%s:%d" % FRONT, "exec_peer": "127.0.0.1", "scope": SCOPE, "window_token": TOKEN,
+            "status": STATUS, "operator_uid": 0}
 
     def start(raw=None, **kw):
         f = front(prog, raw=raw, **kw)
@@ -892,7 +911,11 @@ def g_noknob(prog, only=None):
     out["unknown_key"] = ("unknown_key=%s" % start(raw=dict(base, disable_window=True)), "unknown_key=refused")
     out["not_root_owned"] = ("cfg_uid1=%s" % start(cfg_uid=1), "cfg_uid1=refused")
     out["writable"] = ("cfg_0666=%s" % start(cfg_mode=0o666), "cfg_0666=refused")
-    out["pid1_master"] = ("master_pid1=%s" % start(raw=dict(base, master_pid=1)), "master_pid1=refused")
+    # s4e8 W2: the master's pid is no longer a config key (it is in the credential)
+    out["master_pid_key"] = ("master_pid_key=%s" % start(raw=dict(base, master_pid=5)), "master_pid_key=refused")
+    out["exec_peer"] = ("missing=%s any=%s" % (start(raw={k: v for k, v in base.items() if k != "exec_peer"}),
+                                              start(raw=dict(base, exec_peer="0.0.0.0"))),
+                        "missing=refused any=refused")
     out["wildcard_listen"] = ("listen_any=%s" % start(raw=dict(base, listen="0.0.0.0:1080")),
                               "listen_any=refused")
     out["control"] = ("base=%s" % start(raw=base), "base=started")
@@ -1149,11 +1172,162 @@ def g_accounting(prog, only=None, fn=None):
                          "mixed=no-bite")}
 
 
+def last_reason(timeout=2.5, since=0):
+    """The reason of the newest guard-ring entry after `since` entries."""
+    st = wait_status(lambda x: len(x.get("ring", [])) > since, timeout)
+    r = st.get("ring", [])
+    return r[-1].get("reason", "absent") if len(r) > since else "absent"
+
+
+def ring_len():
+    return len(status().get("ring", []))
+
+
+def g_peer(prog, only=None):
+    """Geiger N-1, the front's half: only exec_peer is served. Here exec_peer
+    is 127.0.0.2; a client from 127.0.0.2 is exec, one from 127.0.0.1 is any
+    other local process or off-host neighbour that can route to the listen
+    address. The other peer is closed before a byte is read: 0 frames to the
+    helper, counted peer_refused, and NOT in the guard ring."""
+    out = {}
+    tok_open()
+    scope()
+    h = stub()
+    f = front(prog, master_pid=h.pid, exec_peer="127.0.0.2")
+    wait_status(lambda x: x.get("state") == "listening")
+
+    def probe(src):
+        f0, a0, r0 = frames(h)["frames"], T.a(("198.51.100.10", 8080)), ring_len()
+        try:
+            rep, _b, s = SC.connect(FRONT, "198.51.100.10", 8080, timeout=3.0, source=src)
+            s.close()
+        except OSError:
+            rep = "noconn"
+        time.sleep(0.3)
+        st = status()
+        return "rep=%s frames=%d acc=%d ring=+%d" % (rep, frames(h)["frames"] - f0,
+                                                    T.a(("198.51.100.10", 8080)) - a0, ring_len() - r0), st
+    own, _ = probe("127.0.0.2")
+    p0 = status().get("counts", {}).get("peer_refused", 0)
+    other, st = probe("127.0.0.1")
+    out["exec_peer"] = (own, "rep=00 frames=1 acc=1 ring=+0")
+    out["other_peer"] = ("%s peer_refused=+%d" % (other, st.get("counts", {}).get("peer_refused", 0) - p0),
+                         "rep=- frames=0 acc=0 ring=+0 peer_refused=+1")
+    stop_all()
+    return out
+
+
+def g_auth(prog, only=None):
+    """Pentest L1 and Shielding FL9, the front's half, against the stub:
+    every request is MACed under the credential's key; a reply whose MAC
+    does not verify, a version-1 reply, a challenge with another helper
+    nonce, and a recorded exchange replayed to a restarted front (the same
+    seq, the same challenge, so only the front's fresh nonce differs) are
+    each 0x01 with nothing used, and early data reaches no target."""
+    out = {}
+    tok_open()
+    scope()
+    h = stub()
+    k = ("198.51.100.10", 8080)
+    f = front(prog, master_pid=h.pid)
+    wait_status(lambda x: x.get("state") == "listening")
+
+    def probe(early=b""):
+        st0, r0, b0 = frames(h), ring_len(), T.b(k)
+        try:
+            rep, _b, s = ask("198.51.100.10", 8080, early=early)
+            s.close()
+        except OSError:
+            rep = "noconn"
+        time.sleep(0.3)
+        st1 = frames(h)
+        return rep, st1["frames"] - st0["frames"], st1.get("auth_ok", 0) - st0.get("auth_ok", 0), \
+            st1.get("auth_bad", 0) - st0.get("auth_bad", 0), (last_reason(since=r0) if rep != "00" else "-"), \
+            T.b(k) - b0
+    rep, fr, ok, bad, _r, _b = probe()
+    out["request_mac"] = ("rep=%s frames=%d auth_ok=+%d auth_bad=+%d" % (rep, fr, ok, bad),
+                          "rep=00 frames=1 auth_ok=+1 auth_bad=+0")
+    set_mode("badmac")
+    rep, fr, _o, _x, why, tb = probe(early=b"agent-secret")
+    out["badmac"] = ("rep=%s reason=%s early_bytes_at_target=%d" % (rep, why, tb),
+                     "rep=01 reason=helper_auth early_bytes_at_target=0")
+    set_mode("oldreply")
+    rep, fr, _o, _x, why, tb = probe(early=b"agent-secret")
+    out["oldreply"] = ("rep=%s early_bytes_at_target=%d" % (rep, tb), "rep=01 early_bytes_at_target=0")
+    set_mode("othernonce")
+    rep, fr, _o, _x, why, _t = probe()
+    out["othernonce"] = ("rep=%s frames=%d reason=%s" % (rep, fr, why), "rep=01 frames=0 reason=helper_nonce")
+    # record the first exchange of a fresh front (seq 1), then replay it to another fresh front
+    set_mode("connect")
+    stop(f)
+    f = front(prog, master_pid=h.pid)
+    wait_status(lambda x: x.get("state") == "listening")
+    rep1 = probe()[0]
+    rec = frames(h)
+    stop(f)
+    set_mode("replay:%s:%s" % (rec.get("last_chal"), rec.get("last_reply")))
+    f = front(prog, master_pid=h.pid)
+    wait_status(lambda x: x.get("state") == "listening")
+    rep, fr, _o, _x, why, _t = probe()
+    out["replayed_reply"] = ("first=%s replayed=%s reason=%s" % (rep1, rep, why),
+                             "first=00 replayed=01 reason=helper_auth")
+    set_mode("connect")
+    stop_all()
+    return out
+
+
+def g_cred(prog, only=None):
+    """The credential (TUNNEL_CRED) as the front reads it per request: a
+    missing, wrongly owned, other-readable, symlinked or invalid one is 0x01
+    no_cred with 0 frames; a credential with another key reaches the helper
+    but fails there (auth_bad) and its reply fails here."""
+    out = {}
+    tok_open()
+    scope()
+    h = stub()
+    f = front(prog, master_pid=h.pid)
+    wait_status(lambda x: x.get("state") == "listening")
+
+    def probe():
+        st0, r0 = frames(h), ring_len()
+        try:
+            rep, _b, s = ask("198.51.100.10", 8080)
+            s.close()
+        except OSError:
+            rep = "noconn"
+        time.sleep(0.2)
+        st1 = frames(h)
+        why = last_reason(since=r0) if rep != "00" else "-"
+        return "rep=%s frames=%d reason=%s" % (rep, st1["frames"] - st0["frames"], why), \
+            st1.get("auth_bad", 0) - st0.get("auth_bad", 0)
+    out["control"] = (probe()[0], "rep=00 frames=1 reason=-")
+    os.unlink(CRED)
+    out["missing"] = (probe()[0], "rep=01 frames=0 reason=no_cred")
+    cred(h.pid, uid=1)
+    out["wrong_owner"] = (probe()[0], "rep=01 frames=0 reason=no_cred")
+    cred(h.pid, mode=0o644)
+    out["world_readable"] = (probe()[0], "rep=01 frames=0 reason=no_cred")
+    cred(h.pid)
+    os.rename(CRED, CRED + ".real")
+    os.symlink(CRED + ".real", CRED)
+    out["symlink"] = (probe()[0], "rep=01 frames=0 reason=no_cred")
+    os.unlink(CRED)
+    cred(h.pid, raw={"v": 1, "key": KEY_HEX, "master_pid": 1, "helper_nonce": NONCE_HEX})
+    out["pid1"] = (probe()[0], "rep=01 frames=0 reason=no_cred")
+    cred(h.pid, raw={"v": 1, "key": KEY_HEX, "master_pid": h.pid, "helper_nonce": NONCE_HEX, "x": 1})
+    out["extra_key"] = (probe()[0], "rep=01 frames=0 reason=no_cred")
+    cred(h.pid, key=bytes(range(32)).hex())
+    r, bad = probe()
+    out["other_key"] = ("%s auth_bad=+%d" % (r, bad), "rep=01 frames=1 reason=helper_auth auth_bad=+1")
+    stop_all()
+    return out
+
+
 GROUPS = {"layer1": g_layer1, "expired": g_expired, "impostor": g_impostor, "early": g_early,
           "corpus": g_corpus, "slowloris": g_slowloris, "exhaust": g_exhaust, "scope": g_scope,
           "tierb": g_tierb, "reply": g_reply, "status": g_status, "noknob": g_noknob,
           "ring": g_ring, "heartbeat": g_heartbeat, "parse": g_parse, "fifo": g_fifo,
-          "pending": g_pending, "accounting": g_accounting}
+          "pending": g_pending, "accounting": g_accounting, "peer": g_peer, "auth": g_auth, "cred": g_cred}
 
 # (mutant, group.sub that must flip, [(old, new, count)])
 MUTANTS = [
@@ -1181,13 +1355,13 @@ MUTANTS = [
       ("    if (st2.st_dev, st2.st_ino, st2.st_uid) != (st.st_dev, st.st_ino, ROOT_UID) or st2.st_mode & 0o022:",
        "    if (st2.st_dev, st2.st_ino) != (st.st_dev, st.st_ino) or st2.st_mode & 0o022:", 1)]),
     ("no_peercred", "impostor.other_uid",
-     [('        if uid != self.cfg["operator_uid"] or pid != self.cfg["master_pid"]:', "        if False:", 1)]),
+     [('        if uid != self.cfg["operator_uid"] or pid != c.cred["master_pid"]:', "        if False:", 1)]),
     ("no_peercred_pid", "impostor.other_pid",
-     [('        if uid != self.cfg["operator_uid"] or pid != self.cfg["master_pid"]:',
+     [('        if uid != self.cfg["operator_uid"] or pid != c.cred["master_pid"]:',
        '        if uid != self.cfg["operator_uid"]:', 1)]),
     ("early_forward", "early.helper_denied_name",
-     [("        c.fout = bytearray(build_frame(c.seq, addr=c.addr, name=c.name, port=c.port))",
-       "        c.fout = bytearray(build_frame(c.seq, addr=c.addr, name=c.name, port=c.port)) + _early(c.sock)", 1),
+     [("                                       addr=c.addr, name=c.name, port=c.port))\n",
+       "                                       addr=c.addr, name=c.name, port=c.port)) + _early(c.sock)\n", 1),
       ("class Conn:\n",
        "def _early(s):\n    try:\n        return s.recv(65536, socket.MSG_DONTWAIT)\n    except OSError:\n"
        "        return b''\n\n\nclass Conn:\n", 1)]),
@@ -1287,13 +1461,35 @@ MUTANTS = [
        "                         | os.O_CLOEXEC, 0o644)\n",
        "            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)\n",
        1)]),
+    # Geiger N-1, the front's half: the peer admission removed
+    ("no_peer_check", "peer.other_peer",
+     [('            if peer[0] != self.cfg["exec_peer"]:    # Geiger N-1: exec\'s peer only', "            if False:", 1)]),
+    # Pentest L1: the reply MAC check removed
+    ("no_reply_mac", "auth.badmac",
+     [("        if not hmac.compare_digest(r[14:R_LEN], mac16(c.cred[\"key\"], L_REP, c.chal, c.fnonce, r[:14])):",
+       "        if False:", 1)]),
+    # L1: the front's own nonce no longer fresh (a recorded exchange replays)
+    ("fnonce_constant", "auth.replayed_reply",
+     [("        c.chal, c.fnonce = chal, os.urandom(NONCE_LEN)", "        c.chal, c.fnonce = chal, bytes(NONCE_LEN)", 1)]),
+    # FL9: the helper-nonce check removed (the request goes to any helper's challenge)
+    ("no_nonce_check", "auth.othernonce",
+     [('        if not hmac.compare_digest(chal[4:4 + NONCE_LEN], c.cred["helper_nonce"]):', "        if False:", 1)]),
+    ("cred_owner_unchecked", "cred.wrong_owner",
+     [("        if not stat.S_ISREG(st.st_mode) or st.st_uid != operator_uid or stat.S_IMODE(st.st_mode) not in (0o600, 0o640):",
+       "        if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) not in (0o600, 0o640):", 1)]),
+    ("cred_mode_unchecked", "cred.world_readable",
+     [("        if not stat.S_ISREG(st.st_mode) or st.st_uid != operator_uid or stat.S_IMODE(st.st_mode) not in (0o600, 0o640):",
+       "        if not stat.S_ISREG(st.st_mode) or st.st_uid != operator_uid:", 1)]),
+    ("cred_follows_symlink", "cred.symlink",
+     [("        fd = os.open(TUNNEL_CRED, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)",
+       "        fd = os.open(TUNNEL_CRED, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)", 1)]),
     # Shielding FL4 probe A: Tier B skips requests waiting on the helper
     ("expiry_skips_pending", "pending.window",
-     [("            elif c.st == FWD:\n                self.fail(c, 0x02, reason)",
+     [("            elif c.st in WAITING:\n                self.fail(c, 0x02, reason)",
        "            elif False:\n                self.fail(c, 0x02, reason)", 1)]),
     # Shielding FL4 probe B: the scope re-check skips requests waiting on the helper
     ("recheck_skips_pending", "pending.scope",
-     [("            if c.st not in (RELAY, FWD):\n                continue",
+     [("            if c.st not in (RELAY,) + WAITING:\n                continue",
        "            if c.st != RELAY:\n                continue", 1)]),
 ]
 
