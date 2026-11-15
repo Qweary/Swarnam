@@ -34,19 +34,43 @@ Measured:
                     (`view_pseudo_roots`) or `view_binds_hidden_under_private`.
                     /tmp and /run are fine (binds go on top). A contract
                     without these rows FAILs (never guessed).
-  jb_local_in_allow s4e8 W1 (Pentest N2): jumpbox routes that intersect allow
-                    on a device other than the jumpbox's default-route
-                    device(s), e.g. a container bridge whose subnet lies
-                    inside allow: the helper's local check admits those
+  jb_local_in_allow s4e8 W1 (Pentest N2): jumpbox routes, in EVERY routing
+                    table and each nexthop of a multipath route (W1 fix,
+                    Pentest W1-4), that intersect allow on a device other
+                    than the device(s) of the jumpbox's MAIN-table default
+                    route, e.g. a container bridge whose subnet lies inside
+                    allow: the helper's local check admits those
                     containers. WARN, never a refusal (capability first).
                     A second competition NIC is flagged too; the WARN names
                     each device so the operator can tell them apart.
-  jb_cotenants      s4e8 W1 (L-T7 moved here): distinct uids other than root
-                    and the operator's own that own a process the operator
-                    can see on the jumpbox (`unknown` without ps; a lower
-                    bound when /proc has hidepid, jb_cotenants_basis says
-                    which); jb_same_user_sessions counts the operator's own
-                    login sessions. Report only; L1's firing condition.
+                    jb_routes_skipped counts ROUTE lines dropped as
+                    malformed: a device that is not an interface name
+                    (IFNAME_RE; W1 fix, Shielding F4: a raw ESC in a device
+                    name reached the operator's terminal), a destination
+                    that is not an IPv4 network, or a bad table token.
+  jb_login_uids     s4e8 W1 (L-T7 moved here; W1 fix, Shielding F3 /
+                    Pentest W1-4, renamed from jb_cotenants, which claimed
+                    more than it counted): distinct uids at or above the
+                    jumpbox's UID_MIN, not 65534 and not the operator's,
+                    that own a process the operator can see (`unknown`
+                    without ps; a lower bound when /proc has hidepid,
+                    jb_login_uids_basis says which). System daemons are not
+                    counted.
+  jb_same_uid_sids  (renamed from jb_same_user_sessions) distinct session
+                    ids other than the check's own holding a process of the
+                    operator's jumpbox account: every ssh connection, -T,
+                    -N and scp included, is one (who/utmp sees only pty
+                    logins). A user service manager is one too, so it is an
+                    upper bound on other logins of the shared account.
+                    Report only; L1's firing condition.
+                    THESE FACTS ARE THE JUMPBOX'S REPORT ON ITSELF and a
+                    hostile jumpbox can spoof every one (claim a bridge as a
+                    second main-table default route to hide it, print
+                    login_uids=0, print two lines). They are untrusted by
+                    design: no kernel control on the laptop depends on them,
+                    and nothing here tries to "cure" that. They are measured
+                    in L3, and (W1 fix, Shielding F5) in TCP-ONLY as soon as
+                    its preflight refusal is removed (JB_FACT_MODES).
   clock_source      `target`: in slice 1 the jumpbox is in the deny set for
                     exec, so `ev --clock` reads target time and names it
                     (Pentest P4-6); jb_clock_skew_s is measured here, read-only
@@ -61,6 +85,7 @@ import argparse
 import ipaddress
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -76,10 +101,18 @@ class Fail(Exception):
     pass
 
 
+# s4e8 W1 fix (Shielding F5): the modes that ask the jumpbox and report its
+# route and co-tenant facts. TCP-ONLY is listed now, while run() still
+# refuses that mode above them, so lifting the refusal (W3) needs no edit
+# here. dev/preflight-smoke.sh reads these facts for TCP-ONLY in-process.
+JB_FACT_MODES = ("L3", "TCP-ONLY")
+TABLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}\Z")
+
+
 def out_line(verdict, f, reason=None):
     keys = ("mode", "detected", "placement", "l3", "callbacks", "jumpbox_addrs", "internet_routable_targets",
             "infra_reach", "infra_unprobed", "l3_residue", "l3_state", "jb_local_in_allow",
-            "jb_cotenants", "jb_cotenants_basis", "jb_same_user_sessions", "clock_source",
+            "jb_routes_skipped", "jb_login_uids", "jb_login_uids_basis", "jb_same_uid_sids", "clock_source",
             "jb_clock_skew_s", "out")
     parts = ["PREFLIGHT verdict=%s" % verdict]
     if reason:
@@ -110,7 +143,8 @@ def ssh_check(a):
         raise Fail("jumpbox_unreachable:ssh_rc_%d" % r.returncode)
     kv = dict(t.split("=", 1) for t in line.split()[2:] if "=" in t)
     addrs, jbtime = [], None
-    extra = {"routes": [], "cotenants": None}
+    extra = {"routes": [], "cotenants": None, "routes_skipped": 0}
+    ifname_re = H.gen_module().IFNAME_RE
     for l in text.splitlines():
         if l.startswith("ADDR "):
             try:
@@ -120,9 +154,22 @@ def ssh_check(a):
             if ip.version == 4 and not ip.is_loopback:
                 addrs.append(str(ip))
         elif l.startswith("ROUTE "):
+            # W1 fix (Shielding F4): the device is printed back to the
+            # operator, so a line whose device is not an interface name, whose
+            # destination is not an IPv4 network, or whose table token is
+            # malformed is skipped (and counted), never echoed
             parts = l.split()
-            if len(parts) == 3:
-                extra["routes"].append((parts[1], parts[2]))
+            ok = len(parts) in (3, 4) and bool(ifname_re.match(parts[2])) and (
+                len(parts) == 3 or bool(TABLE_RE.match(parts[3])))
+            if ok and parts[1] != "default":
+                try:
+                    ok = ipaddress.ip_network(parts[1], strict=False).version == 4
+                except ValueError:
+                    ok = False
+            if ok:
+                extra["routes"].append((parts[1], parts[2], parts[3] if len(parts) == 4 else "main"))
+            else:
+                extra["routes_skipped"] += 1
         elif l.startswith("COTENANTS "):
             extra["cotenants"] = dict(t.split("=", 1) for t in l.split()[1:] if "=" in t)
         elif l.startswith("TIME "):
@@ -135,20 +182,65 @@ def ssh_check(a):
 
 def jb_routes_in_allow(routes, allow):
     """s4e8 W1 (Pentest N2): [(network, device)] of every jumpbox route that
-    intersects an allow network, on a device that carries no default route.
+    intersects an allow network, on a device that carries no MAIN-table
+    default route (a default route in another table, wg-quick's or an exit
+    node's, does not make its device an uplink). routes: (dst, dev, table).
     Read-only; the caller WARNs."""
-    uplinks = {dev for dst, dev in routes if dst == "default"}
+    uplinks = {dev for dst, dev, tbl in routes if dst == "default" and tbl == "main"}
     out = []
-    for dst, dev in routes:
+    for dst, dev, _tbl in routes:
         if dst == "default" or dev in uplinks:
             continue
         try:
             n = ipaddress.ip_network(dst, strict=False)
         except ValueError:
             continue
-        if n.version == 4 and any(n.overlaps(a) for a in allow):
+        if n.version == 4 and any(n.overlaps(a) for a in allow) and (str(n), dev) not in out:
             out.append((str(n), dev))
     return out
+
+
+def ask_jumpbox(a, mode, jb_file):
+    """The jumpbox, read-only, over the operator's own ssh, in every mode of
+    JB_FACT_MODES; writes jumpbox-addrs.txt. Returns the jb dict run() uses."""
+    jb = {"addrs": [], "endpoint": None, "proxyjump": False, "check": {}, "time": None,
+          "routes": [], "cotenants": None, "routes_skipped": 0}
+    if mode in JB_FACT_MODES:
+        if not a.jumpbox:
+            raise Fail("%s_needs_--jumpbox_<ssh_alias>" % mode)
+        kv, addrs, jbtime, extra = ssh_check(a)
+        ep, jump = ssh_endpoint(a)
+        jb.update(check=kv, time=jbtime, endpoint=ep, proxyjump=jump, routes=extra["routes"],
+                  cotenants=extra["cotenants"], routes_skipped=extra["routes_skipped"])
+        if ep:
+            addrs.append(ep.split(":")[0])
+        jb["addrs"] = sorted(set(addrs), key=lambda x: ipaddress.ip_address(x))
+        if not jb["addrs"]:
+            raise Fail("jumpbox_reported_no_addresses")
+        with open(jb_file, "w") as fh:
+            fh.write("".join(x + "\n" for x in jb["addrs"]))
+    elif os.path.exists(jb_file):
+        os.unlink(jb_file)
+    return jb
+
+
+def jumpbox_facts(mode, jb, allow, f):
+    """s4e8 W1 (Pentest N2; L-T7): jumpbox routes inside allow on a non-uplink
+    device, and co-tenants, into f, in every mode of JB_FACT_MODES. Report
+    only. Returns the [(network, device)] list the WARN names."""
+    if mode not in JB_FACT_MODES:
+        return []
+    local_in_allow = jb_routes_in_allow(jb["routes"], allow)
+    f["jb_local_in_allow"] = len(local_in_allow)
+    f["jb_routes_skipped"] = jb.get("routes_skipped", 0)
+    ct = jb["cotenants"] or {}
+    uids = ct.get("login_uids", "unknown")
+    f["jb_login_uids"] = uids if uids.isdigit() else "unknown"
+    f["jb_login_uids_basis"] = ("none" if f["jb_login_uids"] == "unknown"
+                                else "ps_hidepid" if ct.get("hidepid") == "y" else "ps")
+    ss = ct.get("same_uid_sids", "unknown")
+    f["jb_same_uid_sids"] = ss if ss.isdigit() else "unknown"
+    return local_in_allow
 
 
 def ssh_endpoint(a):
@@ -250,25 +342,8 @@ def run(a, f):
     os.makedirs(a.out, mode=0o700, exist_ok=True)
     jb_file = os.path.join(a.out, "jumpbox-addrs.txt")
 
-    # L3: the jumpbox, read-only, over the operator's own ssh
-    jb = {"addrs": [], "endpoint": None, "proxyjump": False, "check": {}, "time": None,
-          "routes": [], "cotenants": None}
-    if mode == "L3":
-        if not a.jumpbox:
-            raise Fail("L3_needs_--jumpbox_<ssh_alias>")
-        kv, addrs, jbtime, extra = ssh_check(a)
-        ep, jump = ssh_endpoint(a)
-        jb.update(check=kv, time=jbtime, endpoint=ep, proxyjump=jump, routes=extra["routes"],
-                  cotenants=extra["cotenants"])
-        if ep:
-            addrs.append(ep.split(":")[0])
-        jb["addrs"] = sorted(set(addrs), key=lambda x: ipaddress.ip_address(x))
-        if not jb["addrs"]:
-            raise Fail("jumpbox_reported_no_addresses")
-        with open(jb_file, "w") as fh:
-            fh.write("".join(x + "\n" for x in jb["addrs"]))
-    elif os.path.exists(jb_file):
-        os.unlink(jb_file)
+    # the jumpbox (L3, and TCP-ONLY once its refusal above is removed)
+    jb = ask_jumpbox(a, mode, jb_file)
     f["jumpbox_addrs"] = len(jb["addrs"])
 
     # The competition model, through the generator (and so through roe-lint).
@@ -279,7 +354,7 @@ def run(a, f):
     try:
         roe = gen.import_roe_lint(os.path.abspath(a.roe_lint))
         m = gen.build_model(H.model_args(profile=a.profile, site=a.site, prior=prior,
-                                         jumpbox_addrs=jb_file if mode == "L3" else None,
+                                         jumpbox_addrs=jb_file if mode in JB_FACT_MODES else None,
                                          route_oracle=a.route_oracle), roe)
     except gen.GenFail as e:
         raise Fail("gen:%s" % e)
@@ -300,20 +375,9 @@ def run(a, f):
         raise Fail("mode_mismatch_site=L3_detected=DIRECT:a_declared_target_routes_via_%s;"
                    "plugged_in_means_DIRECT" % via[direct[0]])
 
-    # s4e8 W1 (Pentest N2; L-T7): jumpbox routes inside allow on a non-uplink
-    # device, and co-tenants. Measured whenever the jumpbox was asked (L3 now;
-    # TCP-ONLY when its preflight refusal is removed). Report only.
-    local_in_allow = []
-    if mode == "L3":
-        local_in_allow = jb_routes_in_allow(jb["routes"], m["allow"])
-        f["jb_local_in_allow"] = len(local_in_allow)
-        ct = jb["cotenants"] or {}
-        uids = ct.get("uids", "unknown")
-        f["jb_cotenants"] = uids if uids.isdigit() else "unknown"
-        f["jb_cotenants_basis"] = ("none" if f["jb_cotenants"] == "unknown"
-                                   else "ps_hidepid" if ct.get("hidepid") == "y" else "ps")
-        ss = ct.get("same_user_sessions", "unknown")
-        f["jb_same_user_sessions"] = ss if ss.isdigit() else "unknown"
+    # s4e8 W1 (Pentest N2; L-T7): measured whenever the jumpbox was asked
+    # (JB_FACT_MODES: L3 now, TCP-ONLY once its refusal is removed)
+    local_in_allow = jumpbox_facts(mode, jb, m["allow"], f)
 
     # L3 readiness
     if mode == "L3":
@@ -380,8 +444,9 @@ def run(a, f):
              "jb_clock_skew_s": f["jb_clock_skew_s"], "jb_sudo": jb["check"].get("sudo"),
              "jb_python": jb["check"].get("python"),
              "jb_local_in_allow": [list(x) for x in local_in_allow],
-             "jb_cotenants": f.get("jb_cotenants"), "jb_cotenants_basis": f.get("jb_cotenants_basis"),
-             "jb_same_user_sessions": f.get("jb_same_user_sessions")}
+             "jb_routes_skipped": f.get("jb_routes_skipped"),
+             "jb_login_uids": f.get("jb_login_uids"), "jb_login_uids_basis": f.get("jb_login_uids_basis"),
+             "jb_same_uid_sids": f.get("jb_same_uid_sids")}
     with open(os.path.join(a.out, "preflight.json"), "w") as fh:
         fh.write(H.json_dump(facts))
     if residue:
@@ -392,6 +457,10 @@ def run(a, f):
               "default route: %s. If that is a container or VM bridge on the jumpbox, its guests are "
               "reachable as targets; add them to off_limits if they are not targets"
               % (len(local_in_allow), ", ".join("%s dev %s" % x for x in local_in_allow[:8])))
+    if f.get("jb_routes_skipped"):
+        print("PREFLIGHT WARN jb_routes_skipped=%d: jumpbox ROUTE line(s) were malformed (a device "
+              "that is not an interface name, or a bad destination or table) and were not read"
+              % f["jb_routes_skipped"])
     if jb["proxyjump"]:
         print("PREFLIGHT WARN jumpbox reached through ProxyJump: the WireGuard endpoint may "
               "differ; pass --endpoint <address> if so (live check at s5)")
