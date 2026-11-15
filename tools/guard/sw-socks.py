@@ -258,11 +258,17 @@ is built to these, and its smoke arms each of them. "Must" is binding.
       are deduplicated and at most 256 distinct ones are kept (the rest are
       never candidates); the FLOOR and the scope lists run on every kept
       answer; then at most 16 SCOPE-ADMITTED candidates are kept, in answer
-      order, and only those are given the local check and connected. So an
-      in-scope answer among the first 256 is never lost behind out-of-scope
-      ones; one past the 256th distinct answer is dropped, unseen.
+      order, and only those are given the local check and connected. Answer
+      order is the helper's getaddrinfo order: the order after its libc's
+      destination-address sort (RFC 3484/6724 on glibc), which need not be
+      the order on the wire, so the first 256 are the first 256 distinct
+      answers in that order (Pentest PN4). So an in-scope answer among the first 256 is never lost behind
+      out-of-scope ones; one past the 256th distinct answer is dropped,
+      unseen.
     - At the SYN the window (H6 a) is checked LAST, after H1, immediately
-      before the connect, and outranks the candidate's own reason.
+      before the connect, and outranks the candidate's own reason. After
+      the connect it is checked last again, after H1 on the connected
+      address, before the OK reply is queued (Pentest PN5 = Shielding Q4).
  H2 The front's re-check is defence in depth ONLY (FL1 b). The front
     re-applies layer 1 to the reported `resolved` address, but it cannot see
     the jumpbox leg. It catches a BUGGY helper (one that reports what it

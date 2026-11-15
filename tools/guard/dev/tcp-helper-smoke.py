@@ -47,8 +47,10 @@ import importlib.util
 import ipaddress
 import json
 import os
+import random
 import re
 import select
+import selectors
 import shutil
 import signal
 import socket
@@ -152,9 +154,12 @@ DNS_A = {"dnsname.test": ["198.51.100.10"],
          "many.test": ["192.0.2.%d" % k for k in range(1, 17)] + ["198.51.100.10"],
          # 17 in-scope answers, the first one listening: one is cut by the 16-cap
          "capped17.test": ["198.51.100.10"] + ["198.51.100.%d" % (100 + k) for k in range(16)]}
-# names answered over TCP only (UDP answers TC): more answers than a UDP reply holds (Pentest RN4)
+# names answered over TCP only (UDP answers TC): more answers than a UDP reply holds (Pentest RN4).
+# RAW_INSCOPE, the only in-scope answer, is distinct answer #301 on the wire (index 300), past the
+# raw cap (Shielding N6); order.raw_cap reads where the jumpbox libc's sort puts it (Pentest PN4)
+RAW_INSCOPE = "198.51.100.10"
 DNS_BIG = {"big.test": (["192.0.2.%d" % k for k in range(256)] + ["203.0.113.%d" % k for k in range(44)]
-                        + ["192.0.2.%d" % k for k in range(10)])}      # 310 answers, 300 distinct
+                        + [RAW_INSCOPE] + ["192.0.2.%d" % k for k in range(10)])}   # 311 answers, 301 distinct
 DNS_SLOW_S = 1.0
 
 
@@ -1102,7 +1107,10 @@ def g_race(hp, fp=None):
     resolution window before a late answer comes back, so the clamp alone
     closes this race in tick mode and would mask the check this arm is for.
     Each control is armed on its own: this arm the SYN-time window check,
-    inflight.tick the clamp."""
+    inflight.tick the clamp.
+    same_pass (Shielding N2) arms the same check on the file under test
+    itself, clamp included, in both Tier B modes (same_pass())."""
+    out = {"same_pass": same_pass(hp)}
     hp = noclamp(hp)
     names = ["race%d.test" % k for k in range(RACE_N)]
     addrs = {n: "198.51.100.%d" % (150 + k) for k, n in enumerate(names)}
@@ -1154,11 +1162,73 @@ def g_race(hp, fp=None):
     def show(cn):
         return ",".join("%sx%d" % kv for kv in sorted(cn.items()))
     n = RACE_TRIALS
-    return {"deadline_tick": (
+    out["deadline_tick"] = (
         "trials=%d tier_b=%s post_answers=%d syn_after_D=%d ctl_syn=%d ctl=%s post=%s at_syn=%d/%d" % (
             n, "+".join(sorted(tiers)), post_ans, syn, ctl_syn, show(ctl_reps), show(post_reps), at_syn, n),
         "trials=%d tier_b=tick post_answers=%d syn_after_D=0 ctl_syn=%d ctl=0/0x%d post=4/1x%d at_syn=%d/%d" % (
-            n, RACE_N * n, n, n, RACE_N * n, n, n))}
+            n, RACE_N * n, n, n, RACE_N * n, n, n))
+    return out
+
+
+SAME_PASS_TRIALS, SAME_PASS_ADDR = 3, "198.51.100.20"
+PING_BURST = b'{"type":"PING"}\n' * 4000          # 64,000 bytes: one os.read(0, 65536) by the helper
+
+
+def same_pass(hp):
+    """Shielding N2 (its probe_busy), on the file under test ITSELF, in both
+    Tier B modes, 3 trials each: a name is admitted at D-1 s and the fixture
+    sends its answer at D+10 ms. At D-20 ms, 64,000 bytes of PING lines go
+    to stdin, which keeps one loop pass busy across D, so the answer is
+    handled in that pass, before its housekeeping. The SYN-time window check
+    is then the only control between the answer and a SYN: want at_syn=3
+    (refused window_at_syn) and syn_after_D=0 per mode, read at the target.
+    It self-evidences: an answer handled after housekeeping instead reads
+    at_syn below 3 (a loud failure, never a false pass)."""
+    parts = []
+    for tick in (True, False):
+        tot, reps, tiers = collections.Counter(), collections.Counter(), set()
+        for k in range(SAME_PASS_TRIALS):
+            name = "same%d%s.test" % (k, "t" if tick else "f")
+            h = Helper(hp, no_ctypes=tick)
+            tiers.add(str(h.hello.get("tier_b")).split(":")[0])
+            h.scope()
+            h.window(rem=2.0, eid="sp%d" % k)
+            w = h.ping().get("window", {})
+            D = bt() + min(w["boot_left"], w["wall_left"])
+            with DNSQ.lock:
+                DNSQ.timed[name] = (D + 0.010, [SAME_PASS_ADDR])
+                DNSQ.sent.pop(name, None)
+            while bt() < D - 1.0:
+                time.sleep(0.005)
+            c0 = h.counts()
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(3.0)
+            s.connect(SOCK)
+            s.sendall(frame(3, name, 8080, seq=77))
+            while bt() < D - 0.020:
+                time.sleep(0.001)
+            h.raw(PING_BURST)
+            while bt() < D + 0.8:
+                time.sleep(0.01)
+            b = SC.recv_exact(s, 14, 1.5)
+            s.close()
+            reps["%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR1" else "none"] += 1
+            time.sleep(0.2)
+            c1 = h.counts()
+            with DNSQ.lock:
+                sent = DNSQ.sent.get(name, 0)
+            tot["answer_after_D"] += 1 if sent > D else 0
+            tot["syn_after_D"] += SNIFF_T.n(SAME_PASS_ADDR, 8080, after=D)
+            tot["at_syn"] += c1.get("refused_window_at_syn", 0) - c0.get("refused_window_at_syn", 0)
+            stop_all()
+        with DNSQ.lock:
+            DNSQ.timed.clear()
+        parts.append("%s:at_syn=%d,syn_after_D=%d,answer_after_D=%d,reply=%s" % (
+            "+".join(sorted(tiers)), tot["at_syn"], tot["syn_after_D"], tot["answer_after_D"],
+            ",".join("%sx%d" % kv for kv in sorted(reps.items()))))
+    n = SAME_PASS_TRIALS
+    return (" ".join(parts), "tick:at_syn=%d,syn_after_D=0,answer_after_D=%d,reply=4/1x%d "
+            "timerfd:at_syn=%d,syn_after_D=0,answer_after_D=%d,reply=4/1x%d" % (n, n, n, n, n, n))
 
 
 FI_EDIT = ('        self.counts["local_checks"] += 1\n',
@@ -1303,6 +1373,181 @@ def log_line(s):
     """An INFO line (not an arm): a measured value the report quotes."""
     print("INFO %s" % s)
     sys.stdout.flush()
+
+
+class FakeClock:
+    """A realtime the arm can set back or forward (time.time() + off); every
+    other function of the time module is the real one."""
+
+    def __init__(self):
+        self.off = 0.0
+
+    def __getattr__(self, k):
+        return getattr(time, k)
+
+    def time(self):
+        return time.time() + self.off
+
+
+def clamp_obj(HM):
+    """The helper object the clamp reads (window, start, counters), without
+    sockets: tick_timeout() and next_deadline() as the loop calls them."""
+    o = object.__new__(HM.Helper)
+    o.window, o.started, o.counts = HM.Window(), HM.now(), collections.Counter()
+    return o
+
+
+def wframe(rem, lwh_off=0.0, wall=None):
+    w = time.time() if wall is None else wall
+    return {"type": "WINDOW", "state": "OPEN", "remaining_s": rem, "end_wall": w + rem + lwh_off,
+            "laptop_wall_high": w, "extend_id": "c1"}
+
+
+def cpu_s(pid):
+    with open("/proc/%d/stat" % pid) as f:
+        x = f.read().rsplit(")", 1)[1].split()
+    return (int(x[11]) + int(x[12])) / os.sysconf("SC_CLK_TCK")
+
+
+# Shielding N5: ONE raise in next_deadline, once the window is known (fault injection, smoke copy only)
+CLAMP_FI = ("        w = self.window\n        ds = self._life(t)\n",
+            "        w = self.window\n"
+            "        if w.known and not getattr(self, \"_fi_raised\", False):   # FAULT INJECTION (smoke copy only)\n"
+            "            self._fi_raised = True\n"
+            "            raise RuntimeError(\"fault injection: clamp\")\n"
+            "        ds = self._life(t)\n")
+CLAMP_CPU_S = 0.15
+
+
+def g_clamp(hp, fp=None):
+    """Tick mode's select clamp (tick_timeout / next_deadline), on the file
+    under test. In process:
+      passed_unlatched (Shielding N1 = Pentest PN1): a boottime deadline, and
+        separately a wall deadline, that passed after housekeeping's clock
+        read and are not yet latched give a wait of 0, not TICK_S.
+      frozen_highwater (Pentest PN2): the realtime high-water reached the
+        wall deadline less 100 us, then realtime was set back 30 s. The real
+        selector waits on the clamp for 0.5 s; few wakes, not one every
+        ~1 ms (Pentest clamp.out: 435 in 0.5 s at the high-water conversion).
+    A real helper, ctypes blocked (tick mode):
+      spin: the window expires (0.5 s), then the helper's CPU seconds over
+        an idle 1.5 s from 0.8 s: under CLAMP_CPU_S (Shielding measured 0.000
+        for the kept-passed filter, and 1.500 with latched deadlines kept).
+      error (Shielding N5): a scratch copy whose next_deadline raises ONCE
+        after the window is known; the helper counts clamp_error=1 and keeps
+        serving (a request answered 0/0 afterwards)."""
+    out = {}
+    HM = load_helper(hp)
+    o = clamp_obj(HM)
+    o.window.update(wframe(5.0), HM.now(), time.time())
+    o.window.boot_dl = HM.now() - 0.001
+    boot = o.tick_timeout()
+    lat = [o.window.latched]
+    o = clamp_obj(HM)
+    o.window.update(wframe(3600.0), HM.now(), time.time())
+    o.window.wall_dl = time.time() - 0.001
+    wall = o.tick_timeout()
+    lat.append(o.window.latched)
+    out["passed_unlatched"] = ("boot_passed=%.4f wall_passed=%.4f latched=%s" % (boot, wall, ",".join(map(str, lat))),
+                               "boot_passed=0.0000 wall_passed=0.0000 latched=None,None")
+    HM2 = load_helper(hp)                       # its own module object: only its realtime is replaced
+    clk = FakeClock()
+    HM2.time = clk
+    o = clamp_obj(HM2)
+    o.window.update(wframe(3600.0, lwh_off=-3599.0, wall=clk.time()), HM2.now(), clk.time())   # wall deadline 1 s out
+    o.window.wall_high(o.window.wall_dl - 1e-4)
+    clk.off = -30.0
+    sel = selectors.DefaultSelector()
+    n, t0 = 0, time.monotonic()
+    while time.monotonic() - t0 < 0.5:
+        sel.select(o.tick_timeout())
+        n += 1
+        if o.window.expired(HM2.now(), clk.time()):
+            break
+    sel.close()
+    log_line("clamp frozen_highwater wakes_in_0.5s=%d" % n)
+    out["frozen_highwater"] = ("wakes_le_5=%s latched=%s" % ("yes" if n <= 5 else "no:%d" % n, o.window.latched),
+                               "wakes_le_5=yes latched=None")
+    h = Helper(hp, no_ctypes=True)
+    pid = h.hello.get("pid")
+    h.scope()
+    h.window(rem=0.5, eid="sp")
+    time.sleep(0.8)
+    c0 = cpu_s(pid)
+    time.sleep(1.5)
+    c1 = cpu_s(pid)
+    w = h.ping().get("window", {})
+    log_line("clamp spin cpu_s_over_1.5s=%.3f" % (c1 - c0))
+    out["spin"] = ("tier_b=%s latched=%s cpu_under_%gs=%s" % (
+        h.hello.get("tier_b"), "yes" if w.get("latched") else "no", CLAMP_CPU_S, "yes" if c1 - c0 < CLAMP_CPU_S else "no"),
+        "tier_b=tick latched=yes cpu_under_%gs=yes" % CLAMP_CPU_S)
+    stop_all()
+    h = Helper(derive(hp, CLAMP_FI, "clampfi"), no_ctypes=True)
+    h.scope()
+    h.window()
+    h.ping()
+    r = dq(frame(1, "198.51.100.10", 8080))
+    c = h.counts()
+    out["error"] = ("tier_b=%s clamp_error=%d after=%s alive=%s" % (
+        h.hello.get("tier_b"), c.get("clamp_error", 0), r, "yes" if h.p.poll() is None else "no"),
+        "tier_b=tick clamp_error=1 after=0/0 alive=yes")
+    return out
+
+
+# Pentest PN5 = Shielding Q4: the step-8 lookup (the third for .10: 6c, the SYN, step 8) sleeps 0.3 s
+FI8_EDIT = ('        self.counts["local_checks"] += 1\n',
+            '        self.counts["local_checks"] += 1\n'
+            '        if str(a) == "198.51.100.10":                # FAULT INJECTION (smoke copy only): slow at step 8\n'
+            '            self._n10 = getattr(self, "_n10", 0) + 1\n'
+            '            if self._n10 == 3:                       # 6c, the SYN, then STEP 8\n'
+            '                self.counts["fi_slow8"] += 1\n'
+            '                time.sleep(0.3)\n')
+
+
+def g_step8(hp, fp=None):
+    """Pentest PN5 = Shielding Q4, by fault injection (Shielding probe_step8):
+    on a scratch copy, only the step-8 lookup for .10 takes 0.3 s. An
+    atype-1 request (64 bytes pipelined behind it) is sent at D-0.06 s, so
+    the SYN and the connect fall before D and the step-8 lookup spans D.
+    Window read last at step 8: answered 4/1 window_at_reply, no relay
+    opened. Window read first (the go-red): the OK is queued, then the same
+    pass's housekeeping resets the relay, so the client gets no reply. Both
+    Tier B modes, 2 trials each; bytes read at the target."""
+    fi = derive(hp, FI8_EDIT, "fi8")
+    tot, reps, tiers = collections.Counter(), collections.Counter(), set()
+    for trial, tick in enumerate((True, True, False, False)):
+        h = Helper(fi, no_ctypes=tick)
+        tiers.add(str(h.hello.get("tier_b")).split(":")[0])
+        h.scope()
+        h.window(rem=2.0, eid="s%d" % trial)
+        w = h.ping().get("window", {})
+        D = bt() + min(w["boot_left"], w["wall_left"])
+        while bt() < D - 0.06:
+            time.sleep(0.001)
+        b0 = TG.b("T", "198.51.100.10", 8080)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(2.0)
+        s.connect(SOCK)
+        s.sendall(frame(1, "198.51.100.10", 8080, seq=88) + b"PIPELINED-AFTER-FRAME-" + b"x" * 42)
+        r = SC.recv_exact(s, 14, 1.5)
+        rep = "%d/%d" % (r[8], r[9]) if len(r) == 14 and r[:4] == b"SWR1" else "none"
+        if rep == "0/0":
+            try:
+                s.sendall(b"AFTER-OK\n")
+            except OSError:
+                pass
+        time.sleep(0.6)
+        s.close()
+        c = h.counts()
+        reps[rep] += 1
+        for k in ("fi_slow8", "refused_window_at_reply", "relays_opened"):
+            tot[k] += c.get(k, 0)
+        tot["target_bytes"] += TG.b("T", "198.51.100.10", 8080) - b0
+        stop_all()
+    return {"fi": ("trials=4 tier_b=%s fi_slow8=%d reply=%s at_reply=%d relays_opened=%d target_bytes=%d" % (
+        "+".join(sorted(tiers)), tot["fi_slow8"], ",".join("%sx%d" % kv for kv in sorted(reps.items())),
+        tot["refused_window_at_reply"], tot["relays_opened"], tot["target_bytes"]),
+        "trials=4 tier_b=tick+timerfd fi_slow8=4 reply=4/1x4 at_reply=4 relays_opened=0 target_bytes=0")}
 
 
 def g_g1stale(hp, fp=None):
@@ -1658,11 +1903,34 @@ def g_order(hp, fp=None):
     out["many"] = (one(3, "many.test", 8080, ("candidate_scope", "cand_capped")),
                    "0/0 candidate_scope=16 cand_capped=0 lookups=3")
     out["capped"] = (one(3, "capped17.test", 8080, ("cand_capped",)), "0/0 cand_capped=1 lookups=18")
-    t0 = DNSQ.tcp_q
-    r = one(3, "big.test", 8081, ("cand_raw_cap",))
-    out["raw_cap"] = ("%s tcp=%s" % (r, "yes" if DNSQ.tcp_q > t0 else "no"),
-                      "4/2 cand_raw_cap=44 lookups=0 tcp=yes")
+    # Shielding N6: the one in-scope answer sits past the raw cap, so the cut decides the reply
+    # (4/2, dropped unseen) and, with the cut removed, the helper connects to it. pos is its index
+    # among the distinct answers in getaddrinfo's order on J (jb_order), the order the cap reads
+    t0, m = DNSQ.tcp_q, bt()
+    r = one(3, "big.test", 8080, ("cand_raw_cap",))
+    time.sleep(0.2)
+    tcp = "yes" if DNSQ.tcp_q > t0 else "no"
+    order_ = jb_order("big.test")
+    out["raw_cap"] = ("%s syn=%d tcp=%s pos=%d/%d" % (
+        r, SNIFF_T.n(RAW_INSCOPE, 8080, after=m), tcp,
+        order_.index(RAW_INSCOPE) if RAW_INSCOPE in order_ else -1, len(order_)),
+        "4/2 cand_raw_cap=45 lookups=0 syn=0 tcp=yes pos=300/301")
     return out
+
+
+def jb_order(name):
+    """The distinct AF_INET addresses getaddrinfo returns for `name` on the
+    jumpbox side, in its order (J's netns and the helper's fixture hosts,
+    nsswitch and resolv.conf; deduplicated in that order, as resolve()
+    does): the order after libc's destination sort (Pentest PN4)."""
+    code = ("import socket, sys\nseen = []\n"
+            "for f, _t, _p, _c, sa in socket.getaddrinfo(sys.argv[1], None, socket.AF_INET, socket.SOCK_STREAM):\n"
+            "    if sa[0] not in seen:\n        seen.append(sa[0])\nprint(' '.join(seen))\n")
+    script = ("mount --bind {fx}/hosts /etc/hosts && mount --bind {fx}/nss /etc/nsswitch.conf && "
+              "mount --bind {fx}/resolv /etc/resolv.conf && exec python3 -I -c \"$1\" \"$2\"").format(fx=FX)
+    r = subprocess.run(["nsenter", "--net=" + NS_J, "unshare", "--mount", "sh", "-c", script, "sh", code, name],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+    return r.stdout.decode().split()
 
 
 def g_recheck(hp, fp=None):
@@ -1949,6 +2217,31 @@ def floors(HM):
     return "helper_eq_front=%s absolute_covered=%d/%d" % ("yes" if eq else "no", covered, len(nets))
 
 
+H1_SCOPES = [DEFAULT_SCOPE,
+             {"allow": ["10.0.0.0/8", "169.254.0.0/16", "127.0.0.0/8"], "deny": ["10.1.0.0/16", "10.1.2.3/32"],
+              "infra_tcp": ["10.1.2.3:443", "8.8.8.8:53", "127.0.0.1:22", "169.254.169.254:80"]},
+             {"allow": [], "deny": [], "infra_tcp": ["203.0.113.9:1", "203.0.113.9:65535"]},
+             {"allow": ["0.0.0.0/0"], "deny": ["224.0.0.0/3", "192.168.0.0/16"], "infra_tcp": ["192.168.1.1:22"]},
+             {"allow": ["0.0.0.0/0"], "deny": [], "infra_tcp": []}]
+H1_PORTS = (1, 22, 53, 80, 443, 7000, 65535)
+
+
+def edge_addrs(sc, floors):
+    """Every edge of a scope's nets and of the floors (network and broadcast
+    address, each -1, 0, +1), and each infra_tcp address -1, 0, +1."""
+    addrs = set()
+    for x in sc["allow"] + sc["deny"] + [n.with_prefixlen for n in floors]:
+        n = ipaddress.IPv4Network(x)
+        for a in (int(n.network_address), int(n.broadcast_address)):
+            for k in (-1, 0, 1):
+                if 0 <= a + k < 2 ** 32:
+                    addrs.add(ipaddress.IPv4Address(a + k))
+    for x in sc["infra_tcp"]:
+        a = int(ipaddress.IPv4Address(x.rpartition(":")[0]))
+        addrs |= {ipaddress.IPv4Address(a + k) for k in (-1, 0, 1) if 0 <= a + k < 2 ** 32}
+    return addrs
+
+
 def h1_diff(HM):
     """H1: the helper's admitted(a, p) and its SCOPE parser against
     sw-socks.py's, on every edge of a set of scopes (and of BOTH floors). The
@@ -1956,30 +2249,14 @@ def h1_diff(HM):
     either floor shows as a mismatch (Shielding N3: with 224.0.0.0/3 denied
     in every allow-all scope, 224/4 and 240/4 removed read mismatch=0)."""
     FM = load_front()
-    scopes = [DEFAULT_SCOPE,
-              {"allow": ["10.0.0.0/8", "169.254.0.0/16", "127.0.0.0/8"], "deny": ["10.1.0.0/16", "10.1.2.3/32"],
-               "infra_tcp": ["10.1.2.3:443", "8.8.8.8:53", "127.0.0.1:22", "169.254.169.254:80"]},
-              {"allow": [], "deny": [], "infra_tcp": ["203.0.113.9:1", "203.0.113.9:65535"]},
-              {"allow": ["0.0.0.0/0"], "deny": ["224.0.0.0/3", "192.168.0.0/16"], "infra_tcp": ["192.168.1.1:22"]},
-              {"allow": ["0.0.0.0/0"], "deny": [], "infra_tcp": []}]
-    ports = (1, 22, 53, 80, 443, 7000, 65535)
     pairs = mism = 0
-    for sc in scopes:
+    for sc in H1_SCOPES:
         d = dict(v=1, gen_id="g", **sc)
         fs = FM.parse_scope(json.dumps(d).encode())
         hs = HM.parse_scope(dict(d, type="SCOPE"))
-        addrs = set()
-        for x in sc["allow"] + sc["deny"] + [n.with_prefixlen for n in tuple(FM.FLOOR) + tuple(HM.FLOOR)]:
-            n = ipaddress.IPv4Network(x)
-            for a in (int(n.network_address), int(n.broadcast_address)):
-                for k in (-1, 0, 1):
-                    if 0 <= a + k < 2 ** 32:
-                        addrs.add(ipaddress.IPv4Address(a + k))
-        for x in sc["infra_tcp"]:
-            a = int(ipaddress.IPv4Address(x.rpartition(":")[0]))
-            addrs |= {ipaddress.IPv4Address(a + k) for k in (-1, 0, 1)}
+        addrs = edge_addrs(sc, tuple(FM.FLOOR) + tuple(HM.FLOOR))
         for a in addrs:
-            for p in ports + tuple(int(x.rpartition(":")[2]) for x in sc["infra_tcp"]):
+            for p in H1_PORTS + tuple(int(x.rpartition(":")[2]) for x in sc["infra_tcp"]):
                 pairs += 1
                 if fs.admits(a, p) != hs.admits(a, p):
                     mism += 1
@@ -2012,15 +2289,128 @@ def g_diff(hp, fp=None):
     return {"t21": (t21(HM), None), "h1": (h1_diff(HM), None), "floors": (floors(HM), None)}
 
 
+def linear_admits(HM, sc, a, port):
+    """e934786's Scope.admits, verbatim: the linear scan that Pentest PN3's
+    bisection replaces, run on the same parsed Scope (the reference)."""
+    if any(a in n for n in HM.FLOOR) or any(a in n for n in sc.deny):
+        return False
+    return any(a in n for n in sc.allow) or (a, port) in sc.infra
+
+
+SCOPE_REGIONS = ((10 << 24, 14), ((198 << 24) | (18 << 16), 15), ((203 << 24) | (113 << 8), 24))
+SCOPE_SIZES = (1, 2, 3, 10, 30, 100, 300, 1000, 3000, 3000)
+SCOPE_ADDR_CAP, SCOPE_PORTS = 1000, (22, 80, 443)
+
+
+def rand_scope(rng, n):
+    """A seeded random scope of n entries over three small regions, so nets
+    nest, overlap and abut, allow and deny cross, and infra_tcp addresses
+    fall inside and outside both."""
+    allow, deny, infra = set(), set(), set()
+    while len(allow) + len(deny) + len(infra) < n:
+        base, bp = rng.choice(SCOPE_REGIONS)
+        x = base + rng.randrange(1 << (32 - bp))
+        kind = rng.random()
+        if kind < 0.15:
+            infra.add("%s:%d" % (ipaddress.IPv4Address(x), rng.choice(SCOPE_PORTS)))
+            continue
+        plen = rng.choice((bp - 2, bp, bp + 4) + tuple(range(24, 33)) * 3)
+        (allow if kind < 0.6 else deny).add(ipaddress.IPv4Network((x, plen), strict=False).with_prefixlen)
+    return {"allow": sorted(allow), "deny": sorted(deny), "infra_tcp": sorted(infra)}
+
+
+def bisect_diff(HM):
+    """Pentest PN3: the helper's admits() (bisection) against the linear
+    admits() it replaces, on the H1 differential's (address, port) pairs and
+    on seeded random scopes of 1 to 3000 entries (plus an allow-all scope
+    with random denies and an infra-only one): every edge of every entry and
+    of the floor, and random addresses in the regions."""
+    h1p = rp = mism = 0
+    for sc in H1_SCOPES:
+        hs = HM.parse_scope(dict(v=1, gen_id="g", type="SCOPE", **sc))
+        for a in edge_addrs(sc, HM.FLOOR):
+            for p in H1_PORTS + tuple(int(x.rpartition(":")[2]) for x in sc["infra_tcp"]):
+                h1p += 1
+                mism += hs.admits(a, p) != linear_admits(HM, hs, a, p)
+    rng = random.Random(0x6724)
+    scopes = [rand_scope(rng, n) for n in SCOPE_SIZES]
+    allall = rand_scope(rng, 50)
+    scopes += [dict(allall, allow=["0.0.0.0/0"]), dict(rand_scope(rng, 20), allow=[], deny=[])]
+    for sc in scopes:
+        hs = HM.parse_scope(dict(v=1, gen_id="r", type="SCOPE", **sc))
+        addrs = edge_addrs(sc, HM.FLOOR)
+        for _ in range(200):
+            base, bp = rng.choice(SCOPE_REGIONS)
+            addrs.add(ipaddress.IPv4Address(base + rng.randrange(1 << (32 - bp))))
+        addrs = sorted(addrs)
+        if len(addrs) > SCOPE_ADDR_CAP:
+            addrs = rng.sample(addrs, SCOPE_ADDR_CAP)
+        for a in addrs:
+            for p in SCOPE_PORTS:
+                rp += 1
+                mism += hs.admits(a, p) != linear_admits(HM, hs, a, p)
+    return "h1_pairs=%d random_scopes=%d random_pairs=%d max_entries=%d mismatch=%d" % (
+        h1p, len(scopes), rp, max(len(s["allow"]) + len(s["deny"]) + len(s["infra_tcp"]) for s in scopes), mism)
+
+
+COST_CANDS, COST_BOUND_MS, COST_GROWTH = 256, 20.0, 4.0
+
+
+def cost_ms(HM, n):
+    """Step 6a's pure checks, as the loop runs them (refusal(local=False)),
+    on COST_CANDS candidates out of every list, against a scope of n /32
+    entries that collapse to n (allow and deny alternate): the best of 5,
+    in ms. bench3's shape (Pentest PN3)."""
+    o = object.__new__(HM.Helper)
+    o.counts = collections.Counter()
+    allow = ["198.18.%d.%d/32" % ((2 * i) // 256, (2 * i) % 256) for i in range(n // 2)]
+    deny = ["198.18.%d.%d/32" % ((2 * i + 1) // 256, (2 * i + 1) % 256) for i in range(n - n // 2)]
+    o.scope = HM.parse_scope({"type": "SCOPE", "v": 1, "gen_id": "c", "allow": allow, "deny": deny, "infra_tcp": []})
+    assert len(o.scope.allow) + len(o.scope.deny) == n
+    cands = [ipaddress.IPv4Address("198.19.%d.%d" % (i // 256, i % 256)) for i in range(COST_CANDS)]
+    best = 1e9
+    for _ in range(5):
+        t = time.perf_counter()
+        for a in cands:
+            o.refusal(a, 80, local=False)
+        best = min(best, time.perf_counter() - t)
+    return best * 1000
+
+
+def g_scope(hp, fp=None):
+    """Pentest PN3: the bisection lookup's answer (a differential against
+    the linear scan) and its cost. The cost arm states two bounds from
+    measurement on the build host: 256 candidates against 3000 entries
+    under COST_BOUND_MS (measured 0.88 ms with bisection and 174 ms with
+    the linear scan restored, as Pentest bench3 measured), and the cost
+    growth from 30 to 3000 entries under COST_GROWTH (measured 1.05x with
+    bisection, 64x linear). The absolute bound depends on host speed; the
+    growth ratio is taken in one process, so a uniformly slower or faster
+    host does not move it."""
+    HM = load_helper(hp)
+    out = {"bisect": (bisect_diff(HM), None)}
+    c30, c3000 = cost_ms(HM, 30), cost_ms(HM, 3000)
+    log_line("scope cost_ms cands=%d entries=30:%.3f entries=3000:%.3f growth=%.2f" % (
+        COST_CANDS, c30, c3000, c3000 / c30))
+    out["cost"] = ("cands=%d entries=3000 under_%gms=%s growth_30_to_3000_under_%g=%s" % (
+        COST_CANDS, COST_BOUND_MS, "yes" if c3000 < COST_BOUND_MS else "no", COST_GROWTH,
+        "yes" if c3000 / c30 < COST_GROWTH else "no"),
+        "cands=%d entries=3000 under_%gms=yes growth_30_to_3000_under_%g=yes" % (COST_CANDS, COST_BOUND_MS, COST_GROWTH))
+    return out
+
+
 GROUPS = {"sb3": g_sb3, "names": g_names, "w5a": g_w5a, "tierb": g_tierb, "race": g_race, "nlslow": g_nlslow,
-          "inflight": g_inflight, "g1stale": g_g1stale, "g1exit": g_g1exit, "g1end": g_g1end, "g1eof": g_g1eof,
-          "consts": g_consts, "frames": g_frames, "ctrl": g_ctrl, "local": g_local, "order": g_order,
-          "recheck": g_recheck, "caps": g_caps, "timing": g_timing, "diff": g_diff}
+          "step8": g_step8, "inflight": g_inflight, "clamp": g_clamp, "g1stale": g_g1stale, "g1exit": g_g1exit,
+          "g1end": g_g1end, "g1eof": g_g1eof, "consts": g_consts, "frames": g_frames, "ctrl": g_ctrl,
+          "local": g_local, "order": g_order, "recheck": g_recheck, "caps": g_caps, "timing": g_timing,
+          "diff": g_diff, "scope": g_scope}
 
 # the in-process differentials' wants are computed, not fixed: mismatch=0 and helper_later=0
 DIFF_WANT = {"t21": re.compile(r"cases=\d+ checks=\d+ mismatch=0 helper_later=0 boundaries=\d+$"),
              "h1": re.compile(r"pairs=\d+ mismatch=0 parse_rows=\d+ parse_mismatch=0$"),
-             "floors": re.compile(r"helper_eq_front=yes absolute_covered=([1-9]\d*)/\1$")}
+             "floors": re.compile(r"helper_eq_front=yes absolute_covered=([1-9]\d*)/\1$"),
+             "bisect": re.compile(r"h1_pairs=[1-9]\d* random_scopes=12 random_pairs=[1-9]\d* max_entries=3000 "
+                                  r"mismatch=0$")}
 
 # the helper's checks at the SYN (next_attempt: H1 computed, then the window LAST, then H1's
 # verdict), and admit()'s window check
@@ -2067,8 +2457,8 @@ MUTANTS = [
     ("check_after_connect", "sb3.floor_name,sb3.deny_name", H, [KEEP_ALL_SCOPE, KEEP_ALL, (SYN_H1, "", 1)]),
     ("no_floor", "sb3.floor_name", H,
      [("        if in_floor(a):\n            return R_SCOPE\n", "        if False:\n            return R_SCOPE\n", 1),
-      ("        if any(a in n for n in FLOOR) or any(a in n for n in self.deny):",
-       "        if any(a in n for n in self.deny):", 1)]),
+      ("        if any(a in n for n in FLOOR) or self.deny_r.has(x):",
+       "        if self.deny_r.has(x):", 1)]),
     ("check_after_connect_names", "names.t4,names.t4b,names.t5", H, [KEEP_ALL_SCOPE, KEEP_ALL, (SYN_H1, "", 1)]),
     ("numeric_path_removed", "names.h3_numeric_burst", H,
      [("    a = numeric_v4(s)\n    if a is not None:\n        return (\"v4\", a)\n", "", 1)]),
@@ -2109,13 +2499,36 @@ MUTANTS = [
     ("no_tier_b_close", "tierb.t9", H,
      [("        still waiting is answered scope_denied/window.\"\"\"\n",
        "        still waiting is answered scope_denied/window.\"\"\"\n        return\n", 1)]),
-    ("no_window_at_syn", "race.deadline_tick", H, [(SYN_WINDOW, "", 1)]),
+    # deadline_tick runs it on the clamp-free copy; same_pass on the file itself, both modes (Shielding N2)
+    ("no_window_at_syn", "race.deadline_tick,race.same_pass", H, [(SYN_WINDOW, "", 1)]),
+    # Pentest PN5 = Shielding Q4: step 8 reading the window FIRST, before its (slow) netlink lookup
+    ("step8_window_first", "step8.fi", H,
+     [("        r = self.refusal(c.taddr, c.port)              # H1 again on the connected address\n"
+       "        if self.refusing():                            # W5a + staleness LAST before the OK (PN5 = Q4)\n"
+       "            return self.reply_fail(c, ST_SCOPE, R_WINDOW, \"window_at_reply\")\n",
+       "        if self.refusing():\n            return self.reply_fail(c, ST_SCOPE, R_WINDOW, \"window_at_reply\")\n"
+       "        r = self.refusal(c.taddr, c.port)\n", 1)]),
     # RN1 = R1: the window read FIRST at the SYN, before the (slow) netlink lookup
     ("window_first_at_syn", "nlslow.fi", H, [(SYN_R + SYN_WINDOW, SYN_WINDOW + SYN_R, 1)]),
     # RN2: tick mode's select back to a fixed TICK_S
     ("tick_clamp_removed", "inflight.tick", H,
      [("            if not self.timers.fds:                  # tick mode: wake AT the next deadline (Pentest RN2)\n",
        "            if False:\n", 1)]),
+    # Shielding N1 = Pentest PN1: e934786's filter, a passed instant dropped
+    ("clamp_filter_old", "clamp.passed_unlatched", H,
+     [("        ds = [d for d in ds if d < INF]\n", "        ds = [d for d in ds if t < d < INF]\n", 1)]),
+    # Pentest PN2: e934786's wall conversion, at the high-water
+    ("wall_at_highwater", "clamp.frozen_highwater", H,
+     [("                ds.append(t + (w.wall_dl - time.time()))\n",
+       "                ds.append(t + (w.wall_dl - max(w.high, time.time())))\n", 1)]),
+    # the spin reading's positive control (Shielding spinctl): latched deadlines kept as well
+    ("clamp_keeps_latched", "clamp.spin", H,
+     [("        if w.latched is None and w.known:\n            ds.append(w.boot_dl)\n",
+       "        if True:\n            ds.append(w.boot_dl)\n", 1)]),
+    # Shielding N5: the clamp's exception no longer caught
+    ("clamp_unguarded", "clamp.error", H,
+     [("        except Exception as e:                       # Shielding N5: never leaves the loop\n",
+       "        except ZeroDivisionError as e:\n", 1)]),
     ("no_timers", "tierb.t9", H,
      [("        if ctypes is None:\n            return\n        made = {}",
        "        if True:\n            return\n        made = {}", 1)]),
@@ -2214,8 +2627,18 @@ MUTANTS = [
      [("        if wh >= self.wall_dl:\n            self.latch(\"wall\", boot)",
        "        if False:\n            self.latch(\"wall\", boot)", 1)]),
     ("helper_no_deny", "diff.h1", H,
-     [("        if any(a in n for n in FLOOR) or any(a in n for n in self.deny):",
+     [("        if any(a in n for n in FLOOR) or self.deny_r.has(x):",
        "        if any(a in n for n in FLOOR):", 1)]),
+    # Pentest PN3: the bisection's boundary moved one place (a range's first address missed),
+    # and the linear scan restored (e934786's admits)
+    ("bisect_left_edge", "scope.bisect", H,
+     [("        i = bisect.bisect_right(self.lo, x) - 1\n", "        i = bisect.bisect_left(self.lo, x) - 1\n", 1)]),
+    ("linear_scan_restored", "scope.cost", H,
+     [("        if a.version != 4:\n            return False\n        x = int(a)\n"
+       "        if any(a in n for n in FLOOR) or self.deny_r.has(x):\n            return False\n"
+       "        return self.allow_r.has(x) or (a, port) in self.infra\n",
+       "        if any(a in n for n in FLOOR) or any(a in n for n in self.deny):\n            return False\n"
+       "        return any(a in n for n in self.allow) or (a, port) in self.infra\n", 1)]),
     ("floor_no_mcast_reserved", "diff.h1,diff.floors", H,
      [('"169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"))', '"169.254.0.0/16"))', 1)]),
 ]
