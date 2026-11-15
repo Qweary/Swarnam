@@ -200,7 +200,25 @@ arm f5.gored_landed yes "$(mutate "$M5/sw-preflight" <<<"('JB_FACT_MODES = (\"L3
 arm f5.gored_l3_only_emits_nothing "jb_local_in_allow=absent jb_login_uids=absent jb_login_uids_basis=absent jb_same_uid_sids=absent addrs_file=0" \
   "$(SHIM_FIXTURE="$W/flagged" TMPDIR="$W" python3 -I "$TF" "$M5/sw-preflight" "$W/sh/ssh" 2>&1 | tail -1)"
 
-PINNED_ARMS=33
+echo "== W1 second fix: a malformed residue= value is a counted, warned skip (Pentest R4 h1)"
+# the hostile value carries a raw ESC and an OSC 52 clipboard write too: it is
+# never echoed (the WARN names a count only)
+sed 's/ residue=0$/ residue=zqxv9\x1b]52;c;eA==\x07/' "$W/clean" > "$W/resbad"
+out=$(pf "$SRC/sw-preflight" resbad); rc=$?; last=$(tail -1 <<<"$out")
+rj() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("jb_check_skipped", "absent"))' "$W/out/preflight.json"; }
+arm h1.malformed_residue_skipped "0 PASS 1 1 1 0" "$rc $(tok "$last" verdict) $(tok "$last" l3_residue) $(grep -c '^PREFLIGHT WARN jb_check_skipped=1: ' <<<"$out") $(rj) $(grep -c Traceback <<<"$out")"
+arm h1.malformed_residue_not_echoed "0 0" "$(grep -c "$ESC" <<<"$out") $(grep -c zqxv9 <<<"$out")"
+# control: a well-formed residue=0 reads 0 and skips nothing
+out=$(pf "$SRC/sw-preflight" clean); last=$(tail -1 <<<"$out")
+arm h1.clean_residue_control "0 0 0" "$(tok "$last" l3_residue) $(rj) $(grep -c 'jb_check_skipped' <<<"$out")"
+# go-red: the parse check removed (the W1 parse) -> the traceback is back
+M6="$W/mut6"; mkdir -p "$M6"
+for f in sw-preflight swhost.py swcommon.py sw-guard-gen.py sw-ns.py swwindow.py jumpbox-l3.sh; do cp "$SRC/$f" "$M6/"; done
+arm h1.gored_landed yes "$(mutate "$M6/sw-preflight" <<<"('        if RESIDUE_RE.match(rv):\n', '        if True:\n')")"
+out=$(pf "$M6/sw-preflight" resbad); rc=$?
+arm h1.gored_traceback "1 1" "$rc $([ "$(grep -c Traceback <<<"$out")" -ge 1 ] && echo 1 || echo 0)"
+
+PINNED_ARMS=38
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "PREFLIGHT-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1

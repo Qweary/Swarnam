@@ -27,7 +27,12 @@ Measured:
   infra_reach       infra_endpoints TCP pairs that connect, of all pairs
                     (Pentest P4-1); UDP pairs are counted infra_unprobed
   l3_residue        leftover jumpbox tunnel or state, or a laptop tunnel with
-                    no applied guard (Pentest N-6)
+                    no applied guard (Pentest N-6). s4e8 W1 second fix
+                    (Pentest R4 h1): a `residue=` value from the jumpbox that
+                    is not a decimal count is not parsed (it was a traceback):
+                    it is skipped, counted in preflight.json
+                    `jb_check_skipped`, WARNed (by count, never echoed), and
+                    read as residue 1, fail closed, so the residue WARN fires.
   placement         no path the views bind (workspace, agent home, runner
                     socket directory) sits where the contract says its view
                     hides it: a pseudo root the view builds itself
@@ -107,6 +112,7 @@ class Fail(Exception):
 # here. dev/preflight-smoke.sh reads these facts for TCP-ONLY in-process.
 JB_FACT_MODES = ("L3", "TCP-ONLY")
 TABLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}\Z")
+RESIDUE_RE = re.compile(r"^[0-9]{1,6}\Z")
 
 
 def out_line(verdict, f, reason=None):
@@ -419,8 +425,14 @@ def run(a, f):
     applied = os.path.exists(a.applied)
     laptop_tun = H.link_exists(tun_if)
     residue = 0
+    check_skipped = 0
     if mode == "L3":
-        residue = int(jb["check"].get("residue", "0") or 0)
+        rv = jb["check"].get("residue", "0") or "0"
+        if RESIDUE_RE.match(rv):
+            residue = int(rv)
+        else:
+            check_skipped += 1      # Pentest R4 h1: skipped and counted, not a traceback
+            residue = 1             # fail closed: an unreadable count is residue
     if laptop_tun and not applied:
         residue += 1
     if applied and laptop_tun:
@@ -446,9 +458,12 @@ def run(a, f):
              "jb_local_in_allow": [list(x) for x in local_in_allow],
              "jb_routes_skipped": f.get("jb_routes_skipped"),
              "jb_login_uids": f.get("jb_login_uids"), "jb_login_uids_basis": f.get("jb_login_uids_basis"),
-             "jb_same_uid_sids": f.get("jb_same_uid_sids")}
+             "jb_same_uid_sids": f.get("jb_same_uid_sids"), "jb_check_skipped": check_skipped}
     with open(os.path.join(a.out, "preflight.json"), "w") as fh:
         fh.write(H.json_dump(facts))
+    if check_skipped:
+        print("PREFLIGHT WARN jb_check_skipped=%d: the jumpbox's residue= value was not a count and was "
+              "not read; residue is taken as present" % check_skipped)
     if residue:
         print("PREFLIGHT WARN l3_residue=%d: a tunnel or state from an earlier run remains; "
               "run the jumpbox teardown line, then preflight again" % residue)
