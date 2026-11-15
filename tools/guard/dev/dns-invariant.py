@@ -11,7 +11,9 @@ never by this file. Build rules: DNS-LEAK-CONTRACT.md section 4.
 
   live side       `nft -j list table inet swarnam_dns`, read by this process.
   reference side  sw-ns.py `dns_egress_ruleset` over STATE_JSON's dns record
-                  and sw-ns.py `dns_comp_fill` (the window predicate) as
+                  (its internet_interface included: none recorded is FAIL,
+                  reason internal:NsError, since sw-ns renders no unpinned
+                  fence) and sw-ns.py `dns_comp_fill` (the window predicate) as
                   evaluated NOW, loaded by the same nft binary into an empty
                   scratch network namespace (`unshare --net`) and read back
                   with the same `nft -j list table`. Before it loads anything
@@ -272,7 +274,10 @@ def check(state_path, info):
     info["fill"] = str(fill[1])
     if fill[1] not in ("open", "closed"):
         raise Fail("fill_unknown")              # no predicate, no reference
-    text = ns.dns_egress_ruleset(d["accounts"], st.get("links", {}), d["upstreams"], d["zones"], fill[0])
+    # the recorded internet interface, exactly as apply_dns_egress passes it:
+    # a state without one renders nothing (sw-ns raises), so it reads FAIL
+    text = ns.dns_egress_ruleset(d["accounts"], st.get("links", {}), d["upstreams"], d["zones"], fill[0],
+                                 inet_if=d.get("internet_interface"))
     ref = reference(nft, ns.DNS_EGRESS_TABLE, text)
     live = read_live(nft, ns.DNS_EGRESS_TABLE)
     if ns.dns_comp_fill(run) != fill:

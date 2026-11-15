@@ -44,7 +44,7 @@ OPU=1000      # plays the operator (uid 0 is the harness root)
 SUB=3000:60000
 # DNS instance args: by default what sw-guard-gen.py emits for dev/nsplan-*;
 # gen-load-smoke passes the generator's own plan.json args instead.
-read -r -a DNSARGS <<<"${SW_NS_DNS_ARGS:---upstream 203.0.113.1 --zone corp.example=192.0.2.53 --zone 100.51.198.in-addr.arpa=192.0.2.53 --zone 2.0.192.in-addr.arpa=192.0.2.53 --agent-refuse 100.51.198.in-addr.arpa --agent-refuse 2.0.192.in-addr.arpa --agent-refuse corp.example}"
+read -r -a DNSARGS <<<"${SW_NS_DNS_ARGS:---internet-interface wan0 --upstream 203.0.113.1 --zone corp.example=192.0.2.53 --zone 100.51.198.in-addr.arpa=192.0.2.53 --zone 2.0.192.in-addr.arpa=192.0.2.53 --agent-refuse 100.51.198.in-addr.arpa --agent-refuse 2.0.192.in-addr.arpa --agent-refuse corp.example}"
 mount -t tmpfs swharness /mnt || { echo "NS-SMOKE verdict=FAIL reason=no_tmpfs"; exit 3; }
 # harness-private /run (the planted /run socket of the F1(b) arms lives
 # there). /tmp stays the real one so callers' temp paths remain visible; the
@@ -633,6 +633,12 @@ arm dns.agent_instance_uid 2301 "$(awk '/^Uid:/{print $2}' /proc/$(DP agent)/sta
 arm dns.exec_instance_uid 2302 "$(awk '/^Uid:/{print $2}' /proc/$(DP exec)/status)"
 arm dns.instance_caps_bind_only 0000000000000400 "$(awk '/^CapEff:/{print $2}' /proc/$(DP agent)/status)"
 arm dns.refuses_shared_uid dns_accounts_not_distinct "$(python3 -I "$G" dns-up --run "$RUN" --upstream 203.0.113.1 --agent-dns-uid 2301 --exec-dns-uid 2301 2>/dev/null | grep -o 'reason=[a-z_]*' | cut -d= -f2)"
+# s4e7 egress pin: the fence is rendered against the internet interface, so
+# dns-up without it (or with a name the pin cannot use) is a named FAIL and
+# starts nothing, never an unpinned fence
+arm dns.refuses_no_internet_interface dns_internet_interface_unknown "$(python3 -I "$G" dns-up --run "$RUN" --upstream 203.0.113.1 --agent-dns-uid 2301 --exec-dns-uid 2302 2>/dev/null | grep -o 'reason=[a-z_]*' | cut -d= -f2)"
+arm dns.refuses_lo_internet_interface dns_bad_internet_interface "$(python3 -I "$G" dns-up --run "$RUN" --internet-interface lo --upstream 203.0.113.1 --agent-dns-uid 2301 --exec-dns-uid 2302 2>/dev/null | grep -o 'reason=[a-z_]*' | cut -d= -f2)"
+arm dns.fence_upstream_pinned 2 "$(nft list chain inet swarnam_dns out | grep -c 'oifname "wan0" ip daddr 203.0.113.1 ')"
 arm dns.refuses_uid0 dns_account_zero "$(python3 -I "$G" dns-up --run "$RUN" --upstream 203.0.113.1 --agent-dns-uid 0 --exec-dns-uid 2302 2>/dev/null | grep -o 'reason=[a-z_]*' | cut -d= -f2)"
 echo "-- AF12 egress fence: agent instance config mutated to forward to the competition resolver"
 cp "$RUN/dns/agent/unbound.conf" "$T/agent-unbound.orig"
@@ -732,7 +738,7 @@ arm af5.dumpable_reaper_attachable_fullcap OK "$(xrun skip_bset_drop -- python3 
 arm af2.single_map_lines 1 "$(xrun -- sh -c 'wc -l </proc/self/uid_map')"
 arm af2.single_map_tcpdump_fails 1 "$(xrun -- sh -c 'timeout 6 tcpdump -i lo -n -c 1 -w /tmp/c.pcap >/dev/null 2>&1; echo $?')"
 arm f1b.host_mounts_agent_reaches_planted OK "$(arun python3 -c "$UNQ" /run/sw-planted.sock)"
-python3 -I "$G" dns-up --run "$RUN" --upstream 203.0.113.1 "${DNSCG[@]}" >/dev/null 2>&1; sleep 0.5
+python3 -I "$G" dns-up --run "$RUN" --internet-interface wan0 --upstream 203.0.113.1 "${DNSCG[@]}" >/dev/null 2>&1; sleep 0.5
 out=$(python3 -I "$G" down --run "$RUN" --test-build dns_down_no_kill 2>/dev/null)
 arm dns.no_kill_down_leaves_survivors 2 "$(dnsalive)"
 arm dns.no_kill_down_reports_fail FAIL "$(grep -o 'verdict=[A-Z]*' <<<"$out" | cut -d= -f2)"

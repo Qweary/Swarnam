@@ -1,7 +1,9 @@
 # Swarnam watchdog (C9). Reports, never the fail-safe (F20: fail-closed routing
 # is). Each tick, under a shared lock on /run/swarnam/apply.lock (apply holds
 # it exclusively while it swaps table and digest, Pentest N-5): ruleset digest
-# MATCH|MISMATCH, the B4 invariant, out_of_subtree (FIB-R3-4 widened by AF2).
+# MATCH|MISMATCH, the B4 invariant, out_of_subtree (FIB-R3-4 widened by AF2),
+# and, while the window token is CLOSED, the elements left in exec's DNS
+# competition-resolver set (dns_left; a refill after the close is MISMATCH).
 # A process violating B4 is killed and kept in /run/swarnam/watchdog.json, so
 # the after-event verify still FAILs on it.
 [Unit]

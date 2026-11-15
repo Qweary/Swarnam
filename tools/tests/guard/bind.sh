@@ -99,7 +99,7 @@ VERIFY_GIDMAP_FLAG=${VERIFY_GIDMAP_FLAG:---gid-map}
 # namespace, veths, marks, blackhole, split DNS, prior forwarding.
 # BOUND (sw-ns.py <sub> --help, `sw-ns.py contract`): up --run --uid --gid
 # --workspace --subuid START:COUNT (up also brings the links and policy rules
-# up); load --run --ruleset; dns-up --run --upstream --zone Z=ADDR;
+# up); load --run --ruleset; dns-up --run --internet-interface --upstream --zone Z=ADDR;
 # exec-join --run --uid --gid -- argv; down --run. The agent namespace is
 # pinned at <run>/ns/agent/net; the agent runs there as GS_UID_AGENT.
 NS_SUBUID=${NS_SUBUID:-2000:1000}   # exec subordinate range (inner uids; AF2)
@@ -116,7 +116,9 @@ ns_up() {  # ns_up <run> <site> <ruleset> [extra up args] -> rc of the first fai
 # dns-up runs each instance as its own account (SF1: never uid 0); in the
 # harness those are mapped second uids. BOUND: --{agent,exec}-dns-{uid,gid}.
 GS_UID_DNS_AGENT=${GS_UID_DNS_AGENT:-1005}; GS_UID_DNS_EXEC=${GS_UID_DNS_EXEC:-1006}
-ns_dns()   { python3 "$SW_NS" dns-up --run "$1" --upstream "$2" --zone "$3" \
+# dns-up requires --internet-interface (s4e7: the fence pins its accepts to
+# it); ns_dns's 4th argument, default the harness internet veth gsinet0.
+ns_dns()   { python3 "$SW_NS" dns-up --run "$1" --internet-interface "${4:-gsinet0}" --upstream "$2" --zone "$3" \
                --agent-dns-uid "$GS_UID_DNS_AGENT" --agent-dns-gid "$GS_UID_DNS_AGENT" \
                --exec-dns-uid "$GS_UID_DNS_EXEC" --exec-dns-gid "$GS_UID_DNS_EXEC"; }
 # ns_dns_plan <run> <plan.json>: dns-up with the generator-derived arguments
