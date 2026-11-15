@@ -109,6 +109,19 @@ if [ "$MODE" = check ]; then
   fi
   # every IPv4 address of this host (F17: all of them go in the laptop's deny set)
   ip -4 -o addr show 2>/dev/null | sed -n 's/.* inet \([0-9.]*\)\/.*/ADDR \1/p'
+  # s4e8 W1 (Pentest N2): the main-table IPv4 routes, destination and device
+  # only, so the laptop can flag a jumpbox-local subnet (a container bridge)
+  # that lies inside allow. Routes with no device (unreachable, blackhole) are
+  # not printed.
+  ip -4 route show 2>/dev/null | sed -n 's/^\([0-9./]*\|default\) .*dev \([^ ]*\).*/ROUTE \1 \2/p'
+  # s4e8 W1 (Pentest A2 gate, L-T7 moved into preflight): co-tenants, counted
+  # read-only: distinct uids other than root and this account that own a
+  # process this account can see (a lower bound when /proc has hidepid), and
+  # this account's own login sessions. Nothing is read beyond ps and who.
+  ct=unknown; command -v ps >/dev/null 2>&1 && ct=$(ps -eo uid= 2>/dev/null | awk -v me="$(id -u)" '$1!=me && $1!=0' | sort -u | wc -l)
+  hp=n; grep -Eqs '^[^ ]+ /proc proc [^ ]*hidepid=' /proc/mounts && hp=y
+  ss=unknown; command -v who >/dev/null 2>&1 && ss=$(who 2>/dev/null | awk -v u="$(id -un)" '$1==u' | wc -l)
+  say "COTENANTS uids=$ct hidepid=$hp same_user_sessions=$ss"
   say "TIME $(date +%s)"
   say "SW-L3 check tools=${m:-ok} wg_module=$mod python=$py sudo=$sud residue=$res"
   exit 0
