@@ -24,6 +24,37 @@ pt-w1/bin: srv.py, cli.py, closeprobe.py) and Shielding's front-out probe
                                            competition-side hosts; prints the packets that
                                            ARRIVED there: tcp=<n> udp=<n> icmp=<n>
 
+    rhold <dir> <target> <infra>           exec side: hold three flows across the flush, a
+                                           generic-protocol one (IP protocol 253) and a UDP one
+                                           to <target>, a UDP one to <infra>, re-sent until
+                                           <dir>/done (s4e8, Pentest PT-C1, PT-C2)
+    rsink <dir> <target> <infra>           competition side: silent sinks for those flows;
+                                           writes the peers it saw to <dir>/peer
+    rsend <dir> <target> <router> <exec>   competition side: raw packets back at those flows
+                                           (see "Return-path packets" below)
+    rcnt                                   stdin: `nft -j reset counters` of exec's own
+                                           counters; prints one name=<packets> per counter
+
+Return-path packets (s4e8; built on the Penetration Tester's scratchpad
+pt-w1close/bin/raw.py, re-written here). rhold opens the flows from exec;
+rsink reads the address and ports the competition side sees them from (the
+forward path masquerades them). rsend then sends, 3 packets each, written
+with IP_HDRINCL from the competition namespace:
+    g0 g1 g8   protocol 253 from <target> with 0, 1 and 8 payload bytes (a
+               payload under 2 bytes is too short for a `th sport` match)
+    ir         ICMP errors (fragmentation-needed and TTL-exceeded: 6 packets)
+               from <router>, a competition host that is no allowed target,
+               whose inner header names exec's UDP flow to <target>
+    it         an ICMP port-unreachable from <target> itself about that flow
+               (the tuple control: it is in allow4 while the window is open)
+    ii         an ICMP port-unreachable from <router> about exec's UDP flow
+               to <infra> (a flow whose destination is NOT in allow4)
+    ix         an ICMP host-unreachable from <router> naming a flow that
+               does not exist
+    ie         an ICMP echo request from <router> to exec's own address
+Exec's own nft counters, in its own namespace, count what ARRIVES there, by
+source, protocol, length and ICMP type and code.
+
 Stream protocol (Shielding's, shd-w1/p/fr): the client sends STREAM; the
 server sends exactly BLOCK bytes, then waits for <dir>/flushed and sends for
 SEND_S seconds more. The client reads BLOCK bytes (pre), writes <dir>/ready,
@@ -55,6 +86,7 @@ import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -472,6 +504,123 @@ def arr():
     print("tcp=%d udp=%d icmp=%d" % (n["a_tcp"], n["a_udp"], n["a_icmp"]))
 
 
+# ---- return-path packets (s4e8, Pentest PT-C1 and PT-C2) ----
+RX_PROTO = 253                  # RFC 3692 experimental protocol number
+RX_UDP = (40053, 5300)          # exec's source port, the target's sink port
+RX_UDPI = (40054, 5301)         # the same for the infra flow
+RX_NAMES = ("g0", "g1", "g8", "ir", "it", "ii", "ix", "ie")
+
+
+def rhold(d, target, infra):
+    r = socket.socket(socket.AF_INET, socket.SOCK_RAW, RX_PROTO)
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind(("0.0.0.0", RX_UDP[0]))
+    ui = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ui.bind(("0.0.0.0", RX_UDPI[0]))
+    t0 = time.time()
+    n = 0
+    while not os.path.exists(os.path.join(d, "done")) and time.time() - t0 < 110:
+        for s, dst, data in ((r, (target, 0), b"PING"), (u, (target, RX_UDP[1]), b"HOLD"),
+                             (ui, (infra, RX_UDPI[1]), b"HOLD")):
+            try:
+                s.sendto(data, dst)
+            except OSError:
+                pass            # after the flush exec's own sends are dropped
+        n += 1
+        if n == 2:
+            open(os.path.join(d, "held"), "w").write("held\n")
+        time.sleep(0.3)
+    print("RHOLD rounds=%d" % n)
+
+
+def rsink(d, target, infra):
+    # a raw socket on the protocol keeps the kernel from answering exec's
+    # protocol-253 packets with an ICMP protocol-unreachable of its own
+    r = socket.socket(socket.AF_INET, socket.SOCK_RAW, RX_PROTO)
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind((target, RX_UDP[1]))
+    ui = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ui.bind((infra, RX_UDPI[1]))
+    _, a = u.recvfrom(64)
+    _, ai = ui.recvfrom(64)
+    _, ar = r.recvfrom(256)
+    tmp = os.path.join(d, "peer.tmp")
+    open(tmp, "w").write("%s %d %s %d %s\n" % (a[0], a[1], ai[0], ai[1], ar[0]))
+    os.rename(tmp, os.path.join(d, "peer"))
+    while not os.path.exists(os.path.join(d, "done")):
+        for s in (u, ui, r):
+            s.settimeout(0.2)
+            try:
+                s.recvfrom(256)
+            except OSError:
+                pass
+
+
+def _csum(b):
+    if len(b) % 2:
+        b += b"\0"
+    t = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    t = (t >> 16) + (t & 0xffff)
+    t += t >> 16
+    return (~t) & 0xffff
+
+
+def _ip(src, dst, proto, body, ident=0x5357):
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(body), ident, 0, 64, proto, 0,
+                    socket.inet_aton(src), socket.inet_aton(dst))
+    return h[:10] + struct.pack("!H", _csum(h)) + h[12:] + body
+
+
+def _icmp(ty, code, rest, body):
+    m = struct.pack("!BBHI", ty, code, 0, rest) + body
+    return m[:2] + struct.pack("!H", _csum(m)) + m[4:]
+
+
+def _icmp_err(ty, code, isrc, isport, idst, idport):
+    """An ICMP error whose inner packet is the UDP datagram isrc:isport ->
+    idst:idport (the first 8 bytes of its UDP header, as RFC 792 quotes)."""
+    inner = _ip(isrc, idst, 17, struct.pack("!HHHH", isport, idport, 12, 0))[:28]
+    return _icmp(ty, code, 1400 if (ty, code) == (3, 4) else 0, inner)
+
+
+def rsend(d, target, router, exec_addr):
+    pa, up, pai, upi, _par = open(os.path.join(d, "peer")).read().split()
+    up, upi = int(up), int(upi)
+    s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+    pk = [(_ip(target, pa, RX_PROTO, b"Z" * n), pa) for n in (0, 1, 8)]
+    pk += [(_ip(router, pa, 1, _icmp_err(3, 4, pa, up, target, RX_UDP[1])), pa),
+           (_ip(router, pa, 1, _icmp_err(11, 0, pa, up, target, RX_UDP[1])), pa),
+           (_ip(target, pa, 1, _icmp_err(3, 3, pa, up, target, RX_UDP[1])), pa),
+           (_ip(router, pai, 1, _icmp_err(3, 3, pai, upi, router, RX_UDPI[1])), pai),
+           (_ip(router, pa, 1, _icmp_err(3, 1, pa, 1, target, 9)), pa),
+           (_ip(router, exec_addr, 1, _icmp(8, 0, 0x53570001, b"echo")), exec_addr)]
+    sent = 0
+    for _ in range(3):
+        for p, dst in pk:
+            try:
+                s.sendto(p, (dst, 0))
+                sent += 1
+            except OSError:
+                pass
+            time.sleep(0.01)
+    print("RSEND sent=%d peer=%s:%d infra_peer=%s:%d" % (sent, pa, up, pai, upi))
+
+
+def rcnt():
+    """Exec's own arrival counters (one JSON document on stdin). Every name
+    must be there: a missing table or counter is `unreadable`, never a 0."""
+    try:
+        got = {x["counter"]["name"]: int(x["counter"]["packets"])
+               for x in json.loads(sys.stdin.read())["nftables"] if "counter" in x}
+    except (ValueError, KeyError, TypeError):
+        got = {}
+    if any(k not in got for k in RX_NAMES):
+        print("RCNT unreadable")
+        return
+    print(" ".join("%s=%d" % (k, got[k]) for k in RX_NAMES))
+
+
 def main():
     cmd, args = sys.argv[1], sys.argv[2:]
     if cmd == "srv":
@@ -488,6 +637,14 @@ def main():
         ustream(*args)
     elif cmd == "arr":
         arr()
+    elif cmd == "rhold":
+        rhold(*args)
+    elif cmd == "rsink":
+        rsink(*args)
+    elif cmd == "rsend":
+        rsend(*args)
+    elif cmd == "rcnt":
+        rcnt()
     elif cmd == "fence":
         fence(*args)
     elif cmd == "fill":

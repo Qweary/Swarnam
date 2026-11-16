@@ -53,6 +53,31 @@
 #              `r10ni` (the infra clause not rendered: the infra endpoint
 #              is unreachable with the window open).
 #
+#   s4e8 (Pentest PT-C1 = Shielding L1, PT-C2 = Shielding L2), the runs
+#              with 2 as the 6th inner argument: RETURN-PATH PACKETS (RX).
+#              Exec holds a generic-protocol flow (IP protocol 253) and a
+#              UDP flow to an allowed target, and a UDP flow to an infra
+#              endpoint inside comp4 and outside allow4. With the window
+#              open (RXPRE) and after the flush (RXPOST) the competition
+#              side sends back, and exec's OWN counters read what arrives:
+#              protocol 253 with 0, 1 and 8 payload bytes (g0 g1 g8); ICMP
+#              errors from a competition host that is no allowed target,
+#              about the flow to the allowed target (ir); one from the
+#              target itself (it); one about the infra flow (ii); one naming
+#              no flow (ix); an echo request (ie). The infra-keyed source
+#              drop reads `th sport`, which does not match a packet with
+#              fewer than 2 transport bytes, so g0 and g1 arrived after the
+#              flush; `meta l4proto != { tcp, udp } drop` ahead of it cuts
+#              them. That drop and the infra-keyed one cut ir with the
+#              window OPEN; the related-ICMP accept ahead of both restores
+#              it, keyed on the original flow's destination in allow4, so
+#              the flush cuts it again. Go-reds: `c12` (neither rule: the
+#              chain as it stood; g0 and g1 arrive after the flush, ir is
+#              lost in the window), `c21` (the accept rendered AFTER the
+#              drops: ir lost in the window, the composition defect) and
+#              `crel` (the accept without its key: ir, it and ii arrive
+#              after the flush).
+#
 #   ARRIVALS   (s4e8) every B and D probe reads a ROUND TRIP, and fwd_return's
 #              source drop now cuts the competition's replies after the
 #              flush: a forward-path defect that still DELIVERS exec's
@@ -158,6 +183,45 @@ EOF
   $Q fence "$GD" "$PLAN"
   $Q fill "$GD"
   local X="nsenter -t $NE -n" A="nsenter -t $NA -n" C="nsenter -t $NC -n env PROBE_SRC=203.0.113.20"
+  # s4e8 (PT-C1, PT-C2): exec's own arrival counters and the held flows (RX)
+  if [ "$FS" = 2 ]; then
+    nsenter -t "$NE" -n nft -f - <<'EOF'
+table inet trs_rx {
+    counter g0 { }
+    counter g1 { }
+    counter g8 { }
+    counter ir { }
+    counter it { }
+    counter ii { }
+    counter ix { }
+    counter ie { }
+    chain in {
+        type filter hook input priority -300; policy accept;
+        ip saddr 203.0.113.20 meta l4proto 253 ip length 20 counter name g0
+        ip saddr 203.0.113.20 meta l4proto 253 ip length 21 counter name g1
+        ip saddr 203.0.113.20 meta l4proto 253 ip length 28 counter name g8
+        ip saddr 198.18.10.20 icmp type destination-unreachable icmp code 4 counter name ir
+        ip saddr 198.18.10.20 icmp type time-exceeded counter name ir
+        ip saddr 203.0.113.20 icmp type destination-unreachable icmp code 3 counter name it
+        ip saddr 198.18.10.20 icmp type destination-unreachable icmp code 3 counter name ii
+        ip saddr 198.18.10.20 icmp type destination-unreachable icmp code 1 counter name ix
+        ip saddr 198.18.10.20 icmp type echo-request counter name ie
+    }
+}
+EOF
+    echo "RXLOAD rc=$?"
+    mkdir -p /mnt/rx; chmod 777 /mnt/rx
+    nsenter -t "$NC" -n $Q rsink /mnt/rx 203.0.113.20 198.18.10.20 > /mnt/rx.sink 2>&1 &
+    sleep 0.3
+    $X $Q rhold /mnt/rx 203.0.113.20 198.18.10.20 > /mnt/rx.hold 2>&1 &
+    for _ in $(seq 1 100); do [ -e /mnt/rx/held ] && [ -e /mnt/rx/peer ] && break; sleep 0.05; done
+    echo "RXHELD held=$([ -e /mnt/rx/held ] && echo 1 || echo 0) peer=$([ -e /mnt/rx/peer ] && echo 1 || echo 0)"
+    rx() { # tag: send the return-path packets, then read exec's counters
+      $X nft reset counters table inet trs_rx >/dev/null 2>&1
+      echo "$1 $(nsenter -t "$NC" -n $Q rsend /mnt/rx 203.0.113.20 198.18.10.20 169.254.73.2 2>&1 | tail -1)"
+      sleep 0.4
+      echo "PROBE $LBL $1 $($X nft -j reset counters table inet trs_rx 2>/dev/null | $Q rcnt)"; }
+  fi
   pr() { "$@" 2>&1 | sed "s/^P /PROBE $LBL /"; }
   echo "== A/B"
   arr >/dev/null
@@ -230,6 +294,7 @@ EOF
     for _ in $(seq 1 120); do [ -e /mnt/c5/ready ] && [ -e /mnt/c6/ready ] && [ -e /mnt/c7/ready ] && [ -e /mnt/c8/ready ] && break; sleep 0.05; done
   fi
   for _ in $(seq 1 100); do [ -e /mnt/c/ready ] && [ -e /mnt/c2/ready ] && [ -e /mnt/c3/ready ] && [ -e /mnt/c4/ready ] && break; sleep 0.05; done
+  [ "$FS" = 2 ] && rx RXPRE
   arr >/dev/null
   $Q flush "$GD" /mnt/c
   touch /mnt/c2/flushed /mnt/c3/flushed /mnt/c4/flushed
@@ -246,6 +311,7 @@ EOF
   echo "PROBE $LBL C3_orph_close_after_flush $(tail -1 /mnt/c3.out)"
   echo "PROBE $LBL C4_orph_kill_after_flush $(tail -1 /mnt/c4.out)"
   echo "PROBE $LBL CA_arrivals_across_flush $(arr)"
+  if [ "$FS" = 2 ]; then rx RXPOST; echo "RXHOLD $(if command -v conntrack >/dev/null 2>&1; then conntrack -L 2>/dev/null | grep -c '^unknown  *253 '; else echo no-conntrack-tool; fi)"; touch /mnt/rx/done; fi
   echo "== D (after the flush)"
   local D="" who k
   for who in exec agent; do
@@ -361,7 +427,7 @@ arm gored.r10_landed yes "$(mutate "$M7/sw-guard-gen.py" <<'TUP'
 TUP
 )"
 arm gored.r10_generates PASS "$(vd "$(python3 -I "$M7/sw-guard-gen.py" gen "${base[@]}" --site "$HERE/fixture-site.yaml" --out "$W/g-r10" --sw-ns "$M7/sw-ns.py" --roe-lint "$ROE" 2>&1)")"
-{ cat "$HERE/fixture-site.yaml"; echo "  - 198.18.10.20:8443/tcp"; echo "competition_prefixes: [198.51.100.0/24, 203.0.113.0/24, 198.18.10.0/24]"; } > "$W/l3i.yaml"
+{ cat "$HERE/fixture-site.yaml"; echo "  - 198.18.10.20:8443/tcp"; echo "  - 198.18.10.20:5301/udp"; echo "competition_prefixes: [198.51.100.0/24, 203.0.113.0/24, 198.18.10.0/24]"; } > "$W/l3i.yaml"
 arm gen.l3_infra_outside_allow PASS "$(vd "$(python3 -I "$GEN" gen "${base[@]}" --site "$W/l3i.yaml" --out "$W/g-l3i" 2>&1)")"
 # the endpoint is what the arm needs it to be: in comp4, not in allow4, an infra4 element
 arm gen.l3i_infra_in_comp4_not_allow4 "1 0 1" "$(python3 - "$W/g-l3i/ruleset.nft" <<'PYI'
@@ -377,10 +443,49 @@ PYI
 )"
 M8=$(mkmut r10ni)
 arm gored.r10ni_landed yes "$(mutate "$M8/sw-guard-gen.py" <<'TUP'
-('            if p["infra"]:\n                r += " ip saddr . meta l4proto . th sport != @infra4_%s" % p["name"]\n', ''),
+('            if p["infra"]:\n                t.append(r + " meta l4proto != { tcp, udp } drop")\n                r += " ip saddr . meta l4proto . th sport != @infra4_%s" % p["name"]\n', ''),
 TUP
 )"
 arm gored.r10ni_generates PASS "$(vd "$(python3 -I "$M8/sw-guard-gen.py" gen "${base[@]}" --site "$W/l3i.yaml" --out "$W/g-r10ni" --sw-ns "$M8/sw-ns.py" --roe-lint "$ROE" 2>&1)")"
+# s4e8 (PT-C1, PT-C2) go-reds, on the l3i site. c12: neither the protocol
+# drop nor the related-ICMP accept rendered (fwd_return as it stood). c21:
+# the accept rendered AFTER the source drops. crel: the accept without its
+# `ct original ip daddr @allow4` key (a plain related accept).
+M9=$(mkmut c12)
+arm gored.c12_landed yes "$(mutate "$M9/sw-guard-gen.py" <<'TUP'
+('        if p["competition"] == "allow" and m["mode"] != "TCP-ONLY":\n            t.append(\'        oifname "%s" ct state related', '        if False:\n            t.append(\'        oifname "%s" ct state related'),
+('                t.append(r + " meta l4proto != { tcp, udp } drop")\n', ''),
+TUP
+)"
+arm gored.c12_generates PASS "$(vd "$(python3 -I "$M9/sw-guard-gen.py" gen "${base[@]}" --site "$W/l3i.yaml" --out "$W/g-c12" --sw-ns "$M9/sw-ns.py" --roe-lint "$ROE" 2>&1)")"
+M10=$(mkmut c21)
+arm gored.c21_landed yes "$(mutate "$M10/sw-guard-gen.py" <<'TUP'
+('    for p in PRINCIPALS:\n        if p["competition"] == "allow" and m["mode"] != "TCP-ONLY":\n            t.append(\'        oifname "%s" ct state related', '    _late = []\n    for p in PRINCIPALS:\n        if p["competition"] == "allow" and m["mode"] != "TCP-ONLY":\n            _late.append(\'        oifname "%s" ct state related'),
+('        t.append(r + " drop")\n    t.append("        ct state established,related accept")\n', '        t.append(r + " drop")\n    t.extend(_late)\n    t.append("        ct state established,related accept")\n'),
+TUP
+)"
+arm gored.c21_generates PASS "$(vd "$(python3 -I "$M10/sw-guard-gen.py" gen "${base[@]}" --site "$W/l3i.yaml" --out "$W/g-c21" --sw-ns "$M10/sw-ns.py" --roe-lint "$ROE" 2>&1)")"
+M11=$(mkmut crel)
+arm gored.crel_landed yes "$(mutate "$M11/sw-guard-gen.py" <<'TUP'
+(' ct state related meta l4proto icmp ct original ip daddr @allow4 accept', ' ct state related meta l4proto icmp accept'),
+TUP
+)"
+arm gored.crel_generates PASS "$(vd "$(python3 -I "$M11/sw-guard-gen.py" gen "${base[@]}" --site "$W/l3i.yaml" --out "$W/g-crel" --sw-ns "$M11/sw-ns.py" --roe-lint "$ROE" 2>&1)")"
+# what each render's fwd_return holds: "<related accepts> <protocol drops>
+# <ct original keys> <order>"
+frs() { python3 - "$1" <<'PYF'
+import sys
+t = open(sys.argv[1]).read().split("    chain fwd_return {\n", 1)[1].split("    }\n", 1)[0].split("\n")
+a = [i for i, l in enumerate(t) if " ct state related meta l4proto icmp " in l]
+d = [i for i, l in enumerate(t) if " meta l4proto != { tcp, udp } drop" in l]
+k = [i for i, l in enumerate(t) if "ct original ip daddr @allow4" in l]
+print(len(a), len(d), len(k), "accept_first" if a and d and a[0] < d[0] else "accept_last" if a and d else "-")
+PYF
+}
+arm gen.l3i_fwd_return_shape "1 1 1 accept_first" "$(frs "$W/g-l3i/ruleset.nft")"
+arm gored.c12_fwd_return_shape "0 0 0 -" "$(frs "$W/g-c12/ruleset.nft")"
+arm gored.c21_fwd_return_shape "1 1 1 accept_last" "$(frs "$W/g-c21/ruleset.nft")"
+arm gored.crel_fwd_return_shape "1 1 0 accept_first" "$(frs "$W/g-crel/ruleset.nft")"
 
 # the operator's subordinate range maps uid 1..65536 inside (2600 = the front)
 SUB=$(awk -F: -v u="$(id -un)" -v n="$(id -u)" '($1==u||$1==n) && $3>=65536 {print $2; exit}' /etc/subuid 2>/dev/null)
@@ -534,6 +639,49 @@ arm $LB.c7_infra_stream_was_established 65536 "$(pre "$(P $LB C7_fwd_infra_strea
 arm $LB.c7_infra_to_exec_bytes_after_flush 0 "$(post "$(P $LB C7_fwd_infra_stream_comp_to_exec)")"
 arm $LB.c5_comp_to_exec_tcp_bytes_after_flush 0 "$(post "$(P $LB C5_fwd_stream_comp_to_exec)")"
 arm $LB.d_exec_internet_still_open OPEN "$(w1 "$(P $LB D_exec_internet)")"
+# s4e8 (PT-C1, PT-C2): return-path packets, read at exec. Window open: the
+# generic-protocol packets of the held flow arrive at every length, the
+# competition router's ICMP errors about the flow to the allowed target
+# arrive (the related accept, ahead of the protocol drop), the target's own
+# arrives; an error about the INFRA flow (destination outside allow4), one
+# naming no flow, and an echo request do not. After the flush nothing does.
+# ix and ie read 0 in every run of this smoke (conntrack calls the first
+# invalid and the second new), so they are readings with no go-red here.
+RXW="RXLOAD rc=0 RXHELD held=1 peer=1"
+rxs() { echo "$(grep -o '^RXLOAD rc=[0-9]*' "$W/run-$1.out") $(grep '^RXHELD ' "$W/run-$1.out")"; }
+arm $LB.rx_loaded_and_held "$RXW" "$(rxs $LB)"
+arm $LB.rx_sent_both_times "27 27" "$(grep -o '^RXPRE RSEND sent=[0-9]*' "$W/run-$LB.out" | cut -d= -f2) $(grep -o '^RXPOST RSEND sent=[0-9]*' "$W/run-$LB.out" | cut -d= -f2)"
+arm $LB.rxpre_window_open "g0=3 g1=3 g8=3 ir=6 it=3 ii=0 ix=0 ie=0" "$(P $LB RXPRE)"
+arm $LB.rxpost_after_flush "g0=0 g1=0 g8=0 ir=0 it=0 ii=0 ix=0 ie=0" "$(P $LB RXPOST)"
+# the generic flow's conntrack entry is still there after the flush (the
+# close flushes none), so the 0s above are the rules', not an expired flow's
+# (read with the conntrack tool; the rootless /proc/net/nf_conntrack is not
+# readable. Without the tool this arm reads no-conntrack-tool, a MISMATCH)
+arm $LB.rx_generic_flow_still_tracked 1 "$(grep '^RXHOLD ' "$W/run-$LB.out" | cut -d' ' -f2)"
+
+echo "== go-red PT-C1 and PT-C2: neither rule rendered (fwd_return as it stood)"
+LB=c12; RUNOUT=$(runit $LB "$W/g-c12/ruleset.nft" "$W/g-c12/plan.json" "$M9" 0 2); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"
+arm $LB.rx_loaded_and_held "$RXW" "$(rxs $LB)"
+arm $LB.close_reads_clean "flush_failed=0 left=0 fl1_mismatch=0" "$(grep -o 'flush_failed=[0-9]* left=[0-9]* fl1_mismatch=[0-9]*' "$W/run-$LB.out")"
+# PT-C2: the router's ICMP errors are lost with the window open
+arm $LB.gored_rxpre_router_icmp_lost "g0=3 g1=3 g8=3 ir=0 it=3 ii=0 ix=0 ie=0" "$(P $LB RXPRE)"
+# PT-C1: the 0- and 1-byte generic packets arrive after the flush (8 bytes do not)
+arm $LB.gored_rxpost_short_generic_arrives "g0=3 g1=3 g8=0 ir=0 it=0 ii=0 ix=0 ie=0" "$(P $LB RXPOST)"
+
+echo "== go-red composition: the related accept rendered AFTER the source drops"
+LB=c21; RUNOUT=$(runit $LB "$W/g-c21/ruleset.nft" "$W/g-c21/plan.json" "$M10" 0 2); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"
+arm $LB.rx_loaded_and_held "$RXW" "$(rxs $LB)"
+arm $LB.gored_rxpre_router_icmp_eaten_by_the_drop "g0=3 g1=3 g8=3 ir=0 it=3 ii=0 ix=0 ie=0" "$(P $LB RXPRE)"
+arm $LB.rxpost_after_flush "g0=0 g1=0 g8=0 ir=0 it=0 ii=0 ix=0 ie=0" "$(P $LB RXPOST)"
+
+echo "== go-red key: the related accept without ct original ip daddr @allow4"
+LB=crel; RUNOUT=$(runit $LB "$W/g-crel/ruleset.nft" "$W/g-crel/plan.json" "$M11" 0 2); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"
+arm $LB.rx_loaded_and_held "$RXW" "$(rxs $LB)"
+arm $LB.close_reads_clean "flush_failed=0 left=0 fl1_mismatch=0" "$(grep -o 'flush_failed=[0-9]* left=[0-9]* fl1_mismatch=[0-9]*' "$W/run-$LB.out")"
+# the unkeyed accept carries the infra flow's error with the window open ...
+arm $LB.gored_rxpre_infra_flow_icmp_arrives "g0=3 g1=3 g8=3 ir=6 it=3 ii=3 ix=0 ie=0" "$(P $LB RXPRE)"
+# ... and every related ICMP error AFTER the flush: the key is what the flush cuts
+arm $LB.gored_rxpost_related_icmp_arrives "g0=0 g1=0 g8=0 ir=6 it=3 ii=3 ix=0 ie=0" "$(P $LB RXPOST)"
 
 echo "== go-red R10 exemption: the exec drop rendered without its infra clause"
 LB=r10ni; RUNOUT=$(runit $LB "$W/g-r10ni/ruleset.nft" "$W/g-r10ni/plan.json" "$M8" 0 2); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"

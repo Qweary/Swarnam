@@ -55,8 +55,10 @@ WHAT FL-A JUDGES
      matches   ==, != or `in` on: ip daddr / saddr; tcp dport / sport /
                flags; th dport / sport; arp saddr ip; meta l4proto,
                protocol, nfproto, mark, skuid, iifname, oifname; ct state,
-               mark, status (no direction, no family: `ct original ip daddr`
-               is unknown); fib daddr type; socket transparent; and only
+               mark, status (no direction, no family), and `ct original ip
+               daddr` in the ONE rule of the related_icmp form below and
+               nowhere else (in any other rule, a drop included, it is
+               unknown); fib daddr type; socket transparent; and only
                these concatenations: ip daddr . meta l4proto . th|tcp dport,
                ip daddr . tcp dport, ip saddr . tcp sport, ip saddr . meta
                l4proto . th|tcp sport. A raw payload (@nh, @th), a binop,
@@ -96,6 +98,17 @@ WHAT FL-A JUDGES
                        gives that principal), so an established flow carries
                        nothing from the competition across the flush; never
                        in a fwd_<principal>
+     related_icmp      (s4e8, Pentest PT-C2 = Shielding L2; operator ruling
+                       G5, the one form added) fwd_return, not in TCP-ONLY:
+                       exactly `oifname "<veth of a competition:allow
+                       principal>" ct state related meta l4proto icmp ct
+                       original ip daddr @allow4 accept`, preceded by `ip
+                       saddr @deny4 drop`. It is keyed on allow4 through the
+                       ORIGINAL flow's destination, not through ip daddr, so
+                       it is a named form and not a reach-keyed rule: an ICMP
+                       error about a flow the principal holds to an allow4
+                       element, whoever sent it (off-limits and jumpbox
+                       sources excepted, by the precondition)
      host_dns          in_<principal>: `ip daddr <that principal's host link
                        address> meta l4proto {tcp,udp} th dport <n> accept`
      dispatch          `iifname "<veth>"` or `oifname { <veths> }` with one
@@ -164,11 +177,44 @@ a finding about those arms, not about this list):
     (xtables) rules, and whatever a LIVE host holds beside this ruleset
     (FL-A judges a render, not a running machine);
   * the DROPS. FL-A proves a guard's presence only as a named form's
-    precondition (netdev_tail, tail_accept, established, inbound_dnat). A
-    drop that is narrowed by an extra match of a known kind, removed where
-    no named form requires it (`ip daddr @deny4 drop`, TCP-ONLY's `oifname
-    != <internet> drop`, the F22 input drop, the front-out packet drop), or
-    reordered among other drops, is not judged;
+    precondition (netdev_tail, tail_accept, established, related_icmp,
+    inbound_dnat). A drop that is narrowed by an extra match of a known
+    kind, removed where no named form requires it (`ip daddr @deny4 drop`
+    outside fwd_return, TCP-ONLY's `oifname != <internet> drop`, the F22
+    input drop, the front-out packet drop, and fwd_return's `meta l4proto !=
+    { tcp, udp } drop`, Pentest PT-C1), or reordered among other drops, is
+    not judged;
+  * whether a drop's own match EVALUATES on every packet (Pentest axis A1):
+    a match that loads transport bytes (`th sport`, `th dport`) does not
+    match a packet too short to hold them, and the rule is then skipped.
+    FL-A reads the rule's shape, not what the kernel does with a short
+    packet. tcp-reach-smoke's `l3i` and `c12` runs measure the one such
+    drop a named form depends on;
+  * WHICH chain a dispatch leads to, whether the dispatch is there at all,
+    and a base chain's fall-through to `policy accept` (Shielding N10): the
+    `established` form is keyed on the chain's NAME, not on the hook that
+    reaches it. A removed or retargeted `oifname { <veths> } goto
+    fwd_return` reads PASS;
+  * the related_icmp form's reach beyond its shape: that conntrack only
+    calls an ICMP ERROR `related`, that it attaches the error to the flow
+    its inner header names, and that the inner header is true. Any host
+    that can put an ICMP error on exec's link and knows a held flow's
+    tuple can send one while the window is open (inherent to ICMP, and so
+    before R10). tcp-reach-smoke's `l3i` run measures an echo, an error
+    naming no flow, and an error naming a flow to an address outside allow4;
+  * the site's competition_prefixes REPLACING the profile's off-limits and
+    recon-only space on BOTH sides (Pentest axis A2): FL-A derives comp4
+    from the same site list the generator does, so a list that leaves
+    profile space out reads PASS here. The generator refuses such a site
+    (s4e8, Pentest PT-C3; gen-smoke `c3_*`), and that refusal, not FL-A, is
+    the control;
+  * roe-lint's own reading as a COMMON input (Shielding, W1 close re-check
+    item 4): comp4_roe is independent of the generator's model and
+    rendering and of nothing more. load_profile, build_policy and
+    read_addr_set are shared, so a roe-lint that misreads the profile
+    misleads both sides alike;
+  * agreement between the plan's and the site's tcp_transparent (Pentest
+    axis A3): mode_form compares the mode only;
   * ORDER beyond those preconditions: a reach-keyed accept moved above a
     drop is not judged;
   * what a set HOLDS, except comp4: not that allow4 lies inside comp4 minus
@@ -215,6 +261,9 @@ KNOWN_PAYLOAD = {("ip", "daddr"), ("ip", "saddr"), ("tcp", "dport"), ("tcp", "sp
                  ("th", "dport"), ("th", "sport"), ("arp", "saddr ip")}
 KNOWN_META = {"l4proto", "protocol", "nfproto", "mark", "skuid", "iifname", "oifname"}
 KNOWN_CT = {"state", "mark", "status"}
+# `ct original ip daddr`: known in ONE rule only, the related_icmp named form
+# (s4e8, operator ruling G5); in any other rule it is an unknown expression
+CT_ORIG_DADDR = "ct.original.ip.daddr"
 KNOWN_CONCAT = {("ip.daddr", "meta.l4proto", "th.dport"), ("ip.daddr", "meta.l4proto", "tcp.dport"),
                 ("ip.daddr", "tcp.dport"), ("ip.saddr", "tcp.sport"),
                 ("ip.saddr", "meta.l4proto", "th.sport"), ("ip.saddr", "meta.l4proto", "tcp.sport")}
@@ -316,6 +365,8 @@ def left_kind(left):
     if k == "meta":
         return "meta." + v["key"] if set(v) == {"key"} and v["key"] in KNOWN_META else None
     if k == "ct":
+        if v == {"key": "ip daddr", "dir": "original"}:
+            return CT_ORIG_DADDR
         return "ct." + v["key"] if set(v) == {"key"} and v["key"] in KNOWN_CT else None
     if k == "fib":
         return "fib.daddr.type" if v == {"result": "type", "flags": ["daddr"]} else None
@@ -805,6 +856,8 @@ def judge(a):
             return None
         if ss != ["accept"]:
             return None
+        if related_icmp(k, i, ms, ss):
+            return "related_icmp"
         if last and not S and (has(prev, comp_g, ["drop"]) or (
                 has(prev, {M("meta.oifname", "!=", inet_if), M("ip.daddr", "!=", "@allow4")}, ["drop"])
                 and has(prev, {M("meta.oifname", "==", inet_if)} | comp_g, ["drop"]))):
@@ -825,6 +878,21 @@ def judge(a):
                                          M("th.dport", "==", ports[0][2])}:
                 return "host_dns"
         return None
+
+    def related_icmp(k, i, ms, ss):
+        """s4e8 (PT-C2 = Shielding L2; the one form operator ruling G5 adds):
+        is this rule EXACTLY `oifname "<veth of a competition:allow
+        principal>" ct state related meta l4proto icmp ct original ip daddr
+        @allow4 accept`, in fwd_return, after `ip saddr @deny4 drop`, in a
+        mode other than TCP-ONLY?"""
+        if k[2] != "fwd_return" or k[0] != "inet" or mode == "TCP-ONLY" or ss != ["accept"] or len(ms) != 4:
+            return False
+        want = {M("ct.state", "in", "related"), M("meta.l4proto", "==", "icmp"),
+                M(CT_ORIG_DADDR, "==", "@allow4")}
+        S = mset(ms)
+        return any(S == want | {M("meta.oifname", "==", prin[gp["name"]]["veth"])}
+                   for gp in gen.PRINCIPALS if gp["competition"] == "allow") \
+            and has(before(k, i), {M("ip.saddr", "==", "@deny4")}, ["drop"])
 
     def return_guards(gp):
         """The match sets of principal gp's return-path source drop."""
@@ -895,6 +963,12 @@ def judge(a):
             if kd is None or kd == "setstmt":
                 uexpr += 1
                 print("detail unknown_expr %s %s" % (where, why if kd is None else "set_statement"))
+        # `ct original ip daddr` outside the one rule of the related_icmp form
+        pp = parts(r)
+        if pp and any(x[0] == CT_ORIG_DADDR for x in pp[0]) and \
+                not related_icmp(k, rules_of[k].index(r), pp[0], pp[1]):
+            uexpr += 1
+            print("detail unknown_expr %s ct_original_outside_related_icmp" % where)
         for op, name in set_stmts(ex):
             if kind(name) is not None or name in ("comp4", "deny4"):
                 upd += 1

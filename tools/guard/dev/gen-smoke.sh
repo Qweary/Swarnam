@@ -628,7 +628,54 @@ RGX='        oifname \"sw-ex0\" ip saddr @comp4 ip saddr != @allow4 ip saddr . m
 flo r10_exec_return_drop_removed l3 unknown_form 1 <<<"('$RGX', '', 1)"
 flo r10_agent_return_drop_removed l3 unknown_form 1 <<<"('        oifname \"sw-ag0\" ip saddr @comp4 drop\n', '', 1)"
 flo r10_return_drop_after_established l3 unknown_form 1 <<<"('$RGX', '', 1), ('        ct state established,related accept\n        oifname \"sw-ex0\" ct status dnat', '        ct state established,related accept\n$RGX        oifname \"sw-ex0\" ct status dnat', 1)"
-chk r10_rendered_in_every_mode "2 2 2 2" "$(for d in out-pass out-direct t23 t23t; do grep -c ' ip saddr @comp4 .*drop$' "$W/$d/ruleset.nft"; done | tr '\n' ' ' | sed 's/ $//')"
+# s4e8 (PT-C1): three now, exec's protocol drop beside its infra-keyed one
+chk r10_rendered_in_every_mode "3 3 3 3" "$(for d in out-pass out-direct t23 t23t; do grep -c ' ip saddr @comp4 .*drop$' "$W/$d/ruleset.nft"; done | tr '\n' ' ' | sed 's/ $//')"
+# s4e8 (Pentest PT-C1 = Shielding L1, PT-C2 = Shielding L2): fwd_return's
+# protocol drop and the related-ICMP accept. FL-A knows the accept as ONE
+# named form (related_icmp, operator ruling G5) and `ct original ip daddr`
+# in that rule only; the protocol drop's PRESENCE is not judged (a drop),
+# and its packet reading is tcp-reach-smoke's (`l3i`, `c12`, `c21`, `crel`).
+RIC='        oifname \"sw-ex0\" ct state related meta l4proto icmp ct original ip daddr @allow4 accept\n'
+PDR='        oifname \"sw-ex0\" ip saddr @comp4 ip saddr != @allow4 meta l4proto != { tcp, udp } drop\n'
+D4R='        ip saddr @deny4 drop\n'
+chk c2_related_icmp_rendered_l3_direct_only "1 1 0 0" "$(for d in out-pass out-direct t23 t23t; do grep -c ' ct state related meta l4proto icmp ct original ip daddr @allow4 accept$' "$W/$d/ruleset.nft"; done | tr '\n' ' ' | sed 's/ $//')"
+chk c1_protocol_drop_rendered_in_every_mode "1 1 1 1" "$(for d in out-pass out-direct t23 t23t; do grep -c ' meta l4proto != { tcp, udp } drop$' "$W/$d/ruleset.nft"; done | tr '\n' ' ' | sed 's/ $//')"
+# order in fwd_return: deny4 drop, the related accept, the protocol drop, the
+# infra-keyed drop, established. The accept after the protocol drop would be
+# dead (that drop takes every ICMP packet from such a source): read from the
+# text here, and from packets in tcp-reach-smoke's c21 go-red.
+ford() { python3 -c '
+import sys
+t = open(sys.argv[1]).read().split("    chain fwd_return {\n", 1)[1].split("    }\n", 1)[0].split("\n")
+ix = lambda frag: [i for i, l in enumerate(t) if frag in l]
+o = [ix("ip saddr @deny4 drop"), ix("ct state related meta l4proto icmp ct original"), ix("meta l4proto != { tcp, udp } drop"),
+     ix("th sport != @infra4_swexec drop"), ix("ct state established,related accept")]
+print("ordered" if all(len(x) == 1 for x in o) and [x[0] for x in o] == sorted(x[0] for x in o) else "BAD:%s" % o)' "$1"; }
+chk c12_fwd_return_order_l3 ordered "$(ford "$W/out-pass/ruleset.nft")"
+chk c12_fwd_return_order_direct ordered "$(ford "$W/out-direct/ruleset.nft")"
+cp "$W/out-pass/ruleset.nft" "$W/gr-c21.nft"
+chk c12_gored_order_swapped_landed yes "$(mutn "$W/gr-c21.nft" <<<"('$RIC$PDR', '$PDR$RIC', 1)")"
+chk c12_gored_order_swapped_reads_bad BAD "$(ford "$W/gr-c21.nft" | cut -d: -f1)"
+# the form's own go-reds, each LANDED: any other shape of that accept, and
+# `ct original` in any other rule, FAILS
+flo c2_related_without_original_key l3 unknown_form 1 <<<"('$RIC', '        oifname \"sw-ex0\" ct state related meta l4proto icmp accept\n', 1)"
+flo c2_related_any_protocol l3 unknown_form 1 unknown_expr 1 <<<"('$RIC', '        oifname \"sw-ex0\" ct state related ct original ip daddr @allow4 accept\n', 1)"
+flo c2_established_too l3 unknown_form 1 unknown_expr 1 <<<"('$RIC', '        oifname \"sw-ex0\" ct state established,related meta l4proto icmp ct original ip daddr @allow4 accept\n', 1)"
+flo c2_keyed_on_comp4 l3 unknown_form 1 unknown_expr 1 <<<"('$RIC', '        oifname \"sw-ex0\" ct state related meta l4proto icmp ct original ip daddr @comp4 accept\n', 1)"
+flo c2_on_agent_veth l3 unknown_form 1 unknown_expr 1 <<<"('$RIC', '        oifname \"sw-ag0\" ct state related meta l4proto icmp ct original ip daddr @allow4 accept\n', 1)"
+flo c2_no_veth l3 unknown_form 1 unknown_expr 1 <<<"('$RIC', '        ct state related meta l4proto icmp ct original ip daddr @allow4 accept\n', 1)"
+flo c2_ahead_of_deny4_drop l3 unknown_form 1 unknown_expr 1 <<<"('$D4R$RIC', '$RIC$D4R', 1)"
+flo c2_in_fwd_swexec l3 unknown_form 1 unknown_expr 1 <<<"('$RIC', '', 1), ('    chain fwd_swexec {\n        ct state invalid drop\n', '    chain fwd_swexec {\n        ct state invalid drop\n$RIC', 1)"
+flo c2_ct_original_in_a_drop l3 unknown_expr 1 <<<"('$RIC', '$RIC        oifname \"sw-ex0\" ct original ip daddr @deny4 drop\n', 1)"
+flo c2_in_tcponly tco unknown_form 1 unknown_expr 1 <<<"('$D4R        oifname \"sw-ex0\" ip saddr @comp4', '$D4R$RIC        oifname \"sw-ex0\" ip saddr @comp4', 1)"
+# the clean L3 render counts the form once (and fla_l3, fla_direct above read PASS with it)
+out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/out-pass/ruleset.nft" "$W/out-pass/plan.json" "$HERE/fixture-site.yaml")
+chk c2_clean_l3_counts_the_form_once "PASS related_icmp=1" "$(vd "$out") $(grep '^detail named_forms ' <<<"$out" | grep -o 'related_icmp=[0-9]*')"
+# generator mutant: the accept rendered without its key (Shielding's warning:
+# a plain `ct state related` accept reopens a channel after the close)
+flm c2_gen_renders_plain_related l3 unknown_form 1 <<'TUP'
+(' ct state related meta l4proto icmp ct original ip daddr @allow4 accept', ' ct state related meta l4proto icmp accept')
+TUP
 # an input FL-A cannot read is a FAIL, never a skip
 out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/out-pass/ruleset.nft" "$W/out-pass/plan.json" "$HERE/fixture-site.yaml" "$W/no-such-profile.yaml")
 chk fla_gored_unreadable_profile_fails "FAIL 1" "$(fv "$out" comp4_roe)"
@@ -666,6 +713,45 @@ TUP
 flm gen_no_return_path_drops l3 unknown_form 1 <<'TUP'
 ('        t.append(r + " drop")\n', '        pass\n')
 TUP
+
+# ---- s4e8 (Pentest PT-C3): competition_prefixes must cover the profile ----
+# A site's competition_prefixes REPLACES the profile's competition space in
+# comp4 (and in FL-A's own derivation, so FL-A cannot read this: Pentest axis
+# A2). Only the target ranges were checked: a list that left the profile's
+# recon-only space out took it out of comp4 and the agent reached it.
+# 192.0.2.96/28 is recon-only space OUTSIDE the target ranges; 192.0.2.99 an
+# off-limits address outside them.
+sed 's|    recon_only_ranges: \[\]|    recon_only_ranges:\n      - 192.0.2.96/28|' "$HERE/fixture-profile.yaml" > "$W/p-recon.yaml"
+sed 's|      - 203.0.113.50|      - 203.0.113.50\n      - 192.0.2.120|' "$HERE/fixture-profile.yaml" > "$W/p-offl.yaml"
+c3() { # generator profile site out -> "rc verdict files"
+  local o; o=$(python3 -I "$1" gen "${base[@]}" --profile "$2" --site "$3" --out "$4" --sw-ns "$HERE/../sw-ns.py" --roe-lint "$ROE" 2>&1); local rc=$?
+  printf '%s\n' "$o" > "$W/c3.last"; echo "$rc $(vd "$o") $(ls "$4" 2>/dev/null | wc -l)"; }
+c3has() { python3 -c 'import json,sys; print(int(sys.argv[2] in json.load(open(sys.argv[1]))["comp4"]))' "$1" "$2" 2>/dev/null || echo unreadable; }
+C3S=$(mut '$a competition_prefixes: [198.51.100.0/24, 203.0.113.0/24]' c3s)
+C3C=$(mut '$a competition_prefixes: [198.51.100.0/24, 203.0.113.0/24, 192.0.2.96/28]' c3c)
+C3O=$(mut '$a competition_prefixes: [198.51.100.0/24, 203.0.113.0/24, 192.0.2.120/32]' c3o)
+chk c3_profiles_differ_from_fixture "1 1" "$(grep -c '192.0.2.96/28' "$W/p-recon.yaml") $(grep -c '192.0.2.120' "$W/p-offl.yaml")"
+chk c3_recon_omitted_by_site_refused "1 FAIL 0" "$(c3 "$GEN" "$W/p-recon.yaml" "$C3S" "$W/c3a")"
+chk c3_refusal_names_class_and_prefix 1 "$(grep -c "verdict=FAIL .*the profile's recon-only range 192.0.2.96/28 is outside site.yaml competition_prefixes" "$W/c3.last")"
+chk c3_offlimits_omitted_by_site_refused "1 FAIL 0" "$(c3 "$GEN" "$W/p-offl.yaml" "$C3S" "$W/c3b")"
+chk c3_refusal_names_offlimits 1 "$(grep -c "verdict=FAIL .*the profile's off-limits address 192.0.2.120/32 is outside site.yaml competition_prefixes" "$W/c3.last")"
+# controls, the opposite verdict from the same inputs: the site that covers
+# the space generates and comp4 holds it; with no override the profile's own
+# union holds it; the fixture profile (nothing outside its ranges) generates
+# under the same override
+chk c3_recon_covered_by_site_generates "0 PASS 1" "$(c3 "$GEN" "$W/p-recon.yaml" "$C3C" "$W/c3c" | cut -d' ' -f1,2) $(c3has "$W/c3c/plan.json" 192.0.2.96/28)"
+chk c3_offlimits_covered_by_site_generates "0 PASS 1" "$(c3 "$GEN" "$W/p-offl.yaml" "$C3O" "$W/c3o" | cut -d' ' -f1,2) $(c3has "$W/c3o/plan.json" 192.0.2.120/32)"
+chk c3_no_override_profile_union "0 PASS 1" "$(c3 "$GEN" "$W/p-recon.yaml" "$HERE/fixture-site.yaml" "$W/c3d" | cut -d' ' -f1,2) $(c3has "$W/c3d/plan.json" 192.0.2.96/28)"
+chk c3_fixture_profile_under_override "0 PASS" "$(c3 "$GEN" "$HERE/fixture-profile.yaml" "$C3S" "$W/c3e" | cut -d' ' -f1,2)"
+# go-red, LANDED: the coverage check over the target ranges only (the check
+# as it stood). The omitting site generates, and its comp4 has no recon space.
+MC3=$(mkmut c3)
+chk c3_gored_landed yes "$(mutate "$MC3/sw-guard-gen.py" <<<'("""    for what, nets in (("target range", ranges), ("off-limits address", off), ("recon-only range", recon)):\n""", """    for what, nets in (("target range", ranges),):\n""")')"
+chk c3_gored_recon_omitted_generates "0 PASS 0" "$(c3 "$MC3/sw-guard-gen.py" "$W/p-recon.yaml" "$C3S" "$W/c3g" | cut -d' ' -f1,2) $(c3has "$W/c3g/plan.json" 192.0.2.96/28)"
+# and FL-A cannot be the control for it (axis A2, not judged): it reads the
+# go-red's render PASS, because it derives comp4 from the same site list
+out=$(fla "$MC3/sw-guard-gen.py" "$MC3/sw-ns.py" "$W/c3g/ruleset.nft" "$W/c3g/plan.json" "$C3S" "$W/p-recon.yaml")
+chk c3_fla_does_not_judge_it "PASS 0" "$(fv "$out" comp4_roe)"
 
 # ROOT ARM, written and NOT executed here (Shielding m4: a stateless
 # `ip daddr set` mangle in a filter postrouting chain cannot be loaded in a

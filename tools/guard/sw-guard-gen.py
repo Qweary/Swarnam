@@ -77,9 +77,24 @@ Structure, not lists:
     principal, a comp4 source that is not in allow4 and (with infra reach)
     whose address, protocol and source port are not an infra4_<principal>
     element; for any other principal, every comp4 source. allow4 and the
-    infra sets are reach sets, so after the close's flush an established
-    forwarded flow carries nothing from the competition to exec (conntrack
-    is not flushed by the close, and a precise close keeps exec's link up).
+    infra sets are reach sets, so the close's flush turns the drops on for
+    the targets and the infra endpoints (conntrack is not flushed by the
+    close, and a precise close keeps exec's link up). Measured after the
+    flush: TCP, UDP, a generic protocol and ICMP errors on flows exec holds
+    deliver nothing to exec (tcp-reach-smoke, L3); "carries nothing", which
+    this said before, was more than had been measured.
+    s4e8 (operator ruling G5), two rules ahead of that drop for a
+    competition:allow principal with infra reach: every protocol but TCP
+    and UDP from a comp4 source outside allow4 is dropped with no transport
+    read (Pentest PT-C1: the infra clause's `th sport` does not match a
+    packet with under 2 transport bytes), and, ahead of that and outside
+    TCP-ONLY, an ICMP error conntrack relates to a flow whose ORIGINAL
+    destination is an allow4 element is accepted (Pentest PT-C2: the drops
+    cut a competition router's errors while the window was open).
+  * A site's competition_prefixes replaces the profile's competition space,
+    so it must cover the profile's target ranges, off-limits addresses and
+    recon-only ranges; a site that leaves any of it out is a FAIL naming
+    the prefix (s4e8, Pentest PT-C3).
   * plan.json carries `comp4`, the competition set as a canonical sorted
     list, so dev/fla-check.py compares the kernel's comp4 by content.
 
@@ -602,9 +617,18 @@ def build_model(args, roe):
     allow = subtract(ranges, deny + absolute)
     if not allow:
         fail("allow set is empty after the deny set is removed from the declared ranges")
-    uncovered = subtract(ranges, comp)
-    if uncovered:
-        fail("declared target range %s is outside competition_prefixes" % uncovered[0])
+    # s4e8 (Pentest PT-C3): a site's competition_prefixes REPLACES the
+    # profile's competition space, so it must cover all of it: the target
+    # ranges, and the off-limits and recon-only space too. Only the ranges
+    # were checked before, and a list that left recon-only space out took it
+    # out of comp4: the agent, which must never reach the competition, then
+    # reached it through the internet interface. The first uncovered prefix
+    # is named with its class, so the site author knows which line to add.
+    for what, nets in (("target range", ranges), ("off-limits address", off), ("recon-only range", recon)):
+        uncovered = subtract(nets, comp)
+        if uncovered:
+            fail("the profile's %s %s is outside site.yaml competition_prefixes: add it there, or remove "
+                 "competition_prefixes to take the competition set from the profile" % (what, uncovered[0]))
 
     contract = load_contract(args.sw_ns)
     links = contract["rows"]
@@ -922,13 +946,39 @@ def render_ruleset(m):
     # the close. Ahead of it, per principal (P4-2): a competition source is
     # dropped unless it is still an allow4 element, or (infra principals) its
     # address, protocol and source port are an infra4_<principal> element.
-    # Both are reach sets: once flushed, every comp4 source is dropped. A
-    # principal with no competition reach gets nothing back from comp4 at all.
+    # Both are reach sets: once flushed, a comp4 source is dropped whatever
+    # it sends (measured for TCP, UDP, ICMP errors and a generic protocol;
+    # see PROTOCOL.md section 11). A principal with no competition reach gets
+    # nothing back from comp4 at all.
+    # s4e8 (Pentest PT-C1 = Shielding L1): the infra clause reads `th sport`,
+    # and on a packet with fewer than 2 bytes after its IP header that load
+    # fails, the rule does not match, and `established` carried the packet
+    # (a generic-protocol flow exec opened in the window, 0 or 1 payload
+    # bytes, after the close). So, ahead of it, a comp4 source outside allow4
+    # is dropped for every protocol but TCP and UDP, with no transport read:
+    # only TCP and UDP can be an infra element, and conntrack marks a TCP or
+    # UDP packet too short for its header invalid (dropped at the chain's top).
+    # s4e8 (Pentest PT-C2 = Shielding L2): those drops also cut the ICMP
+    # errors (fragmentation-needed, TTL-exceeded, unreachable) a competition
+    # router outside allow4 sends about a flow exec holds to an ALLOWED
+    # target, which reached exec before R10. One accept restores exactly
+    # them, and it must stand AHEAD of both drops (the first one drops every
+    # ICMP packet from such a source): `ct state related` and ICMP, keyed on
+    # the ORIGINAL flow's destination being an allow4 element, so the close's
+    # flush cuts it too (measured: tcp-reach-smoke `l3i`, `c12`, `c21`,
+    # `crel`). It stands after `ip saddr @deny4 drop`: an off-limits or
+    # jumpbox source still sends exec nothing. Not rendered in TCP-ONLY,
+    # where exec forwards to no competition address.
+    for p in PRINCIPALS:
+        if p["competition"] == "allow" and m["mode"] != "TCP-ONLY":
+            t.append('        oifname "%s" ct state related meta l4proto icmp ct original ip daddr @allow4 accept'
+                     % L[p["name"]]["veth"])
     for p in PRINCIPALS:
         r = '        oifname "%s" ip saddr @comp4' % L[p["name"]]["veth"]
         if p["competition"] == "allow":
             r += " ip saddr != @allow4"
             if p["infra"]:
+                t.append(r + " meta l4proto != { tcp, udp } drop")
                 r += " ip saddr . meta l4proto . th sport != @infra4_%s" % p["name"]
         t.append(r + " drop")
     t.append("        ct state established,related accept")
