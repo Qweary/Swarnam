@@ -359,6 +359,7 @@ import hmac
 import json
 import math
 import os
+import pwd
 import re
 import select
 import shlex
@@ -431,6 +432,12 @@ ALGO_KEYS = (("hostkeyalgorithms", "HostKeyAlgorithms"), ("kexalgorithms", "KexA
 ALGO_RE = re.compile(r"[A-Za-z0-9@._,-]{1,8192}\Z")
 # the keys `ssh -G` prints with ${VAR} NOT expanded (measured, OpenSSH 10.4): expanded here
 ENV_PATH_KEYS = ("identityfile", "certificatefile")
+# W2 finding 1: the file keys a path in which must not be a FIFO, a device or a directory
+# (a FIFO holds ssh at open). TOKEN_KEYS take ssh's %-tokens; `ssh -G` prints them
+# unexpanded, while it prints userknownhostsfile expanded (OpenSSH 10.4, measured), and
+# GlobalKnownHostsFile takes no token at all (ssh_config(5)), so its paths are literal.
+FILE_KEYS = ("identityfile", "certificatefile", "userknownhostsfile", "globalknownhostsfile")
+TOKEN_KEYS = ("identityfile", "certificatefile")
 ENV_REF = re.compile(r"\$\{([^}]*)\}")
 ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME")      # the environment of every ssh started here
 NAMES_MAX = 16                                      # dropped-variable names kept for the record
@@ -901,6 +908,42 @@ def ssh_defaults(ssh):
     return _DEFAULTS[ssh]
 
 
+def expand_path(ssh, argv, alias, env, v):
+    """A TOKEN_KEYS path as the master will open it, or None when it cannot
+    be told. ssh's own expander does it: `ssh -G` with the path given as a
+    UserKnownHostsFile, which takes the same tokens (%%, %C, %d, %h, %i,
+    %j, %k, %L, %l, %n, %p, %r, %u) and which -G prints expanded, ~
+    included. One call per path, so a path with a space stays one path.
+    Reasoned limit: %j and %C read ProxyJump, which the master is not
+    given (it gets a ProxyCommand built here), so a path using them is
+    checked as -G sees it."""
+    if "%" not in v:
+        if v == "~" or v.startswith("~/"):              # ssh's own ~: the passwd entry's home
+            try:
+                return pwd.getpwuid(os.getuid()).pw_dir + v[1:]
+            except KeyError:
+                return None
+        if not v.startswith("~"):
+            return v
+    try:
+        got = ssh_g(ssh, argv + ["-o", "UserKnownHostsFile=%s" % oq(v), "--", alias], env)
+    except Fail:
+        return None
+    u = got.get("userknownhostsfile") or []
+    return u[0] if len(u) == 1 else None
+
+
+def not_regular(path):
+    """True when `path` exists and is not a regular file (after symlinks).
+    /dev/null is the one exception: it is how a config says "no file"."""
+    if path == "/dev/null":
+        return False
+    try:
+        return not stat.S_ISREG(os.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False                                    # absent or unreadable: ssh's own business
+
+
 def resolve_alias(ssh, alias, user=None, port=None):
     """`ssh -G <alias>` once: {lower-case key: [values]} for the keys this
     program uses, nothing else. The operator's config is read here and
@@ -936,6 +979,16 @@ def resolve_alias(ssh, alias, user=None, port=None):
     for k in ENV_PATH_KEYS:
         if k in out:
             out[k] = [env_expand(k, v) for v in out[k]]
+    # W2 finding 1: a path that exists and is not a regular file (a FIFO, /dev/stdin, a
+    # directory) is refused here, naming the key, instead of holding the start at its open
+    for k in FILE_KEYS:
+        for v in out.get(k, []):
+            if k in TOKEN_KEYS:
+                paths = [expand_path(ssh, argv, alias, env, v)]
+            else:
+                paths = v.split()                       # a list, as -G printed it
+            if any(q is not None and not_regular(q) for q in paths):
+                raise Fail("sshcfg:not_regular:%s" % k)
     dflt = ssh_defaults(ssh)
     for k, _o in ALGO_KEYS:
         v = out.pop(k, [None])[0]

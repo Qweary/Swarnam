@@ -204,6 +204,21 @@ G7CIPHERCFG = SSH_CONFIG + "  Port 2222\n  Ciphers +aes128-cbc\n"
 # Pentest W2 finding 4: a ${...} split across two variables (A=`/c/$`, B=`{HOME}`); neither
 # value holds a ${, the result does, and the master would expand it from its own environment
 ENVSPLITCFG = SSH_CONFIG + "  CertificateFile ${SWA}${SWB}\n"
+# Pentest W2 finding 1: a path that is a FIFO, in each of the four file keys. ssh opens it and
+# waits for a writer. pct: IdentityFile written with %d (`ssh -G` prints it unexpanded).
+# gkhlit: GlobalKnownHostsFile takes no tokens, so `g%d` is the file's literal name.
+NR = FX + "/nr"
+NONREG = {
+    "id": SSH_CONFIG + "  IdentityFile %s/fifo\n" % NR,
+    "cert": SSH_CONFIG + "  CertificateFile %s/fifo\n" % NR,
+    "ukh": SSH_CONFIG.replace("UserKnownHostsFile /dev/null", "UserKnownHostsFile %s/fifo" % NR),
+    "gkh": SSH_CONFIG + "  GlobalKnownHostsFile %s/fifo\n" % NR,
+    "pct": SSH_CONFIG + "  IdentityFile %d/nr-fifo\n",
+    "gkhlit": SSH_CONFIG + "  GlobalKnownHostsFile %s/g%%d\n" % NR,
+}
+# the control: the same keys naming REGULAR files, a %-token path among them
+NONREG_CTL = SSH_CONFIG + "  IdentityFile %d/nr-reg\n  CertificateFile %d/nr-reg\n" + \
+    "  GlobalKnownHostsFile %s/greg\n" % NR
 ALGO_OPTS = ("HostKeyAlgorithms", "KexAlgorithms", "PubkeyAcceptedAlgorithms", "Ciphers", "MACs")
 # the shim: the dev aid --ssh names. It records the master's argv (the one call with "--"
 # that is neither -G nor -W) so the driver can ask ssh itself what that argv resolves to.
@@ -304,6 +319,16 @@ def setup():
     for k, lines in KIND_LINES.items():
         shim("k" + k, SSH_CONFIG + lines)
     shim("jump", JUMPCFG)
+    mkdir(NR, 0o755)
+    for f in (NR + "/fifo", NR + "/g%d", "/run/home/lop/nr-fifo"):
+        os.mkfifo(f, 0o644)
+    for f in (NR + "/greg", "/run/home/lop/nr-reg"):
+        put(f, "")
+    for f in ("/run/home/lop/nr-fifo", "/run/home/lop/nr-reg"):
+        os.chown(f, LOP, LOP)
+    for k, text in NONREG.items():
+        shim("nr" + k, text)
+    shim("nrctl", NONREG_CTL)
     shim("agentkey", AGENTCFG)
     # `ssh -G` whose answer lacks the user (a missing needed key must fail loudly, naming it)
     shim("nouser", SSH_CONFIG, 'if [ "$1" = -G ]; then /usr/bin/ssh -F /run/fx/ssh_nouser "$@" | grep -v "^user "; exit 0; fi\n')
@@ -1694,6 +1719,49 @@ def master_values(opt):
             if a == "-o" and args[i + 1].split("=", 1)[0] == opt]
 
 
+def held_start(prog, ssh, cap=8.0):
+    """sw-tunnel's first line within `cap` seconds, or `held_<cap>s` (the
+    process is then killed: its master dies by PDEATHSIG)."""
+    p = tunnel(prog, ssh=ssh, wait_line=False)
+    line = readline(p, cap)
+    if line:
+        p.line = line
+        record(prog, line)
+        finish(p, 10)
+        return re.sub(r" scope=\S+ window=\S+", "", line_of(p))
+    p.kill()
+    try:
+        p.wait(5)
+    except subprocess.TimeoutExpired:
+        pass
+    return "held_%ds" % cap
+
+
+def g_nonreg(prog):
+    """Pentest W2 finding 1: a path that exists and is not a regular file
+    (here a FIFO) in IdentityFile, CertificateFile, UserKnownHostsFile or
+    GlobalKnownHostsFile held the start until the HELLO wait ran out
+    (about 60 s, measured by the pentest). It is refused at resolution,
+    naming the key, at once. pct: the IdentityFile is written with %d,
+    which `ssh -G` prints unexpanded; it is checked as ssh's own expander
+    gives it (go-red nonregular_skips_tokens, the pentest's measured cure,
+    which skipped %-paths: held). gkhlit: GlobalKnownHostsFile takes no
+    tokens, so a `%` in it is part of the name and is checked as written.
+    ukh: go-red nonregular_two_keys (only IdentityFile and
+    CertificateFile checked, the plan as first written): held. control:
+    the same keys on regular files, one with a %-token: the tunnel is up.
+    /dev/null is allowed (every other arm's UserKnownHostsFile)."""
+    out = {}
+    for k in NONREG:
+        out[k] = (held_start(prog, FX + "/ssh-nr" + k),
+                  "SW-TUNNEL tcp verdict=FAIL reason=sshcfg:not_regular:%s" % (
+                      {"id": "identityfile", "pct": "identityfile", "cert": "certificatefile",
+                       "ukh": "userknownhostsfile"}.get(k, "globalknownhostsfile")))
+        stop_all()
+    out["control"] = (held_start(prog, FX + "/ssh-nrctl"), "SW-TUNNEL tcp up forward=ok helper=ok")
+    return out
+
+
 def g_envsplit(prog):
     """Pentest W2 finding 4: `CertificateFile ${SWA}${SWB}` with SWA=`/c/$`
     and SWB=`{HOME}`. Neither value holds a ${; the expanded result is
@@ -1912,7 +1980,7 @@ GROUPS = {"consts": g_consts, "status": g_status, "contract": g_contract, "refus
           "stop": g_stop, "hostile": g_hostile, "own": g_own, "lcheck": g_lcheck, "rc": g_rc,
           "dumpable": g_dumpable, "cap": g_cap, "parser": g_parser, "dataprobe": g_dataprobe,
           "pcmd": g_pcmd, "envnl": g_envnl, "swap": g_swap, "g7": g_g7, "probe": g_probe,
-          "envsplit": g_envsplit}
+          "envsplit": g_envsplit, "nonreg": g_nonreg}
 for _k in KIND_LINES:
     GROUPS["k" + _k] = kind_group(_k)
 
@@ -2119,6 +2187,17 @@ MUTANTS = [
      [("        return x.replace(\"%\", \"%%\")\n    out = ENV_REF.sub(sub, v)\n    if \"${\" in out:\n",
        "        if \"${\" in x:\n            raise Fail(\"sshcfg:env_value:%s\" % key)\n"
        "        return x.replace(\"%\", \"%%\")\n    out = ENV_REF.sub(sub, v)\n    if False:\n", 1)]),
+    # W2 finding 1: the not-regular refusal removed (a FIFO key path holds the start)
+    ("no_nonregular_check", "nonreg.id",
+     [('            if any(q is not None and not_regular(q) for q in paths):\n', '            if False:\n', 1)]),
+    # ... with %-token paths skipped, as the pentest's measured cure did
+    ("nonregular_skips_tokens", "nonreg.pct",
+     [('                paths = [expand_path(ssh, argv, alias, env, v)]\n',
+       '                paths = [None if "%" in v else expand_path(ssh, argv, alias, env, v)]\n', 1)]),
+    # ... with only IdentityFile and CertificateFile checked, as the plan first named them
+    ("nonregular_two_keys", "nonreg.ukh",
+     [('    for k in FILE_KEYS:\n        for v in out.get(k, []):\n',
+       '    for k in TOKEN_KEYS:\n        for v in out.get(k, []):\n', 1)]),
     # N-1: the probe's timeout applied to each read, not to the probe (as first built)
     ("probe_deadline_per_read", "probe.drip",
      [("        chal = recv_n(s, 4 + 2 * NONCE_LEN, end, abort)\n",
