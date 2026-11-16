@@ -147,15 +147,28 @@ def ssh_check(a):
     line = next((l for l in text.splitlines() if l.startswith("SW-L3 check ")), None)
     if r.returncode != 0 or line is None:
         raise Fail("jumpbox_unreachable:ssh_rc_%d" % r.returncode)
-    kv = dict(t.split("=", 1) for t in line.split()[2:] if "=" in t)
+    # s4e8 (Pentest R12): every value of every key is kept. A key given more
+    # than once with different values is NOT read (it is dropped from kv, so
+    # each reader takes its fail-closed default) and is counted; `residue`
+    # is read from check_all as the MAX of its values (run()).
+    check_all = {}
+    for t in line.split()[2:]:
+        if "=" in t:
+            k, v = t.split("=", 1)
+            check_all.setdefault(k, []).append(v)
+    kv = {k: vs[0] for k, vs in check_all.items() if len(set(vs)) == 1}
     addrs, jbtime = [], None
-    extra = {"routes": [], "cotenants": None, "routes_skipped": 0}
+    extra = {"routes": [], "cotenants": None, "routes_skipped": 0, "lines_skipped": 0,
+             "check_all": check_all, "check_dup": sum(1 for vs in check_all.values() if len(vs) > 1)}
     ifname_re = H.gen_module().IFNAME_RE
     for l in text.splitlines():
         if l.startswith("ADDR "):
+            # s4e8 (Pentest R12): a bare `ADDR` line (IndexError) or one that
+            # is no address is skipped and COUNTED, never a traceback
             try:
                 ip = ipaddress.ip_address(l.split()[1])
-            except ValueError:
+            except (ValueError, IndexError):
+                extra["lines_skipped"] += 1
                 continue
             if ip.version == 4 and not ip.is_loopback:
                 addrs.append(str(ip))
@@ -181,8 +194,8 @@ def ssh_check(a):
         elif l.startswith("TIME "):
             try:
                 jbtime = int(l.split()[1])
-            except ValueError:
-                pass
+            except (ValueError, IndexError):
+                extra["lines_skipped"] += 1     # a bare `TIME` line: the clock skew reads n/a
     return kv, addrs, jbtime, extra
 
 
@@ -210,14 +223,17 @@ def ask_jumpbox(a, mode, jb_file):
     """The jumpbox, read-only, over the operator's own ssh, in every mode of
     JB_FACT_MODES; writes jumpbox-addrs.txt. Returns the jb dict run() uses."""
     jb = {"addrs": [], "endpoint": None, "proxyjump": False, "check": {}, "time": None,
-          "routes": [], "cotenants": None, "routes_skipped": 0}
+          "routes": [], "cotenants": None, "routes_skipped": 0, "lines_skipped": 0,
+          "check_all": {}, "check_dup": 0}
     if mode in JB_FACT_MODES:
         if not a.jumpbox:
             raise Fail("%s_needs_--jumpbox_<ssh_alias>" % mode)
         kv, addrs, jbtime, extra = ssh_check(a)
         ep, jump = ssh_endpoint(a)
         jb.update(check=kv, time=jbtime, endpoint=ep, proxyjump=jump, routes=extra["routes"],
-                  cotenants=extra["cotenants"], routes_skipped=extra["routes_skipped"])
+                  cotenants=extra["cotenants"], routes_skipped=extra["routes_skipped"],
+                  lines_skipped=extra["lines_skipped"], check_all=extra["check_all"],
+                  check_dup=extra["check_dup"])
         if ep:
             addrs.append(ep.split(":")[0])
         jb["addrs"] = sorted(set(addrs), key=lambda x: ipaddress.ip_address(x))
@@ -427,12 +443,18 @@ def run(a, f):
     residue = 0
     check_skipped = 0
     if mode == "L3":
-        rv = jb["check"].get("residue", "0") or "0"
-        if RESIDUE_RE.match(rv):
-            residue = int(rv)
-        else:
-            check_skipped += 1      # Pentest R4 h1: skipped and counted, not a traceback
-            residue = 1             # fail closed: an unreadable count is residue
+        # s4e8 (Pentest R12): every `residue=` value the check line carried.
+        # A value that is not a count (R4 h1), and NO residue= at all, are
+        # skipped, counted and read as residue 1 (fail closed: an unread
+        # count is residue). Given more than once, the MAX is taken, so a
+        # second `residue=0` cannot hide a first `residue=3`.
+        vals = jb.get("check_all", {}).get("residue") or [None]
+        for rv in vals:
+            if rv is not None and RESIDUE_RE.match(rv):
+                residue = max(residue, int(rv))
+            else:
+                check_skipped += 1
+                residue = max(residue, 1)
     if laptop_tun and not applied:
         residue += 1
     if applied and laptop_tun:
@@ -458,12 +480,20 @@ def run(a, f):
              "jb_local_in_allow": [list(x) for x in local_in_allow],
              "jb_routes_skipped": f.get("jb_routes_skipped"),
              "jb_login_uids": f.get("jb_login_uids"), "jb_login_uids_basis": f.get("jb_login_uids_basis"),
-             "jb_same_uid_sids": f.get("jb_same_uid_sids"), "jb_check_skipped": check_skipped}
+             "jb_same_uid_sids": f.get("jb_same_uid_sids"), "jb_check_skipped": check_skipped,
+             "jb_check_dup_keys": jb.get("check_dup", 0), "jb_lines_skipped": jb.get("lines_skipped", 0)}
     with open(os.path.join(a.out, "preflight.json"), "w") as fh:
         fh.write(H.json_dump(facts))
     if check_skipped:
-        print("PREFLIGHT WARN jb_check_skipped=%d: the jumpbox's residue= value was not a count and was "
-              "not read; residue is taken as present" % check_skipped)
+        print("PREFLIGHT WARN jb_check_skipped=%d: the jumpbox's residue= value was missing or was not a "
+              "count and was not read; residue is taken as present" % check_skipped)
+    if jb.get("check_dup"):
+        print("PREFLIGHT WARN jb_check_dup_keys=%d: the jumpbox's check line gave a key more than once; "
+              "the largest residue is taken, and any other key given with differing values is not read"
+              % jb["check_dup"])
+    if jb.get("lines_skipped"):
+        print("PREFLIGHT WARN jb_lines_skipped=%d: jumpbox ADDR or TIME line(s) carried no usable value "
+              "and were not read" % jb["lines_skipped"])
     if residue:
         print("PREFLIGHT WARN l3_residue=%d: a tunnel or state from an earlier run remains; "
               "run the jumpbox teardown line, then preflight again" % residue)

@@ -214,11 +214,57 @@ arm h1.clean_residue_control "0 0 0" "$(tok "$last" l3_residue) $(rj) $(grep -c 
 # go-red: the parse check removed (the W1 parse) -> the traceback is back
 M6="$W/mut6"; mkdir -p "$M6"
 for f in sw-preflight swhost.py swcommon.py sw-guard-gen.py sw-ns.py swwindow.py jumpbox-l3.sh; do cp "$SRC/$f" "$M6/"; done
-arm h1.gored_landed yes "$(mutate "$M6/sw-preflight" <<<"('        if RESIDUE_RE.match(rv):\n', '        if True:\n')")"
+arm h1.gored_landed yes "$(mutate "$M6/sw-preflight" <<<"('            if rv is not None and RESIDUE_RE.match(rv):\n', '            if True:\n')")"
 out=$(pf "$M6/sw-preflight" resbad); rc=$?
 arm h1.gored_traceback "1 1" "$rc $([ "$(grep -c Traceback <<<"$out")" -ge 1 ] && echo 1 || echo 0)"
 
-PINNED_ARMS=38
+echo "== s4e8 (Pentest R12): bare TIME and ADDR lines, a missing residue=, duplicate keys"
+CK='SW-L3 check tools=ok wg_module=y python=y sudo=root'
+NOW=$(date +%s)
+fx2() { printf '%b' "$2" > "$W/$1"; }
+fx2 timebare "ADDR 192.0.2.10\nROUTE default eth0\nTIME \n$CK residue=0\n"
+fx2 addrbare "ADDR \nADDR 192.0.2.10\nROUTE default eth0\nTIME $NOW\n$CK residue=0\n"
+fx2 resmiss  "ADDR 192.0.2.10\nROUTE default eth0\nTIME $NOW\n$CK\n"
+fx2 resdup   "ADDR 192.0.2.10\nROUTE default eth0\nTIME $NOW\n$CK residue=3 residue=0\n"
+fx2 sudodup  "ADDR 192.0.2.10\nROUTE default eth0\nTIME $NOW\nSW-L3 check tools=ok wg_module=y python=y sudo=none sudo=root residue=0\n"
+pj() { python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(" ".join(str(d.get(k, "absent")) for k in sys.argv[2:]))' "$W/out/preflight.json" "$@"; }
+tb() { grep -c Traceback <<<"$1"; }
+# a bare TIME or ADDR line was an IndexError traceback (rc 1, no verdict
+# line): it is a counted, warned skip, and the clock skew reads n/a
+out=$(pf "$SRC/sw-preflight" timebare); rc=$?; last=$(tail -1 <<<"$out")
+arm r12.bare_time_counted_warned_skip "0 PASS 0 1 n/a 1" "$rc $(tok "$last" verdict) $(tb "$out") $(grep -c '^PREFLIGHT WARN jb_lines_skipped=1: ' <<<"$out") $(tok "$last" jb_clock_skew_s) $(pj jb_lines_skipped)"
+out=$(pf "$SRC/sw-preflight" addrbare); rc=$?; last=$(tail -1 <<<"$out")
+arm r12.bare_addr_counted_warned_skip "0 PASS 0 1 1 1" "$rc $(tok "$last" verdict) $(tb "$out") $(grep -c '^PREFLIGHT WARN jb_lines_skipped=1: ' <<<"$out") $(tok "$last" jumpbox_addrs) $(pj jb_lines_skipped)"
+# no residue= at all read l3_residue=0 with no WARN (fail-open on absence)
+out=$(pf "$SRC/sw-preflight" resmiss); last=$(tail -1 <<<"$out")
+arm r12.missing_residue_reads_one_warned "PASS 1 residue 1 1" "$(tok "$last" verdict) $(tok "$last" l3_residue) $(tok "$last" l3_state) $(grep -c '^PREFLIGHT WARN jb_check_skipped=1: ' <<<"$out") $(pj jb_check_skipped)"
+# `residue=3 residue=0`: the last one won and read 0
+out=$(pf "$SRC/sw-preflight" resdup); last=$(tail -1 <<<"$out")
+arm r12.duplicate_residue_takes_max_warned "PASS 3 residue 1 1" "$(tok "$last" verdict) $(tok "$last" l3_residue) $(tok "$last" l3_state) $(grep -c '^PREFLIGHT WARN jb_check_dup_keys=1: ' <<<"$out") $(pj jb_check_dup_keys)"
+# any other key given twice with differing values is not read at all, so
+# its reader takes its fail-closed default (sudo unread: L3 not permitted)
+out=$(pf "$SRC/sw-preflight" sudodup); last=$(tail -1 <<<"$out")
+arm r12.duplicate_sudo_conflict_not_read "FAIL l3_not-permitted 1" "$(tok "$last" verdict) $(tok "$last" reason) $(grep -c '^PREFLIGHT WARN jb_check_dup_keys=1: ' <<<"$out")"
+# control: the clean fixture raises none of the three and reads residue 0
+out=$(pf "$SRC/sw-preflight" clean); last=$(tail -1 <<<"$out")
+arm r12.clean_control "PASS 0 none 0 0 0 0" "$(tok "$last" verdict) $(tok "$last" l3_residue) $(tok "$last" l3_state) $(grep -c -e jb_lines_skipped -e jb_check_dup_keys -e jb_check_skipped <<<"$out") $(pj jb_check_skipped jb_check_dup_keys jb_lines_skipped)"
+# go-reds, each LANDED: the c7b38f2 parse of each of the three
+pfmut() { local d="$W/mut-r12-$1"; mkdir -p "$d"
+  for f in sw-preflight swhost.py swcommon.py sw-guard-gen.py sw-ns.py swwindow.py jumpbox-l3.sh; do cp "$SRC/$f" "$d/"; done; echo "$d"; }
+MA=$(pfmut idx)
+arm r12.gored_indexerror_landed yes "$(mutate "$MA/sw-preflight" <<<"('            except (ValueError, IndexError):\n                extra[\"lines_skipped\"] += 1     # a bare', '            except ValueError:\n                extra[\"lines_skipped\"] += 1     # a bare')")"
+out=$(pf "$MA/sw-preflight" timebare); rc=$?
+arm r12.gored_bare_time_traceback "1 1" "$rc $([ "$(tb "$out")" -ge 1 ] && echo 1 || echo 0)"
+MB=$(pfmut miss)
+arm r12.gored_missing_default_landed yes "$(mutate "$MB/sw-preflight" <<<"('.get(\"residue\") or [None]\n', '.get(\"residue\") or [\"0\"]\n')")"
+out=$(pf "$MB/sw-preflight" resmiss); last=$(tail -1 <<<"$out")
+arm r12.gored_missing_residue_reads_zero "0 none 0" "$(tok "$last" l3_residue) $(tok "$last" l3_state) $(grep -c 'jb_check_skipped' <<<"$out")"
+MC=$(pfmut last)
+arm r12.gored_last_wins_landed yes "$(mutate "$MC/sw-preflight" <<<"('                residue = max(residue, int(rv))\n', '                residue = int(rv)\n')")"
+out=$(pf "$MC/sw-preflight" resdup); last=$(tail -1 <<<"$out")
+arm r12.gored_duplicate_residue_reads_zero "0 none" "$(tok "$last" l3_residue) $(tok "$last" l3_state)"
+
+PINNED_ARMS=50
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "PREFLIGHT-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1
