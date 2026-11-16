@@ -80,9 +80,14 @@ Structure, not lists:
     infra sets are reach sets, so the close's flush turns the drops on for
     the targets and the infra endpoints (conntrack is not flushed by the
     close, and a precise close keeps exec's link up). Measured after the
-    flush: TCP, UDP, a generic protocol and ICMP errors on flows exec holds
-    deliver nothing to exec (tcp-reach-smoke, L3); "carries nothing", which
-    this said before, was more than had been measured.
+    flush (tcp-reach-smoke, L3): TCP, UDP and a generic protocol from the
+    allowed target on flows exec holds deliver nothing to exec, and neither
+    do the ICMP errors the smoke sends about such flows, from two sources
+    inside comp4 and, with the G9 rule below, from one forged source
+    outside comp4 arriving on the competition link. "ICMP errors on flows
+    exec holds deliver nothing", which this said before, held for comp4
+    sources only (Pentest PT-R1 = Shielding A-1); "carries nothing", which
+    it said before that, was more than had been measured.
     s4e8 (operator ruling G5), two rules ahead of that drop for a
     competition:allow principal with infra reach: every protocol but TCP
     and UDP from a comp4 source outside allow4 is dropped with no transport
@@ -91,6 +96,17 @@ Structure, not lists:
     TCP-ONLY, an ICMP error conntrack relates to a flow whose ORIGINAL
     destination is an allow4 element is accepted (Pentest PT-C2: the drops
     cut a competition router's errors while the window was open).
+    s4e8 (operator ruling G9), one more rule for that principal, in every
+    mode, after the protocol drop: an ICMP packet conntrack calls related,
+    from a source outside allow4, arriving on any interface but the
+    internet one, is dropped. The drops above key on the OUTER source and
+    conntrack relates an error by its INNER header, so an error forged
+    from a source outside comp4 reached exec after the close (PT-R1).
+    Left open, and unmeasured: such an error arriving on the internet
+    interface. The design alternative that closes the class, a return
+    path keyed on the flow (`ct original ip daddr`), is not built: it
+    needs FL-A to know `ct original` outside its one named form
+    (PROTOCOL.md section 11).
   * A site's competition_prefixes replaces the profile's competition space,
     so it must cover the profile's target ranges, off-limits addresses and
     recon-only ranges; a site that leaves any of it out is a FAIL naming

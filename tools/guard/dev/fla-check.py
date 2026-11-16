@@ -167,9 +167,12 @@ verdict map), and expected_eq (sw-guard's expected_close_sets() equals the
 reach sets the kernel holds). An error inside the judge is a FAIL with a
 verdict line (`reason=internal_error`), never a traceback.
 
-WHAT FL-A DOES NOT JUDGE (the packet arms in dev/tcp-reach-smoke.sh are the
-backstop, above all their B, C and D phases; a finding on any line below is
-a finding about those arms, not about this list):
+WHAT FL-A DOES NOT JUDGE (the packet arms in dev/tcp-reach-smoke.sh, above
+all their B, C and D phases and the RX readings, are the control for the
+lines below that concern what a RENDER does to packets, and for no other
+line: no dev smoke measures a live host's routes and ip rules, or whether
+the inputs handed to FL-A are the ones apply uses. A finding on a
+packet-behaviour line is a finding about those arms, not about this list):
   * anything that is not in `nft -j list ruleset` of the scratch netns it
     runs in: routes and ip rules (the permit mark selects the policy routing
     table), sysctls, conntrack entries and helpers loaded outside nftables,
@@ -181,9 +184,10 @@ a finding about those arms, not about this list):
     inbound_dnat). A drop that is narrowed by an extra match of a known
     kind, removed where no named form requires it (`ip daddr @deny4 drop`
     outside fwd_return, TCP-ONLY's `oifname != <internet> drop`, the F22
-    input drop, the front-out packet drop, and fwd_return's `meta l4proto !=
-    { tcp, udp } drop`, Pentest PT-C1), or reordered among other drops, is
-    not judged;
+    input drop, the front-out packet drop, fwd_return's `meta l4proto !=
+    { tcp, udp } drop`, Pentest PT-C1, and its related-ICMP drop for a
+    source outside allow4, operator ruling G9), or reordered among other
+    drops, is not judged;
   * whether a drop's own match EVALUATES on every packet (Pentest axis A1):
     a match that loads transport bytes (`th sport`, `th dport`) does not
     match a packet too short to hold them, and the rule is then skipped.
@@ -200,8 +204,23 @@ a finding about those arms, not about this list):
     its inner header names, and that the inner header is true. Any host
     that can put an ICMP error on exec's link and knows a held flow's
     tuple can send one while the window is open (inherent to ICMP, and so
-    before R10). tcp-reach-smoke's `l3i` run measures an echo, an error
-    naming no flow, and an error naming a flow to an address outside allow4;
+    before R10), of any type conntrack relates (source-quench and
+    parameter-problem arrived too, Pentest PT-R4). "While the window is
+    open" is true of THIS accept only: FL-A does not judge what carries
+    such an error once the accept no longer matches. One forged from a
+    source outside comp4 reached exec after the close through
+    `established,related` (Pentest PT-R1 = Shielding A-1) until
+    fwd_return's related-ICMP drop (operator ruling G9), which FL-A does
+    not require; one arriving on the internet interface is unmeasured.
+    tcp-reach-smoke's `l3i` run measures an echo, an error naming no flow,
+    an error naming a flow to an address outside allow4, and two errors
+    forged from a source outside comp4 (go-red `g9`);
+  * what deny4 HOLDS, which is the related_icmp form's own dependency
+    (Pentest PT-R3): the form's precondition is the `ip saddr @deny4 drop`
+    RULE, and the set behind it is not read. A render whose inet deny4 is
+    emptied reads PASS, and with the window open an off-limits host's ICMP
+    errors about a held flow then reach exec (measured with Pentest's
+    mutant);
   * the site's competition_prefixes REPLACING the profile's off-limits and
     recon-only space on BOTH sides (Pentest axis A2): FL-A derives comp4
     from the same site list the generator does, so a list that leaves

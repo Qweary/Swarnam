@@ -17,8 +17,9 @@ internet_interface: FILL_IN
 # from the namespace contract (`sw-ns.py contract`).
 
 # Optional. If absent, the competition set is the profile's target ranges,
-# off-limits and out-of-scope networks. Every declared target range must be
-# inside it.
+# off-limits addresses and recon-only ranges. If present, this list REPLACES
+# that set, so it must cover all three: a list that leaves any of them out
+# is refused (`SW-GEN verdict=FAIL`, naming the uncovered prefix).
 # competition_prefixes:
 #   - <prefix>
 
