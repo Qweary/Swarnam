@@ -85,6 +85,12 @@ Laptop -> helper:
   PING    {"type":"PING","n":<int>}  -> PONG with n echoed, the window and
           scope state and every counter.
   CLOSE   {"type":"CLOSE"}  -> every connection closed, BYE, exit 0.
+          On every exit the LISTENER is closed before BYE is written, so
+          nothing listens on the helper's port once BYE is read (the helper
+          smoke reads the jumpbox's socket table at BYE). A data connection
+          still open then is closed without a reset, so the kernel can keep
+          the port NUMBER unbindable (TIME_WAIT, up to 60 s) with nothing
+          listening on it.
   LISTEN  reserved for A3: refused, REFUSED {"of":"LISTEN","reason":
           "listen_unavailable"}; the helper never listens for anyone else.
 Helper -> laptop: HELLO (once, first: pid, build, helper_nonce, the bound
@@ -94,7 +100,8 @@ is the bootstrap's verified digest under sw-tunnel, Shielding B4;
 the same account can open its /proc files, true only when prctl's
 PR_GET_DUMPABLE reads 0 AND /proc/self/fd is not owned by this uid, false
 when either says dumpable, null when neither could be read. sw-tunnel
-refuses to go on unless it is true (Pentest R-4, F-D). It is self-reported:
+WARNS and records it when it is not true, and goes on (operator ruling G6;
+Pentest R-4, F-D). It is self-reported:
 it shows a missing ctypes or an rc file's preload, and a hostile account
 can make it say anything), ACK, PONG, REFUSED,
 REJECT, EVENT (window, staleness and exit transitions) and BYE (the last

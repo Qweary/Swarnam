@@ -45,6 +45,7 @@ Last line: TCP-HELPER-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
 
 import ast
 import collections
+import errno
 import hashlib
 import hmac
 import importlib.util
@@ -2298,13 +2299,53 @@ class Impostor:
         self.ls.close()
 
 
+PORT_FREE_S = 70.0      # the kernel's TIME_WAIT is 60 s: a port a closed connection still holds is free by then
+
+
+def j_port_rows(port):
+    """J's TCP table rows whose LOCAL port is `port`, as '<peer port>:<state>'
+    ('0A' is LISTEN, '06' TIME_WAIT)."""
+    def rd():
+        o = []
+        with open("/proc/thread-self/net/tcp") as f:
+            for l in f.read().splitlines()[1:]:
+                q = l.split()
+                if len(q) > 3 and q[1].endswith(":%04X" % port):
+                    o.append("%s:%s" % (q[2][-4:], q[3]))
+        return o
+    return in_ns(NS_J, rd)
+
+
+def take_port(port, nonce, timeout=PORT_FREE_S):
+    """An Impostor on `port` as soon as the port can be bound, waiting at
+    most `timeout` (never a fixed sleep); (impostor or None, seconds)."""
+    t0 = time.monotonic()
+    while True:
+        try:
+            return Impostor(port, nonce), time.monotonic() - t0
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE or time.monotonic() - t0 >= timeout:
+                return None, time.monotonic() - t0
+        time.sleep(0.2)
+
+
 def g_imperson(hp, fp=None):
     """Pentest N3 impersonate, through the REAL front: the helper exits
     (CLOSE), its forward stays up (the stand-in, as Pentest measured), and an
     impostor takes the helper's port in J. The agent's request through the
     front carries early data. With L1 the front refuses the forged reply
     (0x01 helper_auth) and the impostor captures 0 bytes of it. (sw-tunnel's
-    own drop of the forward when the helper exits is the tunnel smoke's arm.)"""
+    own drop of the forward when the helper exits is the tunnel smoke's arm.)
+    port_after_bye (Pentest F-5): J's socket table is read the moment BYE
+    arrives: NOTHING listens on the helper's port then (the helper closes
+    its listener before it writes BYE). The impostor then takes the port as
+    soon as it can be bound, waiting at most PORT_FREE_S and never a fixed
+    time. What was measured to hold the port (EADDRINUSE under
+    SO_REUSEADDR) is not a listener: it is a TIME_WAIT row of a data
+    connection the helper was first to close, which the kernel keeps for
+    60 s. So the `before` request's connection is waited out at the helper
+    (PONG conns=0) before CLOSE is sent, and the bounded wait is the
+    backstop. The NOTE line says how long the port took."""
     out = {}
     h, f = up(hp, fp)
     tgt = ("198.51.100.10", 8080)
@@ -2314,10 +2355,25 @@ def g_imperson(hp, fp=None):
     except OSError:
         rep0 = "noconn"
     port, nonce = h.port, h.nonce
+    end = time.monotonic() + 5.0
+    conns = h.ping().get("conns")
+    while conns != 0 and time.monotonic() < end:      # the `before` connection is gone AT THE HELPER
+        time.sleep(0.05)
+        conns = h.ping().get("conns")
     h.send({"type": "CLOSE"})
-    h.bye(3.0)
-    time.sleep(0.3)
-    imp = Impostor(port, nonce)
+    bye = h.bye(3.0)
+    rows = j_port_rows(port)                          # read at BYE, before anything else
+    imp, took = take_port(port, nonce)
+    print("NOTE imperson conns_at_close=%s rows_at_bye=%s port_bound_after=%.1fs" % (
+        conns, ",".join(rows) or "none", took))
+    sys.stdout.flush()
+    out["port_after_bye"] = ("bye=%s listener_at_bye=%s port_taken=%s" % (
+        bye.get("why"), "listening" if any(r.endswith(":0A") for r in rows) else "gone",
+        "yes" if imp is not None else "no"), "bye=close listener_at_bye=gone port_taken=yes")
+    if imp is None:
+        out["impersonate"] = ("before=%s port_not_free_in_%ds" % (rep0, PORT_FREE_S), 
+                              "before=00 rep=01 reason=helper_auth impostor_reqs=1 captured=0")
+        return out
     r0 = len(status().get("ring", []))
     try:
         rep, _b, s = SC.connect(FRONT, tgt[0], tgt[1], early=b"agent-secret-credential", timeout=8.0)
@@ -2400,19 +2456,28 @@ def _caps(h, out):
     # none of them takes a data slot or pauses the listener, and a real request is served
     pm = h.hello.get("preauth_max") or 0
     e0 = h.counts().get("preauth_evicted", 0)
+    # The ORDER is the helper's accept order, and the forward stand-in connects each
+    # connection to the helper on a thread of its own, so opening them back to back does
+    # not fix it (Pentest F-5: first_evicted=no). Each connection's challenge is read
+    # before the next is opened: the helper sends it AT ACCEPT, so pre[0] is the oldest the
+    # helper holds. Then exactly pre[0] is evicted, and no other.
     pre = []
     for _ in range(pm + 1):
         s = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(3.0)
         s.connect(SOCK)
+        s.challenge()
         pre.append(s)
-    time.sleep(0.3)
-    first = eof_time(pre[0], 0.5)
+    first = eof_time(pre[0], 1.0)
+    others = sum(1 for s in pre[1:] if eof_time(s, 0.05) is not None)
     pong = h.ping() or {}
     served = dq(frame(1, "198.51.100.40", 9200), timeout=1.5)
     c = h.counts()
-    out["preauth"] = ("preauth_max=%s first_evicted=%s live=%s paused=%s served=%s evicted=+%d" % (
-        pm, "yes" if first is not None else "no", pong.get("live"), pong.get("paused"), served,
-        c.get("preauth_evicted", 0) - e0), "preauth_max=6 first_evicted=yes live=0 paused=False served=0/0 evicted=+2")
+    out["preauth"] = ("preauth_max=%s challenged=%d first_evicted=%s others_evicted=%d live=%s paused=%s served=%s "
+                      "evicted=+%d" % (
+        pm, sum(1 for s in pre if len(s.chal or b"") == 36), "yes" if first is not None else "no", others,
+        pong.get("live"), pong.get("paused"), served, c.get("preauth_evicted", 0) - e0),
+        "preauth_max=6 challenged=7 first_evicted=yes others_evicted=0 live=0 paused=False served=0/0 evicted=+2")
     for s in pre:
         s.close()
     time.sleep(2.5)                                   # bucket refills (5/s, burst 10)
@@ -3125,6 +3190,12 @@ MUTANTS = [
     ("key_echoed", "auth.key_not_echoed", H,
      [("        self.emit({\"type\": \"ACK\", \"of\": \"KEY\", \"ok\": True})",
        "        self.emit({\"type\": \"ACK\", \"of\": \"KEY\", \"ok\": True, \"k\": k})", 1)]),
+    # F-5, FAULT INJECTION (2 edits, labelled): the listener NOT closed before BYE, and the exit
+    # held 1.5 s after BYE so the reading is not a race with the process's own exit
+    ("listener_outlives_bye", "imperson.port_after_bye", H,
+     [("            self.lsock.close()\n", "            pass\n", 1),
+      ("            except OSError:\n                break\n\n    def hello(self):",
+       "            except OSError:\n                break\n        time.sleep(1.5)\n\n    def hello(self):", 1)]),
     # the FRONT's reply-MAC check removed: the impostor's forged ok is accepted and it captures the agent's bytes
     ("front_no_reply_mac", "imperson.impersonate", "front",
      [("        if not hmac.compare_digest(r[14:R_LEN], mac16(c.cred[\"key\"], L_REP, c.chal, c.fnonce, r[:14])):",

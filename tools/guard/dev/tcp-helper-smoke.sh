@@ -35,6 +35,11 @@
 # MACed SWT2 and checks each SWR2's MAC; the front reads the same key from a
 # fixture TUNNEL_CRED. Groups auth and imperson arm the authentication.
 #
+# imperson also reads J's socket table at the helper's BYE (nothing listens on
+# its port by then) and takes the port with a bounded wait, never a fixed one;
+# caps.preauth fixes the helper's accept order by reading each connection's
+# challenge before opening the next (Pentest F-5).
+#
 # Usage: tcp-helper-smoke.sh [group,...]   (sb3 names w5a tierb race nlslow
 #        step8 inflight clamp g1stale g1exit g1end g1eof consts frames ctrl
 #        local order recheck caps timing diff scope auth imperson; default all)
