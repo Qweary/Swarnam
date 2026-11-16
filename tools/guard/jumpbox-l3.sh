@@ -109,6 +109,50 @@ if [ "$MODE" = check ]; then
   fi
   # every IPv4 address of this host (F17: all of them go in the laptop's deny set)
   ip -4 -o addr show 2>/dev/null | sed -n 's/.* inet \([0-9.]*\)\/.*/ADDR \1/p'
+  # s4e8 W1 (Pentest N2): IPv4 routes, destination and device only, so the
+  # laptop can flag a jumpbox-local subnet (a container bridge) that lies
+  # inside allow. W1 fix (Pentest W1-4): EVERY table (`table all`: wg-quick
+  # and Tailscale keep theirs outside main), and each `nexthop ... dev X` line
+  # of a multipath route as its own ROUTE line. A route outside the main
+  # table carries its table as a third field. Route TYPES other than unicast
+  # (local, broadcast, unreachable, blackhole...) are not printed: the
+  # jumpbox's own addresses are the ADDR lines.
+  ip -4 route show table all 2>/dev/null | awk '
+    /^[0-9.\/]+ |^default / { dst = $1; tbl = ""
+      for (i = 2; i < NF; i++) if ($i == "table") tbl = $(i + 1)
+      if (tbl == "main") tbl = ""
+      d = ""; for (i = 2; i < NF; i++) if ($i == "dev") d = $(i + 1)
+      if (d != "") print "ROUTE " dst " " d (tbl != "" ? " " tbl : "")
+      next }
+    /^[ \t]+nexthop / { if (dst == "") next
+      d = ""; for (i = 1; i < NF; i++) if ($i == "dev") d = $(i + 1)
+      if (d != "") print "ROUTE " dst " " d (tbl != "" ? " " tbl : "")
+      next }
+    { dst = "" }'
+  # s4e8 W1 (Pentest A2 gate, L-T7 moved into preflight): co-tenants, counted
+  # read-only from ps only. W1 fix (Shielding F3, Pentest W1-4):
+  #   login_uids     distinct uids at or above UID_MIN (login.defs, else 1000),
+  #                  not 65534 (nobody) and not this account, that own a
+  #                  process this account can see: system daemons are not
+  #                  counted; a lower bound when /proc has hidepid
+  #   same_uid_sids  distinct session ids, other than this check's own, that
+  #                  hold a process of THIS account: every ssh connection is
+  #                  its own session, -T, -N and scp included (who/utmp logs
+  #                  only pty logins). A user service manager (systemd --user)
+  #                  is a session too, so this is an upper bound on other
+  #                  logins of the same account, not a count of them.
+  umin=$(awk '$1 == "UID_MIN" && $2 ~ /^[0-9]+$/ { print $2; exit }' /etc/login.defs 2>/dev/null)
+  [ -n "$umin" ] || umin=1000
+  me=$(id -u)
+  ct=unknown; command -v ps >/dev/null 2>&1 && ct=$(ps -eo uid= 2>/dev/null | awk -v me="$me" -v m="$umin" \
+    '$1 ~ /^[0-9]+$/ && $1 + 0 >= m + 0 && $1 != 65534 && $1 != me' | sort -u | wc -l)
+  hp=n; grep -Eqs '^[^ ]+ /proc proc [^ ]*hidepid=' /proc/mounts && hp=y
+  ss=unknown
+  if command -v ps >/dev/null 2>&1; then
+    mysid=$(ps -o sid= -p $$ 2>/dev/null | tr -d ' ')
+    ss=$(ps -o sid= -u "$me" 2>/dev/null | tr -d ' ' | awk -v s="$mysid" '$1 ~ /^[0-9]+$/ && $1 != s && $1 != 0' | sort -u | wc -l)
+  fi
+  say "COTENANTS login_uids=$ct uid_min=$umin hidepid=$hp same_uid_sids=$ss"
   say "TIME $(date +%s)"
   say "SW-L3 check tools=${m:-ok} wg_module=$mod python=$py sudo=$sud residue=$res"
   exit 0

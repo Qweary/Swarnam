@@ -90,6 +90,7 @@ dev/abi-probe.py; carried to the operator beside N17, filter NOT grown).
 import argparse
 import ctypes
 import errno
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -131,6 +132,15 @@ AGENT = {"kind": "agent", "host_if": "sw-ag0", "peer_if": "sw-ag0p", "link": "16
 # legitimate socket in the host netns: the C1 generator keys its host output
 # drop on these (Shielding F1 cure a), resolving uids from the account database.
 AGENT_ACCOUNTS = ("swarnam", "swrelay")
+# s4e8 W1 (A2 plan section 1, the contract row): the TCP-ONLY SOCKS front.
+# It is NOT a namespace principal (Shielding Q3): `account` runs in the HOST
+# netns and listens on exec's host-side link address (dns.exec_listen) at
+# `socks_port`, and at `transparent_port` when the site opts into the
+# transparent path (Pentest A2 gate B1: off by default). The generator renders
+# the front's kernel rules from this row (front4, the F22 input drop, the
+# account's output chain); nothing here is loaded unless the mode is TCP-ONLY.
+# Not in host_netns_absent: the front owns a legitimate host-netns socket.
+FRONT = {"account": "swtcp", "socks_port": 1080, "transparent_port": 1081}
 
 # Mount points the explicit-base views (exec and agent) replace with their
 # own private filesystem, so a host path under one is not that path inside a
@@ -1301,6 +1311,54 @@ def load_state(run):
         return {}
 
 
+_STATE_LOCKS = {}
+
+
+def lock_state(run, timeout=None):
+    """An exclusive flock on <run>/state.json.lock, held until the process
+    exits (die() included) or unlock_state(run). EVERY command that writes
+    the state takes it BEFORE it reads the state and keeps it across its
+    read, modify and write (s4e8, Shielding N5 = Pentest R11; first taken by
+    dns-up and dns-zone-add only, Pentest R5 gap 2): up, net-up, load,
+    unload, dns-up, dns-zone-add, dns-egress, dns-down and down. So no
+    writer saves a copy it read before another writer's change: an unlocked
+    net-up could restore the `declared` a TCP-ONLY dns-up had just replaced
+    with `none`, and a refill could lose a zone. Re-entrant within a process
+    (up calls net-up, down calls dns-down): the second call returns the fd
+    already held. O_CLOEXEC, so no child (a holder, an unbound instance)
+    inherits it. `timeout` (seconds): give up and return None instead of
+    waiting for ever, for a caller that must never block (sw-guard's
+    close-time bookkeeping). Returns the open lock fd."""
+    key = os.path.realpath(run)
+    if key in _STATE_LOCKS:
+        return _STATE_LOCKS[key]
+    os.makedirs(run, mode=0o755, exist_ok=True)
+    fd = os.open(state_path(run) + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    if timeout is None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    else:
+        t0 = time.monotonic()
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() - t0 >= timeout:
+                    os.close(fd)
+                    return None
+                time.sleep(0.05)
+    _STATE_LOCKS[key] = fd
+    return fd
+
+
+def unlock_state(run):
+    """Release the lock lock_state(run) took in this process, for a caller
+    that goes on to start another state writer (sw-guard's restart_holders)."""
+    fd = _STATE_LOCKS.pop(os.path.realpath(run), None)
+    if fd is not None:
+        os.close(fd)
+
+
 def save_state(run, st):
     os.makedirs(run, mode=0o755, exist_ok=True)
     tmp = state_path(run) + ".tmp"
@@ -1334,6 +1392,7 @@ def rule_prefs_in_use():
 
 
 def cmd_net_up(a):
+    _lock = lock_state(a.run)    # noqa: F841 -- held to process exit (N5 = R11)
     st = load_state(a.run)
     rows = [(p, PRINCIPALS[p]) for p in a.principal]
     rows.append(("agent", AGENT))
@@ -1551,6 +1610,7 @@ def live_digest(tables):
 
 
 def cmd_load(a):
+    _lock = lock_state(a.run)    # noqa: F841 -- held to process exit (N5 = R11)
     st = load_state(a.run)
     try:
         data = read_ruleset(a.ruleset)
@@ -1607,6 +1667,7 @@ def cmd_load(a):
 
 
 def cmd_unload(a):
+    _lock = lock_state(a.run)    # noqa: F841 -- held to process exit (N5 = R11)
     st = load_state(a.run)
     n = 0
     for t in st.get("ruleset_tables", []):
@@ -2169,6 +2230,7 @@ def _start_unbound(run, kind, conf_text, zones, egress=(), cgroup_root=None, acc
 
 
 def cmd_dns_up(a):
+    _lock = lock_state(a.run)    # noqa: F841 -- held to process exit (R5 gap 2)
     st = load_state(a.run)
     links = st.get("links", {})
     upstreams = [_ip(u) for u in a.upstream]
@@ -2180,6 +2242,16 @@ def cmd_dns_up(a):
         if not ZONE_RE.match(name) or not addrs:
             die("dns_bad_zone_spec")
         zones[name.rstrip(".") + "."] = [_ip(x) for x in addrs.split(",")]
+    # s4e8 W1 fix (Pentest W1-3): the generator passes `--exec-comp-zones
+    # none` in TCP-ONLY (exec has no competition-side route, so it forwards
+    # no competition zone, operator ruling D4-B). Recorded in the state, where
+    # dns-zone-add reads it and refuses; a dns-up that names both is refused
+    # here, before anything is started.
+    # s4e8 W1 second fix (Pentest R5 gap 1): none is also the DEFAULT, so a
+    # dns-up run by hand without the flag cannot forward a competition zone;
+    # the generator passes `declared` in L3 and DIRECT.
+    if a.exec_comp_zones == "none" and zones:
+        die("dns_zone_with_exec_comp_zones_none")
     agent_refuse = []
     for z in a.agent_refuse:
         if not ZONE_RE.match(z):
@@ -2200,7 +2272,8 @@ def cmd_dns_up(a):
     except NsError as e:
         die(str(e))
     st["dns"] = {"upstreams": upstreams, "zones": zones, "qtype_allowlist": allowlist, "accounts": acct,
-                 "agent_refuse": agent_refuse, "internet_interface": inet_if}
+                 "agent_refuse": agent_refuse, "internet_interface": inet_if,
+                 "exec_comp_zones": a.exec_comp_zones}
     pids = st.setdefault("dns_pids", {})
     try:
         if allowlist:
@@ -2245,7 +2318,17 @@ def cmd_dns_up(a):
 
 def cmd_dns_zone_add(a):
     """FI-6: add a zone and reload the exec instance only; no apply, no conntrack."""
+    _lock = lock_state(a.run)    # noqa: F841 -- held to process exit (R5 gap 2)
     st = load_state(a.run)
+    # s4e8 W1 fix (Pentest W1-3): refused, before any write, when dns-up was
+    # told exec forwards no competition zone (TCP-ONLY): a zone added here
+    # would refill exec's competition-resolver set the mode keeps empty.
+    # s4e8 W1 second fix (Pentest R5): fail closed, so a state that records
+    # no `declared` (one written before s4e8, or none at all) is refused too;
+    # re-apply is the upgrade path.
+    ecz = (st.get("dns") or {}).get("exec_comp_zones")
+    if ecz != "declared":
+        die("dns_zone_add_refused_exec_comp_zones_%s" % ("none" if ecz == "none" else "unrecorded"))
     if not ZONE_RE.match(a.zone):
         die("dns_bad_zone")
     zones = st.get("dns", {}).get("zones", {})
@@ -2388,6 +2471,7 @@ def _dns_stop_all(st, knobs):
 
 
 def cmd_dns_egress(a):
+    _lock = lock_state(a.run)    # noqa: F841 -- held to process exit (N5 = R11)
     st = load_state(a.run)
     if not st.get("dns"):
         # no DNS instances recorded: nothing to fence or refill (sw-guard's
@@ -2402,6 +2486,7 @@ def cmd_dns_egress(a):
 
 
 def cmd_dns_down(a):
+    _lock = lock_state(a.run)    # noqa: F841 -- held to process exit (N5 = R11)
     st = load_state(a.run)
     n = _dns_stop_all(st, set(getattr(a, "test_build", []) or []))
     if n == 0:
@@ -2435,6 +2520,7 @@ def cmd_up(a):
         s0, c0 = (int(x) for x in a.subuid.split(":"))
         check_subid_disjoint(a.uid, a.gid, (s0, c0), a.reserved_uid or [])
     os.makedirs(a.run, mode=0o755, exist_ok=True)
+    _lock = lock_state(a.run)    # noqa: F841 -- held to process exit (N5 = R11)
     st = load_state(a.run)
     st.setdefault("pids", {})
     # SN1: host-side workspace nosuid,nodev (self bind), so even an unscoped
@@ -2523,6 +2609,7 @@ def cmd_down(a):
             "deleting the shared link names could tear down a live stack; remedy: name the run "
             "directory `up` was given (it holds state.json), or, if its state file was lost, "
             "re-run with --force to delete the contract link names")
+    _lock = lock_state(a.run)    # noqa: F841 -- held to process exit (N5 = R11)
     st = load_state(a.run)
     dns_left = cmd_dns_down(a)
     st = load_state(a.run)
@@ -2610,6 +2697,9 @@ def cmd_contract(a):
                               "every packet with that ct mark `meta mark set ct mark`; inbound DNAT to exec sets both",
         "sysctl_changed": ["net.ipv4.ip_forward=1", "net.ipv4.conf.all.src_valid_mark=1 (both restored at down)"],
         "default_conntrack_sets": {"allow": "allow4", "deny": "deny4"},
+        "front": dict(FRONT, listen=link_addrs(PRINCIPALS["swexec"]["link"])[0],
+                      note=("TCP-ONLY SOCKS front (s4e8 W1): a host-netns account, not a principal; listens on "
+                            "exec's host-side link address only; rendered by the generator in TCP-ONLY only")),
         "seccomp": {"refuses": "socket(AF_NETLINK, *, NETLINK_NETFILTER)", "errno": "EPERM",
                     "abis": {ARCH: [hex(x) for x, _ in SECCOMP_ABIS.get(ARCH, [])]},
                     "residual": ["i386 socketcall (pointer args)", "io_uring IORING_OP_SOCKET"]},
@@ -2679,6 +2769,10 @@ def main():
                    help="the interface the upstreams route via (generator-derived); the fence pins its "
                         "accepts to it, and dns-up refuses without it")
     s.add_argument("--zone", action="append", default=[], help="ZONE=ADDR[,ADDR]")
+    s.add_argument("--exec-comp-zones", choices=("declared", "none"), default="none",
+                   help="generator-derived: declared (L3, DIRECT) or none (TCP-ONLY, and the default: "
+                        "fail closed). With none, exec forwards no competition zone; a --zone here and "
+                        "any later dns-zone-add are refused")
     s.add_argument("--agent-refuse", action="append", default=[],
                    help="zone the agent instance answers REFUSED locally (generator-derived)")
     s.add_argument("--cgroup", help="cgroup dir to hold one child cgroup per instance")

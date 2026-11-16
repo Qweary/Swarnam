@@ -295,6 +295,7 @@ table inet sw_guard {
   set comp4 { type ipv4_addr; flags interval; elements = { 192.0.2.0/24, 198.51.100.0/24 } }
   set allow4 { type ipv4_addr; flags interval; elements = { 192.0.2.10/32, 192.0.2.11/32 } }
   set infra4_swexec { type ipv4_addr . inet_proto . inet_service; elements = { 192.0.2.30 . tcp . 22 } }
+  set front4 { type ipv4_addr . inet_service; elements = { 169.254.73.1 . 1080 } }
 }
 table inet swarnam_dns {
   set exec_comp_dns4 { type ipv4_addr; elements = { 192.0.2.53, 198.51.100.53 } }
@@ -307,7 +308,8 @@ NFT
 }
 # the generator's shape above: sw_p_swexec (competition allow, infra) holds
 # allow4 and infra4; sw_p_swarnam (the agent, competition none) holds neither;
-# sw_guard holds allow4 and infra4_swexec; inet swarnam_dns holds exec's
+# sw_guard holds allow4, infra4_swexec and (s4e8 W1, REACH_SETS kind front)
+# front4, filled here as TCP-ONLY fills it; inet swarnam_dns holds exec's
 # DNS competition-resolver set exec_comp_dns4 (s4e4 FBA-10, as sw-ns loads
 # it). Anything else is a FL-1 mismatch.
 # a request whose shell daemonizes a setsid grandchild that keeps a heartbeat.
@@ -346,6 +348,7 @@ arm close.fixture_grandchildren_alive "1 1 1" "$(alive_hb "$T/hbA") $(alive_hb "
 arm close.inputs_absent "0 0 0" "$(ls "$PX/etc/swarnam/site.yaml" 2>/dev/null | wc -l) $(ls "$PX/run/swarnam/gen" 2>/dev/null | wc -l) $(ls "$PX/run/swarnam/gen/profile.yaml" 2>/dev/null | wc -l)"
 # FBA-10: the reading the close must change (exec's DNS set filled before it)
 arm close.dns_fixture_filled 2 "$(nelem inet swarnam_dns exec_comp_dns4)"
+arm close.front4_fixture_filled 1 "$(nelem inet sw_guard front4)"
 out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer); rc=$?
 echo "  $out"
 arm close.rc_zero_without_inputs 0 "$rc"
@@ -364,6 +367,9 @@ arm close.precise_exec_link_kept_up "1 precise 0 0/0 1" "$(linkup sw-ex0) $(tok 
 # competition-resolver set, the only other path exec has to comp4 (its
 # unbound runs in the host netns): 2 -> 0, close still precise, sw-ex0 up
 arm close.dns_comp_flushed_precise "0 1 1 0 precise 1" "$(nelem inet swarnam_dns exec_comp_dns4) $(tok "$out" dns_sets) $(tok "$out" dns_flushed) $(tok "$out" dns_left) $(tok "$out" close) $(linkup sw-ex0)"
+# s4e8 W1 (Shielding A2 gate B6): step 1e flushes every other REACH_SETS
+# kind, today front4 (exec to the TCP-ONLY front): 1 -> 0, close precise
+arm close.front4_flushed_precise "0 1 1 0 precise 1" "$(nelem inet sw_guard front4) $(tok "$out" front_sets) $(tok "$out" front_flushed) $(tok "$out" front_left) $(tok "$out" close) $(linkup sw-ex0)"
 arm close.agent_link_untouched 1 "$(linkup sw-ag0)"
 arm close.token_closed_with_rc "CLOSED 0 timer False" "$(python3 -c 'import json,sys;t=json.load(open(sys.argv[1]));print(t["state"],t["close"]["rc"],t["close"]["by"],t["close"]["coarse"])' "$PX/run/swarnam/window.json")"
 # D1-A: a confirmed close HOLDS exec's link up, so one after a coarse close
@@ -400,6 +406,39 @@ setup_net; nft delete set inet swarnam_dns exec_comp_dns4
 out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer); rc=$?
 echo "  $out"
 arm close_dns_missing.doubt_downs_exec "1 1 0 coarse 0" "$(( $(tok "$out" rc) & 1 )) $(tok "$out" sets_mismatch) $(tok "$out" dns_sets) $(tok "$out" close) $(linkup sw-ex0)"
+# s4e8 W1, T13: front4 missing (the code expects it in every mode). Changed
+# from the precise arm: sets_mismatch 0 -> 1, precise -> coarse, sw-ex0 1 -> 0
+setup_net; nft delete set inet sw_guard front4
+out=$(python3 -I "$G/sw-guard" window-close "${GO[@]}" --by timer); rc=$?
+echo "  $out"
+arm close_front_missing.doubt_downs_exec "1 1 0 coarse 0" "$(( $(tok "$out" rc) & 1 )) $(tok "$out" sets_mismatch) $(tok "$out" front_sets) $(tok "$out" close) $(linkup sw-ex0)"
+# its go-red: a build whose expected sets omit the other reach kinds is blind
+# to the missing front4 (reads precise, exec kept up)
+setup_net; nft delete set inet sw_guard front4
+python3 - "$G/sw-guard" "$G/sw-guard.noexpfront" <<'PY3'
+import sys
+s = open(sys.argv[1]).read()
+a = '    return allow, e["infra"], e["dns"], other\n'
+assert s.count(a) == 1
+open(sys.argv[2], "w").write(s.replace(a, '    return allow, e["infra"], e["dns"], set()\n'))
+PY3
+arm close_front_missing_gored.mutation_applied 1 "$(grep -c 'return allow, e\["infra"\], e\["dns"\], set()$' "$G/sw-guard.noexpfront")"
+out=$(python3 -I "$G/sw-guard.noexpfront" window-close "${GO[@]}" --by timer); rc=$?
+arm close_front_missing_gored.blind "0 0 precise 1" "$(( $(tok "$out" rc) & 1 )) $(tok "$out" sets_mismatch) $(tok "$out" close) $(linkup sw-ex0)"
+# s4e8 W1 mutant: a build whose step 1e skips the flush. The leftover check
+# re-reads the kernel, so the close still SEES it: FAIL, rc bit 1, coarse
+setup_net
+python3 - "$G/sw-guard" "$G/sw-guard.nofrontflush" <<'PY3'
+import sys
+s = open(sys.argv[1]).read()
+a = "            if run([\"nft\", \"flush\", \"set\", fam, table, name], check=False).returncode == 0:\n                oflushed += 1\n"
+assert s.count(a) == 1
+open(sys.argv[2], "w").write(s.replace(a, "            if False:\n                oflushed += 1\n"))
+PY3
+arm close_nofrontflush.mutation_applied 1 "$(grep -c '^            if False:$' "$G/sw-guard.nofrontflush")"
+out=$(python3 -I "$G/sw-guard.nofrontflush" window-close "${GO[@]}" --by timer); rc=$?
+echo "  $out"
+arm close_nofrontflush.leftover_seen "1 FAIL 1 1 coarse 0" "$(nelem inet sw_guard front4) $(tok "$out" verdict) $(tok "$out" front_left) $(( $(tok "$out" rc) & 1 )) $(tok "$out" close) $(linkup sw-ex0)"
 # FBA-10 mutant: a build whose close skips the DNS flush. The leftover check
 # re-reads the kernel, so the close still SEES it: FAIL, rc bit 1, coarse
 # (sw-ex0 downed). Changed from the precise arm: 0 -> 2 left, precise -> coarse
@@ -873,12 +912,19 @@ RS_FULL = ("table netdev sw_p_swexec\ndelete table netdev sw_p_swexec\ntable ine
            "table inet sw_guard {\n    set allow4 {\n        type ipv4_addr\n        flags interval\n"
            "        elements = { 192.0.2.10/32 }\n    }\n"
            "    set infra4_swexec {\n        type ipv4_addr . inet_proto . inet_service\n"
-           "        elements = { 192.0.2.30 . tcp . 22 }\n    }\n}\n")
+           "        elements = { 192.0.2.30 . tcp . 22 }\n    }\n"
+           "    set front4 {\n        type ipv4_addr . inet_service\n"
+           "        elements = { 169.254.73.1 . 1080 }\n    }\n}\n")
 rsf = os.path.join(c.P.gen, "ruleset-full.nft")
 open(rsf, "w").write(RS_FULL)
 arm("fba6.flush_set_derived_from_transaction", "[('netdev', 'sw_p_swexec'), ('inet', 'sw_guard')]", M.allow4_tables_in(RS_FULL))
 arm("fba6.infra_flush_derived_from_transaction", "[('netdev', 'sw_p_swexec', 'infra4'), ('inet', 'sw_guard', 'infra4_swexec')]",
     M.infra4_sets_in(RS_FULL))
+# s4e8 W1 (Shielding A2 gate B6): the expired-load flush is every reach set
+# the transaction declares, from REACH_SETS (front4 included)
+arm("fba6.reach_flush_derived_from_transaction", "[('netdev', 'sw_p_swexec', 'allow4'), ('netdev', 'sw_p_swexec', 'infra4'), "
+    "('inet', 'sw_guard', 'allow4'), ('inet', 'sw_guard', 'infra4_swexec'), ('inet', 'sw_guard', 'front4')]",
+    M.H.gen_module().reach_sets_in(RS_FULL))
 def watched(fn):
     stop, seen = threading.Event(), []
     def poll():
@@ -886,7 +932,7 @@ def watched(fn):
             r = subprocess.run(["nft", "-j", "list", "ruleset"], capture_output=True, text=True)
             try:
                 seen.append(sum(len(x["set"].get("elem", []) or []) for x in json.loads(r.stdout)["nftables"]
-                                if "set" in x and (x["set"]["name"] == "allow4" or x["set"]["name"].startswith("infra4"))
+                                if "set" in x and (x["set"]["name"] in ("allow4", "front4") or x["set"]["name"].startswith("infra4"))
                                 and x["set"]["table"].startswith("sw_")))
             except (ValueError, KeyError):
                 pass
@@ -910,6 +956,21 @@ arm("fba6.expired_apply_never_fills_allow4", "0 1 CLOSED False 1", "%d %d %s %s 
 subprocess.run(["ip", "link", "set", "sw-ex0", "up"], check=True)
 mx2, n2 = watched(lambda: (fake_ns("load", "--ruleset", rsf), M.window_apply(c, past)))
 arm("fba6.instrument_sees_load_then_close", "1 0", "%d %d" % (int(mx2 > 0), M.allow4_left()))
+# s4e8 W1 go-red: the pre-REACH_SETS tail (allow4 and infra sets only). It
+# must LAND, and then the expired load leaves front4 filled until the close
+src = open(os.path.join(G, "sw-guard")).read()
+old = ('        tail = "".join("flush set %s %s %s\\n" % t for t in H.gen_module().reach_sets_in(txt))\n')
+new = ('        tail = "".join("flush set %s %s allow4\\n" % t for t in allow4_tables_in(txt))\n'
+       '        tail += "".join("flush set %s %s %s\\n" % t for t in infra4_sets_in(txt))\n')
+mt = src.replace(old, new)
+open(os.path.join(G, "sw-guard.oldtail"), "w").write(mt)
+ldo = importlib.machinery.SourceFileLoader("swguard_oldtail", os.path.join(G, "sw-guard.oldtail"))
+M3 = importlib.util.module_from_spec(importlib.util.spec_from_loader("swguard_oldtail", ldo)); ldo.exec_module(M3)
+M.window_close(c, "operator")
+subprocess.run(["ip", "link", "set", "sw-ex0", "up"], check=True)
+mx3, n3 = watched(lambda: M3.load_and_window(c, past, rsf))
+arm("fba6.gored_tail_without_reach_sets_fills_front4", "yes 1 0", "%s %d %d" % (
+    "yes" if src.count(old) == 1 and mt != src else "no", mx3, M.reach_other_left("front")))
 PY
 
 echo "== F D1-A at verify: a real close's window facts, graded by sw-verify's own grade()"
@@ -1950,7 +2011,7 @@ for p in $(cat "$CG/other/cgroup.procs"); do kill -9 "$p" 2>/dev/null; done
 # Geiger F1: the arm total is PINNED. A block that dies part-way, a shell
 # arm skipped, or an arm deleted shrinks ARMS, and that alone is a FAIL; an
 # arm added without raising the pin is a FAIL too (the pin is a decision).
-PINNED_ARMS=369
+PINNED_ARMS=378
 V=PASS; { [ $BAD -eq 0 ] && [ "$ARMS" -eq "$PINNED_ARMS" ]; } || V=FAIL
 echo "WINDOW-SMOKE verdict=$V arms=$ARMS pinned=$PINNED_ARMS mismatches=$BAD"
 [ "$ARMS" -ne "$PINNED_ARMS" ] && [ $BAD -eq 0 ] && BAD=1

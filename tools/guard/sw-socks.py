@@ -5,17 +5,20 @@ section 2 "Front (sw-socks), per connection", as amended by the Penetration
 Tester's and Shielding's gates).
 
 STANDALONE in this build: no unit, no `sw-guard apply` branch, no generator,
-verify or watchdog wiring. The TCP-ONLY refusal in sw-guard, sw-guard-gen.py
-and sw-preflight stands (it is the safe state) until the never-cut set lands.
+verify or watchdog wiring (installed by sw-manifest's install set, run by
+nothing: Geiger N-6, resolved by the wiring). The TCP-ONLY refusal in
+sw-guard, sw-guard-gen.py and sw-preflight stands (it is the safe state)
+until the never-cut set lands.
 
 What it is. A SOCKS5 server that exec's tools reach (proxychains, curl
 --socks5h, msf Proxies). It never resolves a name and never opens an INET
-connection of its own: every admitted request becomes ONE frame (SWT1) on a
+connection of its own: every admitted request becomes ONE frame (SWT2) on a
 fresh connection to the jumpbox helper, reached through the operator's ssh
-Unix-socket local forward at the code-constant path FWD_SOCK. The helper
+Unix-socket local forward at the code-constant path FWD_SOCK, authenticated
+under the session key sw-tunnel shares with that helper (H10). The helper
 resolves, applies its own admission check to every candidate BEFORE any
 connect (HELPER OBLIGATIONS H1, below), connects and only then replies
-(SWR1); the front maps that
+(SWR2); the front maps that
 reply to a SOCKS5 code and, on success, relays bytes.
 
 SOCKS5 CONNECT only (RFC 1928, method 0x00 "no auth"). No SOCKS4/4a (cut,
@@ -24,9 +27,14 @@ SOCKS5 nor run under proxychains). No transparent-redirect path and no
 SO_ORIGINAL_DST handling (Pentest B1: an A2b opt-in at most).
 
 Per connection, in this order (plan section 2, front; nothing is skipped):
-  1. accept; at `max_conns` live connections the listener is paused, so new
-     clients wait in the kernel backlog (never a false answer); each pause is
-     counted `busy`.
+  1. accept; a peer whose address is not `exec_peer` (exec's own address on
+     its veth) is closed at once, before a byte is read, and counted
+     `peer_refused` (Geiger N-1, the front's half; the kernel input drop on
+     every non-exec-veth arrival is the generator's half). It is counted,
+     never put in the ring: an outsider must not be able to evict the
+     agent's refusals. At `max_conns` live connections the listener is
+     paused, so new clients wait in the kernel backlog (never a false
+     answer); each pause is counted `busy`.
   2. strict handshake against ONE total deadline (`handshake_s`, at most
      10 s, measured from accept and never reset by a read). Only
      protocol-bounded lengths are read, exactly (greeting <= 257 B, request
@@ -51,16 +59,29 @@ Per connection, in this order (plan section 2, front; nothing is skipped):
      valid scope every request, name or address, gets 0x02 reason no_scope.
   6. the client socket is no longer read (early data stays in the kernel
      buffer, unparsed and unforwarded, until after the reply; A2.2).
-  7. connect to FWD_SOCK. SO_PEERCRED on that connection must show
-     uid == operator_uid AND pid == master_pid (Shielding Q4, Pentest F1);
-     otherwise 0x01 reason impostor and 0 frames are sent. A missing or
-     refusing socket -> 0x01 reason no_tunnel; a full helper backlog -> 0x01
-     reason helper_busy.
-  8. send ONE SWT1 frame built from the parsed values (never relayed client
-     bytes; F10), await SWR1 for at most `reply_s` (<= 10 s), map it, re-check
-     the window and layer 1 (for a name, on the address the helper reports it
-     connected to), reply, relay. Failure replies carry BND 0.0.0.0:0, never
-     a resolved address (F11).
+  7. read TUNNEL_CRED (sw-tunnel's credential for the current helper; see
+     read_cred): missing, unsafe or invalid -> 0x01 reason no_cred, nothing
+     sent. Connect to FWD_SOCK. SO_PEERCRED on that connection must show
+     uid == operator_uid AND pid == the credential's master_pid (Shielding
+     Q4, Pentest F1); otherwise 0x01 reason impostor and 0 frames are sent.
+     A missing or refusing socket -> 0x01 reason no_tunnel; a full helper
+     backlog -> 0x01 reason helper_busy.
+  8. read the helper's SWC2 challenge; its helper nonce must be the
+     credential's (FL9), else 0x01 reason helper_nonce and the request is
+     never sent. The helper nonce is PUBLIC (Pentest F-B = Shielding
+     FL-5): the helper sends SWC2 to every connection it accepts, so any
+     jumpbox account that can reach its port while it lives learns it. The
+     check therefore keeps the request (its target included) only from a
+     listener that never talked to the live helper; a listener that did,
+     and then holds the port after the helper exits, receives the request
+     frame. It still cannot forge a reply (the reply MAC). What keeps the
+     request from it is that the forward never outlives the helper
+     (sw-tunnel's teardown and its PR_SET_PDEATHSIG on the master). Send ONE SWT2 frame built from the parsed values (never
+     relayed client bytes; F10) and MACed (H10), await SWR2 for at most
+     `reply_s` (<= 10 s) from connect, verify its MAC (else 0x01 reason
+     helper_auth), map it, re-check the window and layer 1 (for a name, on
+     the address the helper reports it connected to), reply, relay. Failure
+     replies carry BND 0.0.0.0:0, never a resolved address (F11).
 
 Relays: 16 KiB per direction, reads paused while a buffer is full; half-close
 is propagated; no idle timeout (shells are legitimate).
@@ -113,23 +134,24 @@ kept whole (at most 253 characters; Pentest F2).
 Config (one JSON file, root-written, root-owned, not group/world-writable,
 key-closed; anything else and the front refuses to start):
   listen        "a.b.c.d:port" (exec's host-side link address; 0.0.0.0 refused)
+  exec_peer     "a.b.c.d": exec's own address on its veth (the only peer
+                served; Geiger N-1), from sw-ns.py's contract, written by apply
   scope         path of scope.json (format below)
   window_token  path of the window token (/run/swarnam/window.json)
   status        path of the status file this process writes
-  operator_uid  int: the uid the forward's listener must have
-  master_pid    int: the pid the forward's listener must have
+  operator_uid  int: the uid the forward's listener, and TUNNEL_CRED, must have
   max_conns     int, default 512 (clamped to what RLIMIT_NOFILE allows,
                 reported as max_conns_effective)
   poll_s        scope poll interval, default 1.0, clamped to [0.2, 5]
   handshake_s   default 10, clamped to (0, 10]: a config can shorten it only
   reply_s       default 10, clamped to (0, 10]: likewise
-STANDALONE NOTE: in production the ssh master's pid is recorded in the
-operator's sw-tunnel state file. In this build it arrives in the root-written
-config, with the operator's uid; how the wiring step carries it (apply
-compares the state file's value against the forward listener's owner, then
-writes this config, or this front reads the state file itself) is decided by
-that step. Root only ever compares values from the operator's file; the
-socket PATH is never read from any file (Shielding, read_untrusted uses).
+The ssh master's pid is NOT in this config (s4e8 W2): it is in TUNNEL_CRED,
+which sw-tunnel rewrites for every helper it starts, so a fresh master
+(after an extend or a restart) needs no new config (Shielding FL6 d). The
+operator's uid stays root-written here and is what TUNNEL_CRED's owner and
+the forward's listener are checked against. The socket and credential PATHS
+are code constants, never read from any file (Shielding, read_untrusted
+uses).
 
 scope.json (root-written, root-owned 0644; key-closed; one malformed entry
 rejects the whole file):
@@ -141,38 +163,66 @@ rejects the whole file):
 
 ══════════════════ DATA-CONNECTION FRAMES (authoritative spec) ══════════════
 This section is THE specification the jumpbox helper (sw-tcp-helper.py) is
-built against. One request frame and one reply frame per data connection;
-after an OK reply the connection is a plain byte relay in both directions.
-All integers are unsigned, big-endian (network order).
+built against. One challenge, one request frame and one reply frame per data
+connection; after an OK reply the connection is a plain byte relay in both
+directions. All integers are unsigned, big-endian (network order).
+Version 2 (s4e8 W2; Pentest L1 authenticated frames, Shielding FL9's
+per-helper nonce). Version 1 (SWT1/SWR1, no challenge, no MAC) is RETIRED:
+under H5 an SWT1 or SWR1 is an unknown magic on either side.
+K is the 32-byte session key sw-tunnel generates for each helper it starts
+and gives to the helper (KEY over its stdin) and to this front (TUNNEL_CRED).
+MAC(x) = HMAC-SHA256(K, x) truncated to 16 bytes.
 
-SWT1, front -> helper, sent once, immediately after connect:
+SWC2, helper -> front, sent by the helper immediately on accept:
   off size field
-   0   4   magic   b"SWT1"
-   4   4   seq     u32, the front's request number (echoed in SWR1)
-   8   1   atype   1 = IPv4 address, 3 = domain name
+   0   4   magic         b"SWC2"
+   4  16   helper_nonce  fixed for the helper's life (FL9); this front
+                         requires it to equal TUNNEL_CRED's helper_nonce
+  20  16   conn_nonce    fresh random bytes for THIS connection
+  Total: 36 bytes. Call these 36 bytes CHAL.
+
+SWT2, front -> helper, sent once, after CHAL:
+  off size field
+   0   4   magic   b"SWT2"
+   4   4   seq     u32, the front's request number (echoed in SWR2)
+   8  16   fnonce  fresh random bytes chosen by the front for this request
+  24   1   atype   1 = IPv4 address, 3 = domain name
                    (0xF0 reserved for the F9 no-connect PROBE; never sent by
                    this build; every other value is malformed)
-   9   1   alen    atype 1: exactly 4; atype 3: 1..253
-  10 alen  addr    atype 1: 4 address bytes; atype 3: ASCII name, LDH plus
+  25   1   alen    atype 1: exactly 4; atype 3: 1..253
+  26 alen  addr    atype 1: 4 address bytes; atype 3: ASCII name, LDH plus
                    underscore, dot-separated labels of 1..63, no trailing dot,
                    never an IPv4 literal (those are sent as atype 1)
-  10+alen 2 port   1..65535
-  Total: 16 bytes (atype 1) or 13+alen..265 bytes (atype 3). The helper reads
+  26+alen 2 port   1..65535
+  28+alen 16 mac   MAC("swarnam-l1-req\0" || CHAL || bytes 0..27+alen)
+  Total: 48 bytes (atype 1) or 45+alen..297 bytes (atype 3). The helper reads
   EXACTLY this many bytes (Pentest F3) under its frame deadline; anything
-  else is malformed and the connection is closed without a reply. Control
-  verbs never appear on a data connection.
+  else, and any frame whose mac does not verify under K over THIS
+  connection's CHAL, is malformed and the connection is closed without a
+  reply. Control verbs never appear on a data connection.
 
-SWR1, helper -> front, sent once, after the helper has resolved, checked
+SWR2, helper -> front, sent once, after the helper has resolved, checked
 every candidate under H1 and connected (or failed to):
   off size field
-   0   4   magic     b"SWR1"
+   0   4   magic     b"SWR2"
    4   4   seq       u32, equal to the request's seq
    8   1   status    see table
    9   1   reason    see table (informational; carried into the front's ring)
   10   4   resolved  IPv4 the helper CONNECTED to when status = 0 (non-zero,
                      equal to the requested address for atype 1);
                      0.0.0.0 for every other status (F11)
-  Total: 14 bytes. Bytes after the 14th are target data (relay).
+  14  16   mac       MAC("swarnam-l1-rep\0" || CHAL || fnonce || bytes 0..13)
+  Total: 30 bytes. Bytes after the 30th are target data (relay). A reply
+  whose mac does not verify is 0x01 reason helper_auth, and nothing in it is
+  used.
+What the frames buy (H10): a peer without K gets no service from the helper
+(a co-tenant on the jumpbox that reaches its loopback port), and cannot make
+this front accept a reply (a listener that takes the helper's port after it
+exits). They do NOT keep the request's target from such a listener if it
+learned the helper nonce (public, step 8) and the forward outlived the
+helper; that case is closed only by the forward not outliving the helper. A request replayed on another connection fails, since the helper's
+conn_nonce differs; a reply replayed to another request fails, since the
+front's fnonce differs.
 
 status  name          SOCKS5 reply the front sends
   0     ok            0x00 (BND = resolved:port)
@@ -183,11 +233,12 @@ status  name          SOCKS5 reply the front sends
   5     busy          0x01
   6     no_address    0x04 (name has no A record; AAAA-only included)
   other (malformed)   0x01, counted helper_proto
-Front-side outcomes with no frame or no valid reply: tunnel missing, helper
-backlog full, impostor listener, helper EOF, bad magic, seq mismatch, OK with
-a resolved address of 0.0.0.0 or != the requested address -> 0x01; no SWR1
-within reply_s -> 0x01 reason helper_timeout; OK whose resolved address
-fails the front's layer 1 -> 0x02 reason scope.
+Front-side outcomes with no frame or no valid reply: no credential, tunnel
+missing, helper backlog full, impostor listener, a challenge with another
+helper nonce, helper EOF, bad magic, seq mismatch, a MAC that does not
+verify, OK with a resolved address of 0.0.0.0 or != the requested address ->
+0x01; no SWR2 within reply_s -> 0x01 reason helper_timeout; OK whose
+resolved address fails the front's layer 1 -> 0x02 reason scope.
 
 reason  name
   0     none
@@ -198,7 +249,7 @@ reason  name
   5     malformed
   6     rate            (resolver pool or rate cap)
   7     resolve         (resolver error other than no record)
-  8     scope_changed   (reserved: relay closes, never in an SWR1)
+  8     scope_changed   (reserved: relay closes, never in an SWR2)
   other values are shown as "r<n>" in a ring entry and are COUNTED under one
   key, "<status>/r_other" (Pentest F3), so a helper cannot grow the counts.
 
@@ -208,10 +259,10 @@ status would be count-only and never seen. Therefore:
   reasons 1-4 (window, scope, no_scope, local) are legal ONLY with status 4
                  scope_denied;
   reason 6 (rate) is legal ONLY with status 5 busy;
-  reasons 5 (malformed) and 8 (scope_changed) never appear in an SWR1 (a
+  reasons 5 (malformed) and 8 (scope_changed) never appear in an SWR2 (a
                  malformed frame is closed without a reply; scope_changed is
                  a close, never a reply).
-An SWR1 that breaks any of these, including status 0 with reason 1-4, is
+An SWR2 that breaks any of these, including status 0 with reason 1-4, is
 `helper_proto`: 0x01, counted, and in the ring. Reason 0, reason 7 and the
 reasons no table names keep the rules above (r<n>, r_other) under any status
 the table allows them with.
@@ -284,17 +335,19 @@ is built to these, and its smoke arms each of them. "Must" is binding.
     resolver that could read it differently. atype 0xF0 is MALFORMED (closed,
     no reply) until the PROBE frame (F9) is specified and built; every atype
     other than 1 and 3 is malformed likewise.
- H4 Closes and deadlines (FL1 d). The helper must read the whole SWT1 within
-    a 5 s frame deadline from accept, else close without a reply. It must
+ H4 Closes and deadlines (FL1 d). The helper must read the whole SWT2 within
+    a 2 s frame deadline from accept, else close without a reply (it is also
+    the helper's pre-auth deadline, Pentest F-C). It must
     FULLY close the data connection and its target leg on window expiry, on
     a scope change whose new scope fails the connected (address, port) under
     H1, and when its own window or scope knowledge goes stale (the bound is
-    H7's 120 s). No SWR1 ever follows the first: a close is the only later
+    H7's 120 s). No SWR2 ever follows the first: a close is the only later
     signal.
- H5 Versioning (FL1 e). The magic IS the version. SWT1 and SWR1 never change
-    shape; any new field (a scope generation, a nonce, a MAC) means a new
-    magic (SWT2/SWR2), and a frame with an unknown magic is malformed on
-    either side: closed, never parsed by guesswork.
+ H5 Versioning (FL1 e). The magic IS the version. A frame never changes
+    shape under its magic; any new field means a new magic, and a frame with
+    an unknown magic is malformed on either side: closed, never parsed by
+    guesswork. Version 2 (SWC2/SWT2/SWR2) added the nonces and MACs; the
+    version-1 magics SWT1/SWR1 are retired and are unknown magics now.
  H6 New requests are refused BEFORE resolving (Shielding re-check gap 1).
     H4 closes what is open; this governs what is new. Every new request is
     answered status 4 scope_denied, BEFORE any resolution and before any
@@ -344,6 +397,16 @@ is built to these, and its smoke arms each of them. "Must" is binding.
     When a name's admitted candidates all fail, the reply carries the last
     attempted candidate's outcome; candidates left untried when the total
     budget runs out give status 3 timeout.
+ H10 Authentication (Pentest L1, Shielding FL9). The helper takes the
+    session key ONLY from its control channel (stdin, the operator's ssh),
+    never from argv, the environment or a file, and never echoes it. It sends
+    SWC2 at once on every accept, with a fresh conn_nonce per connection, and
+    acts on NOTHING in a request (no window answer, no resolution, no
+    connect, no busy reply) before the request's mac verifies over that
+    connection's CHAL; without a key, every request is malformed. Every reply
+    carries the mac above. L1 does NOT cure Geiger N-1: this front MACs any
+    request it admits, so who may ask is decided at the front (exec_peer) and
+    by the kernel, never by the key.
 
 Value-free: no addresses, hostnames or tokens.
 """
@@ -351,6 +414,7 @@ Value-free: no addresses, hostnames or tokens.
 import collections
 import errno
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -371,6 +435,11 @@ import swwindow as W  # noqa: E402
 # The forward is a CODE CONSTANT (Shielding Q4 / Pentest F1). Never read it
 # from a file another uid can write, and never from the config.
 FWD_SOCK = "/run/swarnam-tcp/fwd.sock"
+# sw-tunnel's credential for THIS helper (Pentest L1, Shielding FL9): the
+# session key, the master's pid and the helper's nonce. A code constant beside
+# FWD_SOCK, never read from the config or any other file.
+TUNNEL_CRED = os.path.join(os.path.dirname(FWD_SOCK), "tunnel.json")
+CRED_MAX = 4096
 ROOT_UID = 0                 # owner of the config, the token and scope.json
 HANDSHAKE_S_MAX = 10.0
 REPLY_S_MAX = 10.0
@@ -389,14 +458,20 @@ TICK_S = 0.1
 FLOOR = tuple(ipaddress.IPv4Network(n) for n in
               ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"))
 
-CFG_KEYS = {"listen", "scope", "window_token", "status", "operator_uid", "master_pid",
+CFG_KEYS = {"listen", "exec_peer", "scope", "window_token", "status", "operator_uid",
             "max_conns", "poll_s", "handshake_s", "reply_s"}
-CFG_REQUIRED = {"listen", "scope", "window_token", "status", "operator_uid", "master_pid"}
+CFG_REQUIRED = {"listen", "exec_peer", "scope", "window_token", "status", "operator_uid"}
+CRED_KEYS = {"v", "key", "master_pid", "helper_nonce"}
 SCOPE_KEYS = {"v", "gen_id", "allow", "deny", "infra_tcp", "ruleset_sha"}
 SCOPE_REQUIRED = {"v", "gen_id", "allow", "deny", "infra_tcp"}
 
-T_MAGIC, R_MAGIC = b"SWT1", b"SWR1"
-R_LEN = 14
+# H5: the magic IS the version. SWT1/SWR1 are retired (an SWR1 reply is
+# helper_proto); L1 + FL9 frames are SWC2 (challenge), SWT2, SWR2.
+C_MAGIC, T_MAGIC, R_MAGIC = b"SWC2", b"SWT2", b"SWR2"
+NONCE_LEN, MAC_LEN, KEY_LEN = 16, 16, 32
+C_LEN = 4 + 2 * NONCE_LEN
+R_LEN = 14 + MAC_LEN
+L_REQ, L_REP = b"swarnam-l1-req\0", b"swarnam-l1-rep\0"
 ST_OK, ST_REFUSED, ST_UNREACH, ST_TIMEOUT, ST_SCOPE, ST_BUSY, ST_NOADDR = range(7)
 STATUS_TO_SOCKS = {ST_OK: 0x00, ST_REFUSED: 0x05, ST_UNREACH: 0x04, ST_TIMEOUT: 0x06,
                    ST_SCOPE: 0x02, ST_BUSY: 0x01, ST_NOADDR: 0x04}
@@ -406,7 +481,7 @@ STATUS_NAMES = {ST_OK: "ok", ST_REFUSED: "refused", ST_UNREACH: "unreachable",
 REASONS = {0: "none", 1: "window", 2: "scope", 3: "no_scope", 4: "local", 5: "malformed",
            6: "rate", 7: "resolve", 8: "scope_changed"}
 # PAIRING (Pentest N2, module docstring): guard reasons ride on scope_denied
-# only, rate on busy only; malformed and scope_changed never in an SWR1.
+# only, rate on busy only; malformed and scope_changed never in an SWR2.
 GUARD_REASONS = frozenset((1, 2, 3, 4))
 NEVER_IN_SWR1 = frozenset((5, 8))
 
@@ -421,8 +496,9 @@ def pairing_ok(status, reason):
     return True
 
 # connection states
-GREET1, GREET2, REQ1, REQ_V4, REQ_NLEN, REQ_NAME, FWD, RELAY, DRAIN = range(9)
+GREET1, GREET2, REQ1, REQ_V4, REQ_NLEN, REQ_NAME, FWD, RELAY, DRAIN, FWD_CHAL = range(10)
 HANDSHAKE = (GREET1, GREET2, REQ1, REQ_V4, REQ_NLEN, REQ_NAME)
+WAITING = (FWD_CHAL, FWD)              # a request waiting on the helper
 LDH = set(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
 
 
@@ -524,14 +600,19 @@ def load_config(path):
         raise ConfigError("listen must be a.b.c.d:port")
     if la.is_unspecified or not 1 <= lp <= 65535:
         raise ConfigError("listen must name one address and a port 1..65535")
+    try:
+        ep = ipaddress.IPv4Address(d["exec_peer"]) if isinstance(d["exec_peer"], str) else None
+    except ValueError:
+        ep = None
+    if ep is None or ep.is_unspecified or ep.is_multicast:
+        raise ConfigError("exec_peer must be exec's one IPv4 address on its veth")
     for k in ("scope", "window_token", "status"):
         if not isinstance(d[k], str) or not os.path.isabs(d[k]):
             raise ConfigError("%s must be an absolute path" % k)
     cfg = {
-        "listen": (str(la), lp),
+        "listen": (str(la), lp), "exec_peer": str(ep),
         "scope": d["scope"], "window_token": d["window_token"], "status": d["status"],
         "operator_uid": _intval(d["operator_uid"], "operator_uid", 0, 2 ** 32 - 2),
-        "master_pid": _intval(d["master_pid"], "master_pid", 2, 2 ** 22),
         "max_conns": _intval(d.get("max_conns", MAX_CONNS_DEFAULT), "max_conns", 1, 65536),
         "poll_s": min(5.0, max(0.2, _numval(d.get("poll_s", 1.0), "poll_s"))),
     }
@@ -541,6 +622,46 @@ def load_config(path):
             raise ConfigError("%s must be > 0" % k)
         cfg[k] = min(mx, v)                    # a config may shorten, never lengthen
     return cfg
+
+
+def read_cred(operator_uid):
+    """sw-tunnel's credential for the current helper, read fresh for each
+    request (a new helper after an extend or a restart is picked up at once):
+    {"v":1, "key":"<64 hex>", "master_pid":<int>, "helper_nonce":"<32 hex>"},
+    key-closed. TUNNEL_CRED must be a regular file, no symlink at the last
+    component, owned by operator_uid, mode 0600 or 0640 (group swtcp through
+    the setgid directory), at most CRED_MAX. Raises ValueError(reason)."""
+    try:
+        fd = os.open(TUNNEL_CRED, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise ValueError("missing")
+    except OSError:
+        raise ValueError("unreadable")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != operator_uid or stat.S_IMODE(st.st_mode) not in (0o600, 0o640):
+            raise ValueError("unsafe")
+        raw = os.read(fd, CRED_MAX + 1)
+    finally:
+        os.close(fd)
+    try:
+        d = json.loads(raw.decode("ascii")) if len(raw) <= CRED_MAX else None
+    except Exception:
+        d = None
+    hexd = "0123456789abcdef"
+    if (not isinstance(d, dict) or set(d) != CRED_KEYS or d["v"] != 1 or isinstance(d["v"], bool)
+            or not isinstance(d["key"], str) or len(d["key"]) != 2 * KEY_LEN or any(c not in hexd for c in d["key"])
+            or not isinstance(d["helper_nonce"], str) or len(d["helper_nonce"]) != 2 * NONCE_LEN
+            or any(c not in hexd for c in d["helper_nonce"])
+            or not isinstance(d["master_pid"], int) or isinstance(d["master_pid"], bool)
+            or not 2 <= d["master_pid"] <= 2 ** 22):
+        raise ValueError("invalid")
+    return {"key": bytes.fromhex(d["key"]), "master_pid": d["master_pid"],
+            "helper_nonce": bytes.fromhex(d["helper_nonce"])}
+
+
+def mac16(key, *parts):
+    return hmac.new(key, b"".join(parts), hashlib.sha256).digest()[:MAC_LEN]
 
 
 # ─────────────────────────────── scope ────────────────────────────────────
@@ -615,11 +736,15 @@ def name_check(b):
     return "name", n
 
 
-def build_frame(seq, addr=None, name=None, port=0):
+def build_frame(key, chal, fnonce, seq, addr=None, name=None, port=0):
+    """SWT2 from parsed values only (F10), MACed over L_REQ, the helper's
+    challenge and the frame (L1)."""
     if addr is not None:
-        return T_MAGIC + struct.pack(">IBB", seq, 1, 4) + addr.packed + struct.pack(">H", port)
-    nb = name.encode("ascii")
-    return T_MAGIC + struct.pack(">IBB", seq, 3, len(nb)) + nb + struct.pack(">H", port)
+        body = T_MAGIC + struct.pack(">I", seq) + fnonce + bytes((1, 4)) + addr.packed + struct.pack(">H", port)
+    else:
+        nb = name.encode("ascii")
+        body = T_MAGIC + struct.pack(">I", seq) + fnonce + bytes((3, len(nb))) + nb + struct.pack(">H", port)
+    return body + mac16(key, L_REQ, chal, body)
 
 
 def socks_reply(code, addr=None, port=0):
@@ -632,7 +757,7 @@ def socks_reply(code, addr=None, port=0):
 class Conn:
     __slots__ = ("sock", "fwd", "st", "buf", "need", "deadline", "seq", "dst", "addr", "name",
                  "port", "c2f", "f2c", "cout", "fout", "rbuf", "c_eof", "f_eof", "f_shut",
-                 "c_shut", "shut_after", "drained", "closed", "masks")
+                 "c_shut", "shut_after", "drained", "closed", "masks", "cred", "chal", "fnonce")
 
     def __init__(self, sock, deadline):
         self.sock, self.fwd, self.st = sock, None, GREET1
@@ -642,6 +767,7 @@ class Conn:
                                                                 bytearray(), bytearray(), bytearray())
         self.c_eof = self.f_eof = self.f_shut = self.c_shut = self.shut_after = False
         self.drained, self.closed, self.masks = 0, False, {}
+        self.cred = self.chal = self.fnonce = None
 
 
 class Front:
@@ -660,6 +786,7 @@ class Front:
         self.win_key, self.win_ev, self.win_next, self.win_expired = None, None, 0.0, True
         self.scope, self.scope_state, self.scope_id, self.scope_next = None, "missing", None, 0.0
         self.dirty, self.status_next, self.dl_next = True, 0.0, 0.0
+        self.cred_state = "unread"
         with open(os.path.realpath(__file__), "rb") as f:
             self.build = hashlib.sha256(f.read()).hexdigest()
         self.max_conns, self.nofile_clamped = self._fd_budget(cfg["max_conns"])
@@ -731,7 +858,7 @@ class Front:
         for c in list(self.conns):
             if c.st == RELAY:
                 self.close(c, reason, ring=True)
-            elif c.st == FWD:
+            elif c.st in WAITING:
                 self.fail(c, 0x02, reason)
 
     # ── scope (layer 1) ──
@@ -772,7 +899,7 @@ class Front:
         """Pentest B2, front half: layer 1 re-applied to every open relay and
         to every request waiting on the helper; each failing one closes."""
         for c in list(self.conns):
-            if c.st not in (RELAY, FWD):
+            if c.st not in (RELAY,) + WAITING:
                 continue
             if c.addr is not None and self.admits(c.addr, c.port):
                 continue
@@ -809,6 +936,8 @@ class Front:
             cm, fm = (Wm if c.cout else R), 0
         elif c.st == FWD:
             cm, fm = 0, (Wm if c.fout else R)
+        elif c.st == FWD_CHAL:
+            cm, fm = 0, R
         elif c.st == DRAIN:
             cm, fm = (Wm if c.cout else (0 if c.c_eof else R)), 0
         else:
@@ -823,7 +952,7 @@ class Front:
             if len(self.conns) >= self.max_conns:
                 break
             try:
-                s, _peer = lsock.accept()
+                s, peer = lsock.accept()
             except (BlockingIOError, InterruptedError):
                 break
             except OSError as e:
@@ -831,6 +960,14 @@ class Front:
                     self.counts["accept_" + errno.errorcode[e.errno].lower()] += 1
                     self.pause()
                 break
+            if peer[0] != self.cfg["exec_peer"]:    # Geiger N-1: exec's peer only
+                self.counts["peer_refused"] += 1     # counted, never in the ring (an outsider cannot evict it)
+                self.dirty = True
+                try:
+                    s.close()
+                except OSError:
+                    pass
+                continue
             s.setblocking(False)
             c = Conn(s, time.monotonic() + self.cfg["handshake_s"])
             self.conns.add(c)
@@ -1030,6 +1167,13 @@ class Front:
         self.connect_fwd(c)
 
     def connect_fwd(self, c):
+        try:
+            c.cred = read_cred(self.cfg["operator_uid"])     # L1: this helper's key, read fresh
+            self.cred_state = "ok"
+        except ValueError as e:
+            self.cred_state = e.args[0] if e.args else "invalid"
+            self.dirty = True
+            return self.fail(c, 0x01, "no_cred")
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
         s.setblocking(False)
         try:
@@ -1045,22 +1189,44 @@ class Front:
                                                                 struct.calcsize("iII")))
         except OSError:
             pid = uid = -1
-        if uid != self.cfg["operator_uid"] or pid != self.cfg["master_pid"]:
+        if uid != self.cfg["operator_uid"] or pid != c.cred["master_pid"]:
             s.close()
             self.counts["impostor"] += 1
             return self.fail(c, 0x01, "impostor")
         self.seq = (self.seq + 1) & 0xFFFFFFFF
         c.seq = self.seq
         c.fwd = s
-        c.fout = bytearray(build_frame(c.seq, addr=c.addr, name=c.name, port=c.port))
-        c.st = FWD
+        c.st = FWD_CHAL                       # L1: the helper's challenge comes first
         c.deadline = time.monotonic() + self.cfg["reply_s"]
+        self.rearm(c)
+
+    def challenged(self, c):
+        """L1 + FL9: the helper's SWC2. Its magic must be SWC2 and its helper
+        nonce the one sw-tunnel recorded for the current helper; only then is
+        the request built, MACed and sent. Anything else: 0x01, and the
+        request (its target included) is never sent to THAT peer. The helper
+        nonce is public (module docstring, step 8): a peer that learned it
+        from the live helper passes this check, so this does not keep the
+        target from a listener that holds the port after the helper exits;
+        the forward not outliving the helper does."""
+        chal, rest = bytes(c.rbuf[:C_LEN]), c.rbuf[C_LEN:]
+        c.rbuf = bytearray()
+        if chal[:4] != C_MAGIC or rest:
+            self.counts["helper_proto"] += 1
+            return self.fail(c, 0x01, "helper_proto")
+        if not hmac.compare_digest(chal[4:4 + NONCE_LEN], c.cred["helper_nonce"]):
+            self.counts["helper_nonce"] += 1
+            return self.fail(c, 0x01, "helper_nonce")
+        c.chal, c.fnonce = chal, os.urandom(NONCE_LEN)
+        c.fout = bytearray(build_frame(c.cred["key"], c.chal, c.fnonce, c.seq,
+                                       addr=c.addr, name=c.name, port=c.port))
+        c.st = FWD
         self.counts["frames_sent"] += 1
         self.rearm(c)
 
     # ── helper side ──
     def on_fwd(self, c, mask):
-        if c.st == FWD:
+        if c.st in WAITING:
             return self.fwd_wait(c, mask)
         self.relay(c, mask, fwd_side=True)
 
@@ -1084,7 +1250,9 @@ class Front:
                 if not b:
                     return self.fail(c, 0x01, "helper_eof")
                 c.rbuf += b
-                if len(c.rbuf) >= R_LEN:
+                if c.st == FWD_CHAL and len(c.rbuf) >= C_LEN:
+                    return self.challenged(c)
+                if c.st == FWD and len(c.rbuf) >= R_LEN:
                     return self.reply(c)
         self.rearm(c)
 
@@ -1096,6 +1264,11 @@ class Front:
         if magic != R_MAGIC or seq != c.seq or status not in STATUS_TO_SOCKS:
             self.counts["helper_proto"] += 1
             return self.fail(c, 0x01, "helper_proto")
+        # L1: the reply's MAC binds this connection's challenge and the
+        # front's own fresh nonce; nothing in it is used before it verifies
+        if not hmac.compare_digest(r[14:R_LEN], mac16(c.cred["key"], L_REP, c.chal, c.fnonce, r[:14])):
+            self.counts["helper_auth"] += 1
+            return self.fail(c, 0x01, "helper_auth")
         if not pairing_ok(status, reason):           # Pentest N2
             self.counts["helper_proto"] += 1
             self.counts["helper_proto_pairing"] += 1
@@ -1181,7 +1354,7 @@ class Front:
             if c.st in HANDSHAKE:
                 self.counts["slow_handshake"] += 1
                 self.close(c, "handshake_deadline")
-            elif c.st == FWD:
+            elif c.st in WAITING:
                 self.fail(c, 0x01, "helper_timeout")
             elif c.st == DRAIN:
                 self.close(c, "drained")
@@ -1201,7 +1374,8 @@ class Front:
             "beat": self.beat, "t": round(wall, 3),
             "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wall)),
             "state": "stopped" if self.stop else "listening",
-            "listen": "%s:%d" % self.cfg["listen"],
+            "listen": "%s:%d" % self.cfg["listen"], "exec_peer": self.cfg["exec_peer"],
+            "cred": self.cred_state, "frames": "SWC2/SWT2/SWR2",
             "window": {"state": W.state_of(ev) if ev else "MISSING",
                        "expired": bool(ev.get("expired", True)), "armed": self.timers.label()},
             "scope": {"state": self.scope_state,

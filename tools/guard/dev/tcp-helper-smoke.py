@@ -16,9 +16,12 @@ Topology, all rootless:
      link drops SYNs to the filtered addresses; one address is `unreachable`.
      The forward stand-in also runs here: it listens on sw-socks.py's
      code-constant FWD_SOCK (a private /run) as uid 0 = operator_uid, its pid
-     is the front's master_pid (so the front's SO_PEERCRED check passes), and
-     it relays each connection to the helper's 127.0.0.1 port, as the
-     operator's ssh -L would.
+     is the master_pid in the fixture TUNNEL_CRED (so the front's
+     SO_PEERCRED check passes), and it relays each connection to the
+     helper's 127.0.0.1 port, as the operator's ssh -L would. Unlike ssh's,
+     this stand-in OUTLIVES the helper, the case Pentest N3 measured
+     (imperson). The driver gives the helper the smoke's session KEY over
+     stdin; data connections speak version 2 (DSock, frame, rrep).
   T (ip netns T, the competition): echo listeners that count accepts.
   SYN counters (AF_PACKET) on T's link and on J's lo read a connect AT THE
   TARGET: an accept count cannot see a SYN that is reset before its
@@ -42,7 +45,9 @@ Last line: TCP-HELPER-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
 
 import ast
 import collections
+import errno
 import hashlib
+import hmac
 import importlib.util
 import ipaddress
 import json
@@ -61,6 +66,9 @@ import threading
 import time
 
 SOCK = "/run/swarnam-tcp/fwd.sock"
+CRED = "/run/swarnam-tcp/tunnel.json"       # sw-socks.py's TUNNEL_CRED (code constant)
+KEY = bytes(range(0x40, 0x60))              # the smoke's session key (test value)
+L_REQ, L_REP = b"swarnam-l1-req\0", b"swarnam-l1-rep\0"
 
 
 # ───────────────────────── forward stand-in mode ──────────────────────────
@@ -177,7 +185,7 @@ def setup():
         os.makedirs(d, exist_ok=True)
         os.chown(d, uid, uid)
         os.chmod(d, mode)
-    for f in ("sw-socks.py", "swwindow.py", "swcommon.py", "sw-tcp-helper.py", "roe-lint.py"):
+    for f in ("sw-socks.py", "swwindow.py", "swcommon.py", "sw-tcp-helper.py", "roe-lint.py", "sw-tunnel"):
         shutil.copyfile(os.path.join(SRC, f), os.path.join(G, f))
         os.chmod(os.path.join(G, f), 0o644)
     for f in ("socks-client.py", "tcp-helper-smoke.py"):
@@ -229,6 +237,17 @@ def sha(p):
 
 CLEAN = os.path.join(G, "sw-tcp-helper.py")
 CLEAN_FRONT = os.path.join(G, "sw-socks.py")
+CLEAN_TUNNEL = os.path.join(G, "sw-tunnel")
+
+
+def load_tunnel(path):
+    """sw-tunnel as a module (no .py suffix): only its window_frame is used,
+    THE mapping it sends the helper (diff.t21 pins it)."""
+    from importlib.machinery import SourceFileLoader
+    name = "tun_%s" % hashlib.sha256(path.encode()).hexdigest()[:10]
+    mod = SourceFileLoader(name, path).load_module()
+    STATE["runs"].append(("tunnel", path, mod.BUILD))
+    return mod
 
 
 def in_ns(path, fn):
@@ -246,10 +265,15 @@ def in_ns(path, fn):
                     raise OSError(ctypes.get_errno(), "setns")
         finally:
             os.close(fd)
-        box["r"] = fn()
+        try:
+            box["r"] = fn()
+        except Exception as e:
+            box["e"] = e
     t = threading.Thread(target=run)
     t.start()
     t.join()
+    if "e" in box:
+        raise box["e"]
     return box["r"]
 
 
@@ -560,16 +584,19 @@ def other_pid():
 class Helper:
     """One real sw-tcp-helper in J, its stdout parsed, its stdin ours."""
 
-    def __init__(self, prog, uid=1, nofile=256, no_ctypes=False, argv=("--listen", "tcp:127.0.0.1:0")):
+    def __init__(self, prog, uid=1, nofile=256, no_ctypes=False, argv=("--listen", "tcp:127.0.0.1:0"), key=KEY,
+                 boot=None):
         """no_ctypes: run the file through an exec bootstrap (as a stdin
-        payload would be) with `import ctypes` made to fail."""
-        run = ('python3 -I -c "$1" "$0"' if no_ctypes else 'python3 -I "$0"') + "".join(" " + a for a in argv)
+        payload would be) with `import ctypes` made to fail. key: the L1
+        session key sent as the first control frame (None: none sent)."""
+        boot = NO_CTYPES_BOOT if no_ctypes else boot
+        run = ('python3 -I -c "$1" "$0"' if boot else 'python3 -I "$0"') + "".join(" " + a for a in argv)
         script = ("mount --bind {fx}/hosts /etc/hosts && mount --bind {fx}/nss /etc/nsswitch.conf && "
                   "mount --bind {fx}/resolv /etc/resolv.conf && ulimit -Sn {n} && "
                   "exec setpriv --reuid={u} --regid={u} --clear-groups {run}").format(fx=FX, n=nofile, u=uid, run=run)
         err = logfile()
         self.p = subprocess.Popen(["nsenter", "--net=" + NS_J, "unshare", "--mount", "sh", "-c", script, prog,
-                                   NO_CTYPES_BOOT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
+                                   boot or ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
         err.close()
         PROCS.append(self.p)
         self.prog, self.frames, self.cv, self.n = prog, [], threading.Condition(), 0
@@ -577,6 +604,9 @@ class Helper:
         self.hello = self.wait(lambda f: f.get("type") == "HELLO", 8.0) or {}
         if self.hello.get("build"):           # only a run that said HELLO shows what ran
             STATE["runs"].append(("helper", prog, self.hello.get("build")))
+        self.nonce = self.hello.get("helper_nonce")
+        if key is not None and self.hello:
+            self.key_ack = self.send({"type": "KEY", "k": key.hex()}, of="KEY")
         self.port = int(self.hello["listen"].rsplit(":", 1)[1]) if self.hello.get("listen") else None
         self.fwd = None
         if self.port:
@@ -658,6 +688,17 @@ class Helper:
 NO_CTYPES_BOOT = ("import sys; sys.modules['ctypes'] = None; p = sys.argv[1]; sys.argv = sys.argv[1:]; "
                   "g = {'__name__': '__main__', '__file__': p}; exec(compile(open(p).read(), p, 'exec'), g)")
 
+# as sw-tunnel's bootstrap does: PR_SET_DUMPABLE 0 first, then the file as a payload
+NONDUMP_BOOT = ("import sys, ctypes; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); p = sys.argv[1]; "
+                "sys.argv = sys.argv[1:]; "
+                "g = {'__name__': '__main__', '__file__': p}; exec(compile(open(p).read(), p, 'exec'), g)")
+# an interposed prctl that does nothing and answers 0 (what an rc file's LD_PRELOAD does, Pentest R-4)
+NOOP_PRCTL_BOOT = ("import sys, ctypes\n_C = ctypes.CDLL\nclass _L:\n"
+                   "    def __init__(s, *a, **k): s.__dict__['l'] = _C(*a, **k)\n"
+                   "    def __getattr__(s, n): return (lambda *a: 0) if n == 'prctl' else getattr(s.l, n)\n"
+                   "ctypes.CDLL = _L\nctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\np = sys.argv[1]; sys.argv = sys.argv[1:]\n"
+                   "g = {'__name__': '__main__', '__file__': p}; exec(compile(open(p).read(), p, 'exec'), g)")
+
 
 def wopen(rem=3600.0, eid="e1", state="OPEN"):
     t = time.time()
@@ -697,9 +738,24 @@ def front_scope(sc=None, gen="g1"):
     put(SCOPE_F, json.dumps(d))
 
 
-def front(prog, master_pid, **over):
-    cfg = {"listen": "%s:%d" % FRONT, "scope": SCOPE_F, "window_token": TOKEN, "status": STATUS,
-           "operator_uid": 0, "master_pid": master_pid}
+def cred(master_pid, nonce, key=KEY):
+    """sw-tunnel's credential as the front reads it (TUNNEL_CRED): owner the
+    operator (uid 0 here), group 2 (the front's), 0640."""
+    d = {"v": 1, "key": key.hex(), "master_pid": master_pid, "helper_nonce": nonce or "00" * 16}
+    tmp = CRED + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(json.dumps(d))
+    os.chown(tmp, 0, 2)
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, CRED)
+
+
+def front(prog, master_pid, nonce=None, **over):
+    """The real front; master_pid and the helper's nonce go into the
+    credential (as sw-tunnel writes it), never into the config."""
+    cred(master_pid, nonce)
+    cfg = {"listen": "%s:%d" % FRONT, "exec_peer": "127.0.0.1", "scope": SCOPE_F, "window_token": TOKEN,
+           "status": STATUS, "operator_uid": 0}
     cfg.update(over)
     try:
         os.unlink(STATUS)
@@ -747,7 +803,7 @@ def up(hp, fp=None, sc=None, win=True, with_front=True, nofile=256):
     if with_front:
         tok_open()
         front_scope(sc if sc else None)
-        f = front(fp or CLEAN_FRONT, h.fwd.pid if h.fwd else other_pid())
+        f = front(fp or CLEAN_FRONT, h.fwd.pid if h.fwd else other_pid(), h.nonce)
     return h, f
 
 
@@ -759,22 +815,98 @@ def via(host, port, name=True, timeout=12.0):
         return "noconn", "-", None
 
 
-def frame(atype, addr, port, seq=7):
+class F:
+    """A request (or raw bytes, or several pipelined) rendered on ONE data
+    connection: an SWT2's MAC covers that connection's own SWC2 challenge, so
+    it can only be computed once the challenge has arrived (DSock.sendall)."""
+
+    def __init__(self, parts):
+        self.parts = list(parts)
+
+    def __add__(self, o):
+        return F(self.parts + (o.parts if isinstance(o, F) else [o]))
+
+    def __radd__(self, o):
+        return F([o] + self.parts)
+
+    def render(self, s):
+        return b"".join(p(s) if callable(p) else p for p in self.parts)
+
+    def cut(self, n):
+        return F([lambda s, me=self: me.render(s)[:n]])
+
+
+def swt2(s, atype, alen, body, port, seq, magic=b"SWT2", key=None, fnonce=None):
+    """One SWT2 on DSock s: MAC over L_REQ, s's challenge and the frame."""
+    fn = os.urandom(16) if fnonce is None else fnonce
+    b = magic + struct.pack(">I", seq) + fn + bytes((atype, alen)) + body + struct.pack(">H", port)
+    s.fnonces.append(fn)
+    return b + hmac.new(KEY if key is None else key, L_REQ + s.challenge() + b, hashlib.sha256).digest()[:16]
+
+
+def frame(atype, addr, port, seq=7, magic=b"SWT2", key=None, alen=None, fnonce=None):
+    body = socket.inet_aton(addr) if atype == 1 and isinstance(addr, str) else (
+        addr if isinstance(addr, bytes) else addr.encode())
+    n = len(body) if alen is None else alen
+    return F([lambda s: swt2(s, atype, n, body, port, seq, magic, key, fnonce)])
+
+
+def frame_v1(atype, addr, port, seq=7):
+    """A retired version-1 SWT1 (no challenge, no MAC): an unknown magic now (H5)."""
     body = socket.inet_aton(addr) if atype == 1 else (addr if isinstance(addr, bytes) else addr.encode())
     return b"SWT1" + struct.pack(">IBB", seq, atype, len(body)) + body + struct.pack(">H", port)
 
 
+class DSock(socket.socket):
+    """A data connection to the helper (through the forward, or straight to
+    its port): the SWC2 challenge is read lazily, before the first rendered
+    request or the first reply read; replies are checked by rrep."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.chal, self.fnonces = None, []
+
+    def challenge(self):
+        if self.chal is None:
+            t = self.gettimeout()
+            self.chal = SC.recv_exact(self, 36, 6.0 if t is None else t)
+        return self.chal
+
+    def sendall(self, data, *a):
+        return super().sendall(data.render(self) if isinstance(data, F) else data, *a)
+
+
+def rrep(s, timeout, key=None):
+    """The first 14 bytes of the SWR2 on DSock s (the SWR1 layout: magic,
+    seq, status, reason, resolved) when its MAC verifies over s's challenge
+    and the first request's front nonce; b"" otherwise (none, short, or a
+    MAC that does not verify, counted in RREP_BAD)."""
+    if s.chal is None:
+        s.chal = SC.recv_exact(s, 36, timeout)
+    r = SC.recv_exact(s, 30, timeout)
+    if len(r) < 30 or not s.fnonces:
+        return b""
+    m = hmac.new(KEY if key is None else key, L_REP + s.chal + s.fnonces[0] + r[:14], hashlib.sha256).digest()[:16]
+    if not hmac.compare_digest(m, r[14:]):
+        RREP_BAD[0] += 1
+        return b""
+    return r[:14]
+
+
+RREP_BAD = [0]
+
+
 def direct(data, timeout=6.0):
-    """Raw bytes to the helper through the forward; (status, reason, resolved) or None, and the socket."""
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    """A request (F) or raw bytes to the helper through the forward; (status, reason, resolved) or None, and the socket."""
+    s = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
         s.connect(SOCK)
         s.sendall(data)
     except OSError:
         return None, s
-    r = SC.recv_exact(s, 14, timeout)
-    if len(r) < 14 or r[:4] != b"SWR1":
+    r = rrep(s, timeout)
+    if len(r) < 14 or r[:4] != b"SWR2":
         return None, s
     return (r[8], r[9], socket.inet_ntoa(r[10:14])), s
 
@@ -828,7 +960,7 @@ def gored_bites(landed, pairs):
 
 SHORT = [("\nSTALE_S = 120.0 ", "\nSTALE_S = 2.0 "), ("\nEXIT_STALE_S = 900.0 ", "\nEXIT_STALE_S = 6.0 "),
          ("\nEND_GRACE_S = 30.0 ", "\nEND_GRACE_S = 2.0 "), ("\nDATA_MAX = 768 ", "\nDATA_MAX = 8 "),
-         ("\nBUSY_MAX = 64 ", "\nBUSY_MAX = 4 "), ("\nDNS_THREADS = 8 ", "\nDNS_THREADS = 2 "),
+         ("\nBUSY_MAX = 64 ", "\nBUSY_MAX = 4 "), ("\nPREAUTH_MAX = 576 ", "\nPREAUTH_MAX = 6 "), ("\nDNS_THREADS = 8 ", "\nDNS_THREADS = 2 "),
          ("\nDNS_QUEUE_MAX = 64 ", "\nDNS_QUEUE_MAX = 2 "), ("\nDNS_RATE = 20.0 ", "\nDNS_RATE = 5.0 "),
          ("\nDNS_BURST = 40.0", "\nDNS_BURST = 10.0")]
 
@@ -938,7 +1070,7 @@ def g_names(hp, fp=None):
     n = 64
     socks = []
     for _ in range(n):
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(8.0)
         s.connect(SOCK)
         socks.append(s)
@@ -946,8 +1078,8 @@ def g_names(hp, fp=None):
         s.sendall(frame(3, "0xc6.51.100.10", 9))
     reps = collections.Counter()
     for s in socks:
-        b = SC.recv_exact(s, 14, 8.0)
-        reps["%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR1" else "none"] += 1
+        b = rrep(s, 8.0)
+        reps["%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR2" else "none"] += 1
         s.close()
     out["h3_numeric_burst"] = ("n=%d refused=%d busy_rate=%d other=%d" % (
         n, reps["1/0"], reps["5/6"], n - reps["1/0"] - reps["5/6"]), "n=64 refused=64 busy_rate=0 other=0")
@@ -1134,7 +1266,7 @@ def g_race(hp, fp=None):
             time.sleep(0.005)
         socks = []
         for i, n in enumerate(["racectl.test"] + names):
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(3.0)
             s.connect(SOCK)
             s.sendall(frame(3, n, 8080, seq=100 + i))
@@ -1142,8 +1274,8 @@ def g_race(hp, fp=None):
         while bt() < D + 0.6:
             time.sleep(0.01)
         for n, s in socks:
-            b = SC.recv_exact(s, 14, 1.5)
-            rep = "%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR1" else "none"
+            b = rrep(s, 1.5)
+            rep = "%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR2" else "none"
             (ctl_reps if n == "racectl.test" else post_reps)[rep] += 1
             s.close()
         with DNSQ.lock:
@@ -1201,7 +1333,7 @@ def same_pass(hp):
             while bt() < D - 1.0:
                 time.sleep(0.005)
             c0 = h.counts()
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(3.0)
             s.connect(SOCK)
             s.sendall(frame(3, name, 8080, seq=77))
@@ -1210,9 +1342,9 @@ def same_pass(hp):
             h.raw(PING_BURST)
             while bt() < D + 0.8:
                 time.sleep(0.01)
-            b = SC.recv_exact(s, 14, 1.5)
+            b = rrep(s, 1.5)
             s.close()
-            reps["%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR1" else "none"] += 1
+            reps["%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR2" else "none"] += 1
             time.sleep(0.2)
             c1 = h.counts()
             with DNSQ.lock:
@@ -1338,19 +1470,19 @@ def g_inflight(hp, fp=None):
         while bt() < T0:
             time.sleep(0.002)
         m = bt()
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(4.0)
         s.connect(SOCK)
         s.sendall(frame(1, SILENT, 8080, seq=11))
         while bt() < T0 + 0.12:
             time.sleep(0.002)
-        d = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)      # sets the tick phase
+        d = DSock(socket.AF_UNIX, socket.SOCK_STREAM)      # sets the tick phase
         d.connect(SOCK)
         d.close()
-        b = SC.recv_exact(s, 14, 4.0)
+        b = rrep(s, 4.0)
         t_rep = bt()
         s.close()
-        reps["%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR1" else "none"] += 1
+        reps["%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR2" else "none"] += 1
         while bt() < T0 + 1.6:                     # past the first retransmit, before the second (T0+3 s)
             time.sleep(0.01)
         pre += SNIFF_T.n(SILENT, 8080, after=m, before=D)
@@ -1468,6 +1600,32 @@ def g_clamp(hp, fp=None):
     log_line("clamp frozen_highwater wakes_in_0.5s=%d" % n)
     out["frozen_highwater"] = ("wakes_le_5=%s latched=%s" % ("yes" if n <= 5 else "no:%d" % n, o.window.latched),
                                "wakes_le_5=yes latched=None")
+    # Pentest PN6: a realtime phase-locked to read PAST the wall deadline in
+    # next_deadline (the clamp's read) and BEFORE it everywhere else
+    # (housekeeping's read). The loop order, as serve() runs it: the clamp,
+    # then housekeeping's expired(). Without the cure every pass waits 0 and
+    # nothing latches (Pentest clamp4.out: 90,871 wakes); with it the clamp's
+    # read raises the high-water and the next housekeeping latches `wall`.
+    HM3 = load_helper(hp)
+    o = clamp_obj(HM3)
+    o.window.update(wframe(3600.0), HM3.now(), time.time())
+    dl = time.time() + 1000.0
+    o.window.wall_dl = dl
+
+    class Phase:
+        def __getattr__(self, k):
+            return getattr(time, k)
+
+        def time(self):
+            return dl + 0.001 if sys._getframe(1).f_code.co_name == "next_deadline" else dl - 1.0
+    HM3.time = Phase()
+    zero = 0
+    for _ in range(200):
+        if o.tick_timeout() == 0.0:
+            zero += 1
+        if o.window.expired(HM3.now(), HM3.time.time()):
+            break
+    out["oscillating"] = ("zero_waits=%d latched=%s" % (zero, o.window.latched), "zero_waits=1 latched=wall")
     h = Helper(hp, no_ctypes=True)
     pid = h.hello.get("pid")
     h.scope()
@@ -1525,12 +1683,12 @@ def g_step8(hp, fp=None):
         while bt() < D - 0.06:
             time.sleep(0.001)
         b0 = TG.b("T", "198.51.100.10", 8080)
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(2.0)
         s.connect(SOCK)
         s.sendall(frame(1, "198.51.100.10", 8080, seq=88) + b"PIPELINED-AFTER-FRAME-" + b"x" * 42)
-        r = SC.recv_exact(s, 14, 1.5)
-        rep = "%d/%d" % (r[8], r[9]) if len(r) == 14 and r[:4] == b"SWR1" else "none"
+        r = rrep(s, 1.5)
+        rep = "%d/%d" % (r[8], r[9]) if len(r) == 14 and r[:4] == b"SWR2" else "none"
         if rep == "0/0":
             try:
                 s.sendall(b"AFTER-OK\n")
@@ -1671,23 +1829,44 @@ def g_consts(hp, fp=None):
     env_reads = len(re.findall(r"\benviron\b|\bgetenv\b|\benvironb\b", src))
     knob = ("extra_arg=%s env_reads=%d" % ("refused" if rc == 2 else "rc:%s" % rc, env_reads),
             "extra_arg=refused env_reads=0")
+    # Pentest R-4 / F-D: HELLO's nondumpable is the helper's own reading. Run from a file it is
+    # dumpable (False); after PR_SET_DUMPABLE 0, as sw-tunnel's bootstrap does, True; with a
+    # prctl that does nothing and answers 0, False (the /proc ownership reading); with no
+    # ctypes, False (dumpable, read from /proc alone).
+    nd = []
+    for kw in ({}, {"boot": NONDUMP_BOOT}, {"boot": NOOP_PRCTL_BOOT}, {"no_ctypes": True}):
+        nd.append(str(Helper(hp, **kw).hello.get("nondumpable", "absent")))
+        stop_all()
+    # Shielding FL-R3: the pre-auth pool against the front's cap, read from the two shipped files
+    def const(path, name):
+        with open(path) as fh:
+            m = re.findall(r"^%s = (\d+)\b" % name, fh.read(), re.M)
+        return int(m[0]) if len(m) == 1 else -1
+    pm, mc = const(hp, "PREAUTH_MAX"), const(fp or CLEAN_FRONT, "MAX_CONNS_DEFAULT")
+    pair = ("preauth_above_front_default=%s" % (pm > mc > 0), "preauth_above_front_default=True")
     h = Helper(hp)
     x = h.hello
-    return {"no_knob": knob, "hello": ("stale_s=%s exit_stale_s=%s end_grace_s=%s attempt_s=%s total_s=%s resolve_s=%s "
+    return {"no_knob": knob, "preauth_pair": pair,
+            "dumpable": ("file=%s set_first=%s noop_prctl=%s no_ctypes=%s" % tuple(nd),
+                         "file=False set_first=True noop_prctl=False no_ctypes=False"),
+            "hello": ("stale_s=%s exit_stale_s=%s end_grace_s=%s attempt_s=%s total_s=%s resolve_s=%s "
                       "frame_s=%s tier_b=%s" % (x.get("stale_s"), x.get("exit_stale_s"), x.get("end_grace_s"),
                                                 x.get("connect_attempt_s"), x.get("connect_total_s"),
                                                 x.get("resolve_budget_s"), x.get("frame_s"), x.get("tier_b")),
                       "stale_s=120.0 exit_stale_s=900.0 end_grace_s=30.0 attempt_s=1.5 total_s=4.5 "
-                      "resolve_s=3.0 frame_s=5.0 tier_b=timerfd:boottime+realtime")}
+                      "resolve_s=3.0 frame_s=2.0 tier_b=timerfd:boottime+realtime")}
 
 
 MALFORMED_ROWS = [
-    ("bad_magic", b"SWT2" + frame(1, "198.51.100.10", 8080)[4:]),
+    # every row but json_line and the version-1 one carries a VALID MAC, so it is the
+    # parse that refuses it, not the authentication
+    ("bad_magic", frame(1, "198.51.100.10", 8080, magic=b"SWTX")),
+    ("v1_magic", frame_v1(1, "198.51.100.10", 8080)),
     ("json_line", b'{"type":"SCOPE","v":1}\n'),
-    ("atype_f0", b"SWT1" + struct.pack(">IBB", 7, 0xF0, 4) + socket.inet_aton("198.51.100.10") + b"\x1f\x90"),
-    ("atype_4", b"SWT1" + struct.pack(">IBB", 7, 4, 16) + b"\0" * 16 + b"\x1f\x90"),
-    ("alen_5", b"SWT1" + struct.pack(">IBB", 7, 1, 5) + b"\xc6\x33\x64\x0a\x00" + b"\x1f\x90"),
-    ("alen_0", b"SWT1" + struct.pack(">IBB", 7, 3, 0) + b"\x1f\x90"),
+    ("atype_f0", frame(0xF0, socket.inet_aton("198.51.100.10"), 8080)),
+    ("atype_4", frame(4, b"\0" * 16, 8080)),
+    ("alen_5", frame(1, b"\xc6\x33\x64\x0a\x00", 8080)),
+    ("alen_0", frame(3, b"", 8080)),
     ("name_space", frame(3, b"a b.test", 8080)),
     ("name_trailing_dot", frame(3, b"target.test.", 8080)),
     ("port0", frame(1, "198.51.100.10", 0)),
@@ -1730,12 +1909,12 @@ def g_frames(hp, fp=None):
     out["rows"] = ("closed_noreply=%d/%d malformed=+%d bad=%s" % (
         closed, len(MALFORMED_ROWS), h.counts().get("malformed", 0) - m0, ",".join(bad) or "-"),
         "closed_noreply=%d/%d malformed=+%d bad=-" % ((len(MALFORMED_ROWS),) * 3))
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
     s.connect(SOCK)
-    s.sendall(frame(1, "198.51.100.10", 8080)[:6])
+    s.sendall(frame(1, "198.51.100.10", 8080).cut(6))
     t = eof_time(s, 7.0)
     s.close()
-    out["slow_frame"] = ("closed=%s" % ("none" if t is None else ("ontime" if 4.5 <= t <= 6.0 else "%.1f" % t)),
+    out["slow_frame"] = ("closed=%s" % ("none" if t is None else ("ontime" if 1.5 <= t <= 3.0 else "%.1f" % t)),
                          "closed=ontime")
     return out
 
@@ -1830,7 +2009,7 @@ def g_local(hp, fp=None):
     # local to the jumpbox (with a listener) during the first candidate's
     # 1.5 s attempt. Read at J's lo: a SYN to .78 means the stale verdict won.
     m, aj = bt(), TG.a("J", "198.51.100.78", 8080)
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(8.0)
     s.connect(SOCK)
     s.sendall(frame(3, "atsyn.test", 8080))
@@ -1838,9 +2017,9 @@ def g_local(hp, fp=None):
     sh("ip", "-n", "J", "addr", "add", "198.51.100.78/32", "dev", "lo")
     try:
         TG.listen("J", ("198.51.100.78", 8080))
-        b = SC.recv_exact(s, 14, 8.0)
+        b = rrep(s, 8.0)
         time.sleep(0.2)
-        rep = "%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR1" else "none"
+        rep = "%d/%d" % (b[8], b[9]) if len(b) == 14 and b[:4] == b"SWR2" else "none"
         out["at_syn"] = ("%s syn_local=%d accJ=%d" % (rep, SNIFF_JLO.n("198.51.100.78", 8080, after=m),
                                                      TG.a("J", "198.51.100.78", 8080) - aj),
                          "4/4 syn_local=0 accJ=0")
@@ -1933,6 +2112,285 @@ def jb_order(name):
     return r.stdout.decode().split()
 
 
+def jb_dsock(port, timeout=4.0):
+    """A data connection straight to the helper's loopback port, made in J:
+    what another jumpbox uid can do (it reads the port from /proc/net/tcp)."""
+    def mk():
+        s = DSock(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(("127.0.0.1", port))
+        return s
+    return in_ns(NS_J, mk)
+
+
+def g_auth(hp, fp=None):
+    """Pentest L1 and Shielding FL9, the helper's half (H10). Every reading
+    counts SYNs AT THE TARGET (198.51.100.10:8080 on T's link), so "nothing
+    done" means no connect was sent, not only that no reply came back.
+      cotenant: straight to the helper's port from J, a well-formed SWT2
+        MACed under a guessed key: no reply, closed, 0 SYNs (Pentest N3
+        cotenant2's shape). The same through the forward with the right key
+        connects (the control).
+      v1: a retired SWT1: no reply, 0 SYNs, magic_retired +1.
+      replay_request: an SWT2 MACed for connection A's challenge connects on
+        A; the same bytes replayed on connection B (another challenge): no
+        reply, 0 SYNs, auth_fail +1.
+      no_key: until a KEY arrives every request is malformed; after it, the
+        same request connects.
+      key_once: a second KEY is refused and the first key stays in force.
+      key_not_echoed: the key's hex appears in no stdout frame, no stderr
+        line, and not in the helper's /proc cmdline or environ.
+      reply_mac: the reply verifies under the key and not under another."""
+    out = {}
+    h, f = up(hp, fp, with_front=False)
+    tgt = ("198.51.100.10", 8080)
+
+    def syn_since(m):
+        time.sleep(0.4)
+        return SNIFF_T.n(*tgt, after=m)
+    m = bt()
+    c0 = h.counts()
+    s = jb_dsock(h.port)
+    s.sendall(frame(1, *tgt, key=bytes(32)))
+    r = rrep(s, 2.0)
+    t = eof_time(s, 2.0)
+    s.close()
+    c1 = h.counts()
+    cot = "reply=%s closed=%s syn=%d auth_fail=+%d" % ("yes" if r else "none", "yes" if t is not None else "no",
+                                                      syn_since(m), c1.get("auth_fail", 0) - c0.get("auth_fail", 0))
+    m = bt()
+    ctl = dq(frame(1, *tgt))
+    out["cotenant"] = ("%s control=%s syn=%d" % (cot, ctl, syn_since(m)),
+                       "reply=none closed=yes syn=0 auth_fail=+1 control=0/0 syn=1")
+    m = bt()
+    c0 = h.counts()
+    r, s = direct(frame_v1(1, *tgt))
+    s.close()
+    c1 = h.counts()
+    out["v1"] = ("reply=%s syn=%d magic_retired=+%d" % ("none" if r is None else "yes", syn_since(m),
+                                                       c1.get("magic_retired", 0) - c0.get("magic_retired", 0)),
+                 "reply=none syn=0 magic_retired=+1")
+    # replay: render on A, replay A's bytes on B
+    a = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
+    a.settimeout(4.0)
+    a.connect(SOCK)
+    raw = frame(1, *tgt).render(a)
+    m = bt()
+    a.sendall(raw)
+    ra = rrep(a, 4.0)
+    syn_a = syn_since(m)
+    a.close()
+    m = bt()
+    c0 = h.counts()
+    b = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
+    b.settimeout(4.0)
+    b.connect(SOCK)
+    b.challenge()
+    b.sendall(raw)
+    rb = SC.recv_exact(b, 30, 2.0)
+    b.close()
+    c1 = h.counts()
+    out["replay_request"] = ("a=%s syn_a=%d b_reply_bytes=%d syn_b=%d auth_fail=+%d" % (
+        "%d/%d" % (ra[8], ra[9]) if ra else "none", syn_a, len(rb), syn_since(m),
+        c1.get("auth_fail", 0) - c0.get("auth_fail", 0)), "a=0/0 syn_a=1 b_reply_bytes=0 syn_b=0 auth_fail=+1")
+    stop_all()
+    h = Helper(hp, key=None)
+    h.scope()
+    h.window()
+    m = bt()
+    before = dq(frame(1, *tgt))
+    syn0 = syn_since(m)
+    nk = h.counts().get("malformed_no_key", 0)
+    ack = h.send({"type": "KEY", "k": KEY.hex()}, of="KEY") or {}
+    m = bt()
+    after = dq(frame(1, *tgt))
+    out["no_key"] = ("before=%s syn=%d no_key=%d ack=%s after=%s syn=%d" % (before, syn0, nk, ack.get("ok"), after,
+                                                                          syn_since(m)),
+                     "before=none syn=0 no_key=1 ack=True after=0/0 syn=1")
+    ack2 = h.send({"type": "KEY", "k": bytes(range(32)).hex()}, of="KEY") or {}
+    first = dq(frame(1, *tgt))
+    second = dq(frame(1, *tgt, key=bytes(range(32))))
+    out["key_once"] = ("second_ack=%s:%s first_key=%s second_key=%s" % (ack2.get("ok"), ack2.get("why"), first, second),
+                       "second_ack=False:key_set first_key=0/0 second_key=none")
+    pid = h.hello.get("pid")
+    proc = b""
+    for n in ("cmdline", "environ"):
+        try:
+            with open("/proc/%d/%s" % (pid, n), "rb") as fh:
+                proc += fh.read()
+        except OSError:
+            proc += b"<unreadable>"
+    h.send({"type": "CLOSE"})
+    bye = h.bye(3.0)
+    frames_txt = json.dumps(h.frames)
+    logs = b""
+    for fn in sorted(os.listdir(LOGS)):
+        with open(os.path.join(LOGS, fn), "rb") as fh:
+            logs += fh.read()
+    kh = KEY.hex()
+    out["key_not_echoed"] = ("stdout=%d stderr=%d proc=%d bye=%s" % (
+        frames_txt.count(kh), logs.count(kh.encode()), proc.count(kh.encode()) + (proc == b"<unreadable>" * 2),
+        "yes" if bye else "no"), "stdout=0 stderr=0 proc=0 bye=yes")
+    stop_all()
+    h, f = up(hp, fp, with_front=False)
+    s = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(4.0)
+    s.connect(SOCK)
+    s.sendall(frame(1, *tgt))
+    raw = SC.recv_exact(s, 30, 4.0)
+    s.close()
+    right = hmac.new(KEY, L_REP + s.chal + s.fnonces[0] + raw[:14], hashlib.sha256).digest()[:16] == raw[14:30]
+    wrong = hmac.new(bytes(32), L_REP + s.chal + s.fnonces[0] + raw[:14], hashlib.sha256).digest()[:16] == raw[14:30]
+    out["reply_mac"] = ("len=%d right_key=%s other_key=%s" % (len(raw), right, wrong),
+                        "len=30 right_key=True other_key=False")
+    return out
+
+
+class Impostor:
+    """A listener that takes the helper's port in J after the helper exits
+    (Pentest N3 impersonate). It speaks version 2 without the key: a
+    challenge carrying the real helper's nonce (public: any co-tenant reads
+    it from a challenge), then an `ok` reply with a forged MAC, and records
+    every byte it receives after the request (the agent's early data)."""
+
+    def __init__(self, port, nonce):
+        def mk():
+            ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            ls.bind(("127.0.0.1", port))
+            ls.listen(16)
+            return ls
+        self.ls = in_ns(NS_J, mk)
+        self.nonce, self.captured, self.conns, self.reqs = bytes.fromhex(nonce or "00" * 16), 0, 0, 0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            try:
+                c, _ = self.ls.accept()
+            except OSError:
+                return
+            self.conns += 1
+            threading.Thread(target=self._one, args=(c,), daemon=True).start()
+
+    def _one(self, c):
+        try:
+            c.settimeout(3.0)
+            c.sendall(b"SWC2" + self.nonce + os.urandom(16))
+            hd = SC.recv_exact(c, 26, 3.0)
+            if len(hd) < 26:
+                return
+            rest = SC.recv_exact(c, hd[25] + 2 + 16, 3.0)
+            self.reqs += 1
+            addr = rest[:hd[25]]
+            body = b"SWR2" + hd[4:8] + b"\x00\x00" + (addr if hd[24] == 1 else socket.inet_aton("198.51.100.10"))
+            c.sendall(body + os.urandom(16))           # no key: the MAC is a guess
+            while True:
+                d = c.recv(65536)
+                if not d:
+                    break
+                self.captured += len(d)
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def close(self):
+        self.ls.close()
+
+
+PORT_FREE_S = 70.0      # the kernel's TIME_WAIT is 60 s: a port a closed connection still holds is free by then
+
+
+def j_port_rows(port):
+    """J's TCP table rows whose LOCAL port is `port`, as '<peer port>:<state>'
+    ('0A' is LISTEN, '06' TIME_WAIT)."""
+    def rd():
+        o = []
+        with open("/proc/thread-self/net/tcp") as f:
+            for l in f.read().splitlines()[1:]:
+                q = l.split()
+                if len(q) > 3 and q[1].endswith(":%04X" % port):
+                    o.append("%s:%s" % (q[2][-4:], q[3]))
+        return o
+    return in_ns(NS_J, rd)
+
+
+def take_port(port, nonce, timeout=PORT_FREE_S):
+    """An Impostor on `port` as soon as the port can be bound, waiting at
+    most `timeout` (never a fixed sleep); (impostor or None, seconds)."""
+    t0 = time.monotonic()
+    while True:
+        try:
+            return Impostor(port, nonce), time.monotonic() - t0
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE or time.monotonic() - t0 >= timeout:
+                return None, time.monotonic() - t0
+        time.sleep(0.2)
+
+
+def g_imperson(hp, fp=None):
+    """Pentest N3 impersonate, through the REAL front: the helper exits
+    (CLOSE), its forward stays up (the stand-in, as Pentest measured), and an
+    impostor takes the helper's port in J. The agent's request through the
+    front carries early data. With L1 the front refuses the forged reply
+    (0x01 helper_auth) and the impostor captures 0 bytes of it. (sw-tunnel's
+    own drop of the forward when the helper exits is the tunnel smoke's arm.)
+    port_after_bye (Pentest F-5): J's socket table is read the moment BYE
+    arrives: NOTHING listens on the helper's port then (the helper closes
+    its listener before it writes BYE). The impostor then takes the port as
+    soon as it can be bound, waiting at most PORT_FREE_S and never a fixed
+    time. What was measured to hold the port (EADDRINUSE under
+    SO_REUSEADDR) is not a listener: it is a TIME_WAIT row of a data
+    connection the helper was first to close, which the kernel keeps for
+    60 s. So the `before` request's connection is waited out at the helper
+    (PONG conns=0) before CLOSE is sent, and the bounded wait is the
+    backstop. The NOTE line says how long the port took."""
+    out = {}
+    h, f = up(hp, fp)
+    tgt = ("198.51.100.10", 8080)
+    try:
+        rep0, _b, s0 = SC.connect(FRONT, tgt[0], tgt[1], early=b"", timeout=8.0)
+        s0.close()
+    except OSError:
+        rep0 = "noconn"
+    port, nonce = h.port, h.nonce
+    end = time.monotonic() + 5.0
+    conns = h.ping().get("conns")
+    while conns != 0 and time.monotonic() < end:      # the `before` connection is gone AT THE HELPER
+        time.sleep(0.05)
+        conns = h.ping().get("conns")
+    h.send({"type": "CLOSE"})
+    bye = h.bye(3.0)
+    rows = j_port_rows(port)                          # read at BYE, before anything else
+    imp, took = take_port(port, nonce)
+    print("NOTE imperson conns_at_close=%s rows_at_bye=%s port_bound_after=%.1fs" % (
+        conns, ",".join(rows) or "none", took))
+    sys.stdout.flush()
+    out["port_after_bye"] = ("bye=%s listener_at_bye=%s port_taken=%s" % (
+        bye.get("why"), "listening" if any(r.endswith(":0A") for r in rows) else "gone",
+        "yes" if imp is not None else "no"), "bye=close listener_at_bye=gone port_taken=yes")
+    if imp is None:
+        out["impersonate"] = ("before=%s port_not_free_in_%ds" % (rep0, PORT_FREE_S), 
+                              "before=00 rep=01 reason=helper_auth impostor_reqs=1 captured=0")
+        return out
+    r0 = len(status().get("ring", []))
+    try:
+        rep, _b, s = SC.connect(FRONT, tgt[0], tgt[1], early=b"agent-secret-credential", timeout=8.0)
+        time.sleep(0.5)
+        s.close()
+    except OSError:
+        rep = "noconn"
+    time.sleep(0.3)
+    ring = wait_status(lambda x: len(x.get("ring", [])) > r0, 2.5).get("ring", [])
+    why = ring[-1].get("reason") if len(ring) > r0 else "-"
+    imp.close()
+    out["impersonate"] = ("before=%s rep=%s reason=%s impostor_reqs=%d captured=%d" % (
+        rep0, rep, why, imp.reqs, imp.captured),
+        "before=00 rep=01 reason=helper_auth impostor_reqs=1 captured=0")
+    return out
+
+
 def g_recheck(hp, fp=None):
     """Pentest gate B2: narrowing the scope closes the relay that now fails
     H1 and keeps the one that still passes."""
@@ -1953,9 +2411,11 @@ def g_recheck(hp, fp=None):
 
 
 def g_caps(hp, fp=None):
-    """Pentest F5 on a SHORT copy (DATA_MAX 8, BUSY_MAX 4, DNS 2 threads + 2
-    queued, 5/s burst 10): the data cap answers busy and then pauses, the
-    pool and the rate are bounded and counted; the fd limit is raised."""
+    """Pentest F5 on a SHORT copy (DATA_MAX 8, BUSY_MAX 4, PREAUTH_MAX 6, DNS
+    2 threads + 2 queued, 5/s burst 10): the data cap answers busy and then
+    pauses (authenticated connections only), the pre-auth pool evicts its
+    oldest and takes no data slot (Pentest F-C), the pool and the rate are
+    bounded and counted; the fd limit is raised."""
     out = {}
     h, f = up(short(hp), fp, with_front=False)
     alive = threading.Event()
@@ -1978,11 +2438,10 @@ def _caps(h, out):
         socks.append(s)
     ninth = dq(frame(1, "198.51.100.40", 9200))
     idle = []
-    for _ in range(4):
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(SOCK)
+    for _ in range(4):                    # BUSY_MAX authenticated requests answered busy, held open (DRAIN)
+        r, s = direct(frame(1, "198.51.100.40", 9200), timeout=2.0)
         idle.append(s)
-    time.sleep(0.3)
+    time.sleep(0.2)
     r, s = direct(frame(1, "198.51.100.40", 9200), timeout=1.0)
     paused = "yes" if r is None else "no"
     s.close()
@@ -1991,6 +2450,35 @@ def _caps(h, out):
         ninth, paused, "yes" if c.get("cap_busy", 0) >= 1 else "no",
         "yes" if c.get("cap_paused", 0) >= 1 else "no"), "ninth=5/0 paused=yes cap_busy=yes cap_paused=yes")
     for s in socks + idle:
+        s.close()
+    time.sleep(2.5)                                   # drains end, bucket refills (5/s, burst 10)
+    # F-C: PREAUTH_MAX idle (keyless) connections, then one more: the oldest is evicted,
+    # none of them takes a data slot or pauses the listener, and a real request is served
+    pm = h.hello.get("preauth_max") or 0
+    e0 = h.counts().get("preauth_evicted", 0)
+    # The ORDER is the helper's accept order, and the forward stand-in connects each
+    # connection to the helper on a thread of its own, so opening them back to back does
+    # not fix it (Pentest F-5: first_evicted=no). Each connection's challenge is read
+    # before the next is opened: the helper sends it AT ACCEPT, so pre[0] is the oldest the
+    # helper holds. Then exactly pre[0] is evicted, and no other.
+    pre = []
+    for _ in range(pm + 1):
+        s = DSock(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(3.0)
+        s.connect(SOCK)
+        s.challenge()
+        pre.append(s)
+    first = eof_time(pre[0], 1.0)
+    others = sum(1 for s in pre[1:] if eof_time(s, 0.05) is not None)
+    pong = h.ping() or {}
+    served = dq(frame(1, "198.51.100.40", 9200), timeout=1.5)
+    c = h.counts()
+    out["preauth"] = ("preauth_max=%s challenged=%d first_evicted=%s others_evicted=%d live=%s paused=%s served=%s "
+                      "evicted=+%d" % (
+        pm, sum(1 for s in pre if len(s.chal or b"") == 36), "yes" if first is not None else "no", others,
+        pong.get("live"), pong.get("paused"), served, c.get("preauth_evicted", 0) - e0),
+        "preauth_max=6 challenged=7 first_evicted=yes others_evicted=0 live=0 paused=False served=0/0 evicted=+2")
+    for s in pre:
         s.close()
     time.sleep(2.5)                                   # bucket refills (5/s, burst 10)
     res, ths = [], []
@@ -2066,12 +2554,12 @@ def load_helper(path):
     return mod
 
 
-def t21(HM):
+def t21(HM, TN):
     """The helper's Window against swwindow.evaluate on a case table minted
     by swwindow itself (Shielding Q2), equality boundaries included.
     Laptop side: the token is minted by W.mint, evaluated by W.evaluate
     (persist=False) with its own clock sources set, and mapped to the WINDOW
-    frame sw-tunnel sends (the helper docstring's mapping). Helper side: one
+    frame by sw-tunnel's OWN window_frame (TN), the frame it sends. Helper side: one
     Window gets that frame at receipt and is evaluated as both clocks advance
     by the same delta. Variants: lockstep (must equal swwindow at every
     instant), jb_back (the jumpbox clock set back after receipt: must still
@@ -2107,19 +2595,7 @@ def t21(HM):
         return W.evaluate(tok, run, now=t, persist=False)
 
     def frame_of(tok, ev, bn, bid):
-        if tok is None:
-            return {"type": "WINDOW", "state": "MISSING"}
-        if ev["state"] == "ABSENT":
-            return {"type": "WINDOW", "state": "ABSENT", "extend_id": tok["window_id"]}
-        if tok.get("end_wall") is None:
-            return {"type": "WINDOW", "state": "CLOSED"}
-        if tok["state"] == "CLOSED":
-            return {"type": "WINDOW", "state": "CLOSED"}
-        end = ev["end_wall"]
-        wh = end - ev["remaining_s"]
-        boot_left = (tok["end_boot_ns"] - bn) / 1e9 if bid == tok["boot_id"] else 0.0
-        return {"type": "WINDOW", "state": tok["state"], "end_wall": end, "laptop_wall_high": wh,
-                "remaining_s": min(end - wh, boot_left), "extend_id": tok["window_id"]}
+        return TN.window_frame(tok, ev, bn, bid)
 
     try:
         cases = []
@@ -2286,7 +2762,8 @@ def h1_diff(HM):
 
 def g_diff(hp, fp=None):
     HM = load_helper(hp)
-    return {"t21": (t21(HM), None), "h1": (h1_diff(HM), None), "floors": (floors(HM), None)}
+    TN = load_tunnel(STATE.get("tunnel_under_test") or CLEAN_TUNNEL)
+    return {"t21": (t21(HM, TN), None), "h1": (h1_diff(HM), None), "floors": (floors(HM), None)}
 
 
 def linear_admits(HM, sc, a, port):
@@ -2349,8 +2826,34 @@ def bisect_diff(HM):
             for p in SCOPE_PORTS:
                 rp += 1
                 mism += hs.admits(a, p) != linear_admits(HM, hs, a, p)
-    return "h1_pairs=%d random_scopes=%d random_pairs=%d max_entries=%d mismatch=%d" % (
-        h1p, len(scopes), rp, max(len(s["allow"]) + len(s["deny"]) + len(s["infra_tcp"]) for s in scopes), mism)
+    # Shielding S1: a one-address gap between ranges the merge must NOT join
+    # (allow and, under allow-all, deny), every address of the region; and
+    # non-IPv4 input, which the linear form refuses (an IPv6 address whose
+    # integer falls in an allowed range included), where a raise is a mismatch
+    gp = nv = 0
+    for sc in GAP_SCOPES:
+        hs = HM.parse_scope(dict(v=1, gen_id="gap", type="SCOPE", **sc))
+        for base, n in ((int(ipaddress.IPv4Address("10.9.0.0")), 512), (int(ipaddress.IPv4Address("10.8.0.0")), 8)):
+            for x in range(base, base + n):
+                a = ipaddress.IPv4Address(x)
+                gp += 1
+                mism += hs.admits(a, 22) != linear_admits(HM, hs, a, 22)
+        for a in NONV4_INPUTS:
+            nv += 1
+            try:
+                got = hs.admits(a, 22)
+            except Exception:
+                got = "raised"
+            mism += got != linear_admits(HM, hs, a, 22)
+    return "h1_pairs=%d random_scopes=%d random_pairs=%d max_entries=%d gap_pairs=%d nonv4=%d mismatch=%d" % (
+        h1p, len(scopes), rp, max(len(s["allow"]) + len(s["deny"]) + len(s["infra_tcp"]) for s in scopes), gp, nv,
+        mism)
+
+
+GAP_SCOPES = ({"allow": ["10.9.0.1/32", "10.9.0.3/32", "10.9.1.0/25", "10.9.1.129/32"], "deny": [], "infra_tcp": []},
+              {"allow": ["0.0.0.0/0"], "deny": ["10.8.0.1/32", "10.8.0.3/32"], "infra_tcp": []})
+NONV4_INPUTS = (ipaddress.IPv6Address("::a09:1"), ipaddress.IPv6Address("::a08:2"),
+                ipaddress.IPv6Address("::ffff:10.9.0.1"), ipaddress.IPv4Network("10.9.0.1/32"))
 
 
 COST_CANDS, COST_BOUND_MS, COST_GROWTH = 256, 20.0, 4.0
@@ -2403,14 +2906,14 @@ GROUPS = {"sb3": g_sb3, "names": g_names, "w5a": g_w5a, "tierb": g_tierb, "race"
           "step8": g_step8, "inflight": g_inflight, "clamp": g_clamp, "g1stale": g_g1stale, "g1exit": g_g1exit,
           "g1end": g_g1end, "g1eof": g_g1eof, "consts": g_consts, "frames": g_frames, "ctrl": g_ctrl,
           "local": g_local, "order": g_order, "recheck": g_recheck, "caps": g_caps, "timing": g_timing,
-          "diff": g_diff, "scope": g_scope}
+          "diff": g_diff, "scope": g_scope, "auth": g_auth, "imperson": g_imperson}
 
 # the in-process differentials' wants are computed, not fixed: mismatch=0 and helper_later=0
 DIFF_WANT = {"t21": re.compile(r"cases=\d+ checks=\d+ mismatch=0 helper_later=0 boundaries=\d+$"),
              "h1": re.compile(r"pairs=\d+ mismatch=0 parse_rows=\d+ parse_mismatch=0$"),
              "floors": re.compile(r"helper_eq_front=yes absolute_covered=([1-9]\d*)/\1$"),
              "bisect": re.compile(r"h1_pairs=[1-9]\d* random_scopes=12 random_pairs=[1-9]\d* max_entries=3000 "
-                                  r"mismatch=0$")}
+                                  r"gap_pairs=1040 nonv4=8 mismatch=0$")}
 
 # the helper's checks at the SYN (next_attempt: H1 computed, then the window LAST, then H1's
 # verdict), and admit()'s window check
@@ -2519,7 +3022,8 @@ MUTANTS = [
      [("        ds = [d for d in ds if d < INF]\n", "        ds = [d for d in ds if t < d < INF]\n", 1)]),
     # Pentest PN2: e934786's wall conversion, at the high-water
     ("wall_at_highwater", "clamp.frozen_highwater", H,
-     [("                ds.append(t + (w.wall_dl - time.time()))\n",
+     [("                wn = time.time()\n                w.wall_high(wn)          # Pentest PN6: this read raises the high-water too\n"
+       "                ds.append(t + (w.wall_dl - wn))\n",
        "                ds.append(t + (w.wall_dl - max(w.high, time.time())))\n", 1)]),
     # the spin reading's positive control (Shielding spinctl): latched deadlines kept as well
     ("clamp_keeps_latched", "clamp.spin", H,
@@ -2561,12 +3065,13 @@ MUTANTS = [
     ("resolved_leaked", "frames.f11_zero_address", H,
      [("            return self.reply_fail(c, ST_SCOPE, R_SCOPE, \"denied_scope\")\n",
        "            c.taddr = cands[0]\n            return self.reply_fail(c, ST_SCOPE, R_SCOPE, \"denied_scope\")\n", 1),
-      ("        c.cout = bytearray(swr1(c.seq, status, reason))",
-       "        c.cout = bytearray(R_MAGIC + struct.pack(\">IBB\", c.seq, status, reason)\n"
-       "                           + (c.taddr.packed if c.taddr is not None else b\"\\0\\0\\0\\0\"))", 1)]),
+      ("        c.cout = bytearray(swr2(self.key, c.chal, c.fnonce, c.seq, status, reason))",
+       "        _b = (R_MAGIC + struct.pack(\">IBB\", c.seq, status, reason)\n"
+       "              + (c.taddr.packed if c.taddr is not None else b\"\\0\\0\\0\\0\"))\n"
+       "        c.cout = bytearray(_b + mac16(self.key, L_REP, c.chal, c.fnonce, _b))", 1)]),
     ("pipelined_parsed", "frames.f3_pipelined", H,
      [("        c.st = DRAIN                          # F3: nothing after a refused frame is parsed or forwarded",
-       "        c.st, c.need, c.buf = FRAME, 10, bytearray()", 1)]),
+       "        c.st, c.need, c.buf = FRAME, 4, bytearray()", 1)]),
     ("no_frame_deadline", "frames.slow_frame", H,
      [("            if c.st == FRAME:\n                self.counts[\"frame_deadline\"] += 1\n"
        "                self.close(c, \"frame_deadline\")",
@@ -2574,7 +3079,7 @@ MUTANTS = [
     ("atype_f0_lenient", "frames.rows", H,
      [("            if not ((atype == 1 and alen == 4) or (atype == 3 and 1 <= alen <= 253)):",
        "            if not ((atype in (1, 0xF0) and alen == 4) or (atype == 3 and 1 <= alen <= 253)):", 1),
-      ("        if f[8] == 1:\n", "        if f[8] in (1, 0xF0):\n", 1)]),
+      ("        if f[T_HEAD - 2] == 1:\n", "        if f[T_HEAD - 2] in (1, 0xF0):\n", 1)]),
     ("scope_keep_on_reject", "ctrl.bad_entry", H,
      [('            self.scope, self.scope_state = None, "invalid"', '            self.scope_state = "invalid"', 1)]),
     ("corrupt_ignored", "ctrl.corrupt", H,
@@ -2607,8 +3112,22 @@ MUTANTS = [
      [("        under H1 again; each failing one closes, reason scope_changed.\"\"\"\n",
        "        under H1 again; each failing one closes, reason scope_changed.\"\"\"\n        return\n", 1)]),
     ("no_data_cap", "caps.data_cap", H,
-     [("            busy = self.n_live >= self.data_max         # Pentest F5: the data cap",
-       "            busy = False", 1)]),
+     [("        busy = self.n_live >= self.data_max         # Pentest F5: the data cap",
+       "        busy = False", 1)]),
+    # F-C: the pre-auth pool's eviction removed (the pool is unbounded; nothing is evicted)
+    # R-4 / F-D: HELLO claims non-dumpable without reading it
+    ("nondumpable_unread", "consts.dumpable", H,
+     [('"preauth_max": PREAUTH_MAX, "nondumpable": _nondumpable(),', '"preauth_max": PREAUTH_MAX, "nondumpable": True,', 1)]),
+    # R-4: the /proc ownership reading removed (prctl's answer alone, which a no-op prctl fakes)
+    ("nondumpable_prctl_only", "consts.dumpable", H,
+     [("            own = os.stat(\"/proc/self/fd\").st_uid != os.getuid()\n", "            own = None\n", 1)]),
+    # FL-R3: the pre-auth pool no larger than the front's default cap
+    ("preauth_at_front_cap", "consts.preauth_pair", H, [("\nPREAUTH_MAX = 576 ", "\nPREAUTH_MAX = 512 ", 1)]),
+    ("no_preauth_evict", "caps.preauth", H,
+     [("            if len(self.pre) >= PREAUTH_MAX:            # F-C: the oldest pre-auth connection goes\n"
+       "                self.counts[\"preauth_evicted\"] += 1\n"
+       "                self.close(next(iter(self.pre.values())), \"preauth_evicted\")\n",
+       "", 1)]),
     ("no_dns_pool_cap", "caps.dns_pool", H,
      [("            if self.inflight >= DNS_THREADS + DNS_QUEUE_MAX:\n                return \"dns_pool_full\"",
        "            if False:\n                return \"dns_pool_full\"", 1)]),
@@ -2634,18 +3153,64 @@ MUTANTS = [
     ("bisect_left_edge", "scope.bisect", H,
      [("        i = bisect.bisect_right(self.lo, x) - 1\n", "        i = bisect.bisect_left(self.lo, x) - 1\n", 1)]),
     ("linear_scan_restored", "scope.cost", H,
-     [("        if a.version != 4:\n            return False\n        x = int(a)\n"
+     [("        if not isinstance(a, ipaddress.IPv4Address):     # Shielding S2: refuse, never raise\n"
+       "            return False\n        x = int(a)\n"
        "        if any(a in n for n in FLOOR) or self.deny_r.has(x):\n            return False\n"
        "        return self.allow_r.has(x) or (a, port) in self.infra\n",
        "        if any(a in n for n in FLOOR) or any(a in n for n in self.deny):\n            return False\n"
        "        return any(a in n for n in self.allow) or (a, port) in self.infra\n", 1)]),
+    # Shielding S1: the merge joins ranges one address apart (a gap admitted)
+    ("over_merge_gap1", "scope.bisect", H,
+     [("            if hi and s <= hi[-1] + 1:\n", "            if hi and s <= hi[-1] + 2:\n", 1)]),
+    # Shielding S1/S2: the IPv4Address guard removed (an IPv6 address read by its integer)
+    ("no_version_check", "scope.bisect", H,
+     [("        if not isinstance(a, ipaddress.IPv4Address):     # Shielding S2: refuse, never raise\n"
+       "            return False\n", "", 1)]),
+    # Pentest PN6: e934786..2f0c5f8's clamp, the realtime read NOT raising the high-water
+    ("pn6_cure_removed", "clamp.oscillating", H,
+     [("                wn = time.time()\n                w.wall_high(wn)          # Pentest PN6: this read raises the high-water too\n"
+       "                ds.append(t + (w.wall_dl - wn))\n",
+       "                ds.append(t + (w.wall_dl - time.time()))\n", 1)]),
+    # Pentest L1 (H10): the request MAC no longer checked (a co-tenant without the key is served)
+    ("no_request_mac", "auth.cotenant", H,
+     [("        if not hmac.compare_digest(f[-MAC_LEN:], mac16(self.key, L_REQ, c.chal, f[:-MAC_LEN])):",
+       "        if False:", 1)]),
+    # L1: the challenge no longer fresh per connection (a request replays on another connection)
+    ("chal_constant", "auth.replay_request", H,
+     [("        self.chal = C_MAGIC + HELPER_NONCE + os.urandom(NONCE_LEN)",
+       "        self.chal = C_MAGIC + HELPER_NONCE + bytes(NONCE_LEN)", 1)]),
+    # L1: the no-key gate removed, with a built-in key (a helper that serves before its KEY arrives)
+    ("no_key_gate", "auth.no_key", H,
+     [("        if self.key is None:\n            return self.malformed(c, \"no_key\")\n", "", 1),
+      ("        self.key = None                      # L1: set once by a KEY frame; never echoed",
+       "        self.key = bytes(range(0x40, 0x60))", 1)]),
+    ("key_replaceable", "auth.key_once", H,
+     [("        if self.key is not None:\n            self.counts[\"key_rejected\"] += 1\n",
+       "        if False:\n            self.counts[\"key_rejected\"] += 1\n", 1)]),
+    ("key_echoed", "auth.key_not_echoed", H,
+     [("        self.emit({\"type\": \"ACK\", \"of\": \"KEY\", \"ok\": True})",
+       "        self.emit({\"type\": \"ACK\", \"of\": \"KEY\", \"ok\": True, \"k\": k})", 1)]),
+    # F-5, FAULT INJECTION (2 edits, labelled): the listener NOT closed before BYE, and the exit
+    # held 1.5 s after BYE so the reading is not a race with the process's own exit
+    ("listener_outlives_bye", "imperson.port_after_bye", H,
+     [("            self.lsock.close()\n", "            pass\n", 1),
+      ("            except OSError:\n                break\n\n    def hello(self):",
+       "            except OSError:\n                break\n        time.sleep(1.5)\n\n    def hello(self):", 1)]),
+    # the FRONT's reply-MAC check removed: the impostor's forged ok is accepted and it captures the agent's bytes
+    ("front_no_reply_mac", "imperson.impersonate", "front",
+     [("        if not hmac.compare_digest(r[14:R_LEN], mac16(c.cred[\"key\"], L_REP, c.chal, c.fnonce, r[:14])):",
+       "        if False:", 1)]),
+    # sw-tunnel's WINDOW mapping: boot_left taken on ANY boot (a token that outlived its boot reads open)
+    ("tunnel_boot_left_any_boot", "diff.t21", "tunnel",
+     [('    boot_left = (tok["end_boot_ns"] - bn) / 1e9 if bid == tok["boot_id"] else 0.0\n',
+       '    boot_left = (tok["end_boot_ns"] - bn) / 1e9\n', 1)]),
     ("floor_no_mcast_reserved", "diff.h1,diff.floors", H,
      [('"169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"))', '"169.254.0.0/16"))', 1)]),
 ]
 
 
 def build_mutant(name, target, edits):
-    src = CLEAN if target == H else CLEAN_FRONT
+    src = CLEAN if target == H else (CLEAN_TUNNEL if target == "tunnel" else CLEAN_FRONT)
     with open(src) as f:
         s = f.read()
     for old, new, n in edits:
@@ -2703,15 +3268,17 @@ def main():
             print("GORED %s arm=%s landed=NO reason=%s DOES-NOT-BITE" % (name, arm, why))
             continue
         STATE["runs"] = []
+        STATE["tunnel_under_test"] = p if target == "tunnel" else None
         try:
             res = GROUPS[g](p, None) if target == H else GROUPS[g](CLEAN, p)
         except Exception as e:
             res = {s: ("error:%s:%s" % (type(e).__name__, str(e)[:100]), "") for s in subs}
         finally:
             stop_all()
-        kind = "helper" if target == H else "front"
+        kind = "helper" if target == H else ("tunnel" if target == "tunnel" else "front")
         mine = [(path, b) for k, path, b in STATE["runs"] if k == kind]
-        clean_sha = sha(CLEAN if target == H else CLEAN_FRONT)
+        clean_sha = sha(CLEAN if target == H else (CLEAN_TUNNEL if target == "tunnel" else CLEAN_FRONT))
+        STATE["tunnel_under_test"] = None
         landed = (bool(mine) and all(b is not None and b == sha(path) for path, b in mine)
                   and all(path.startswith(os.path.join(M, name) + "/") for path, _b in mine)
                   and all(b != clean_sha for _p, b in mine))

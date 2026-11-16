@@ -60,8 +60,9 @@ def fate(s, timeout):
             return "closed"
 
 
-def dial(front, timeout=5.0):
-    s = socket.create_connection(hp(front) if isinstance(front, str) else front, timeout=timeout)
+def dial(front, timeout=5.0, source=None):
+    s = socket.create_connection(hp(front) if isinstance(front, str) else front, timeout=timeout,
+                                 source_address=(source, 0) if source else None)
     s.setblocking(True)
     return s
 
@@ -88,10 +89,11 @@ def read_reply(s, timeout=5.0):
     return rep, "atype%d" % h[3]
 
 
-def connect(front, host, port, name=False, early=b"", methods=b"\x00", cmd=1, timeout=5.0):
+def connect(front, host, port, name=False, early=b"", methods=b"\x00", cmd=1, timeout=5.0, source=None):
     """Greeting and request in one write (plus `early` bytes, sent before any
-    reply). Returns (rep, bnd, sock); rep 'ff' when the method was refused."""
-    s = dial(front, timeout)
+    reply). Returns (rep, bnd, sock); rep 'ff' when the method was refused.
+    `source`: the local address to connect from (a peer other than exec)."""
+    s = dial(front, timeout, source)
     s.sendall(bytes((5, len(methods))) + methods + req_bytes(host, port, name, cmd) + early)
     m = recv_exact(s, 2, timeout)
     if len(m) < 2:

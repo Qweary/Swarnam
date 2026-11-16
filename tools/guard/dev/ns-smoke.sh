@@ -44,7 +44,7 @@ OPU=1000      # plays the operator (uid 0 is the harness root)
 SUB=3000:60000
 # DNS instance args: by default what sw-guard-gen.py emits for dev/nsplan-*;
 # gen-load-smoke passes the generator's own plan.json args instead.
-read -r -a DNSARGS <<<"${SW_NS_DNS_ARGS:---internet-interface wan0 --upstream 203.0.113.1 --zone corp.example=192.0.2.53 --zone 100.51.198.in-addr.arpa=192.0.2.53 --zone 2.0.192.in-addr.arpa=192.0.2.53 --agent-refuse 100.51.198.in-addr.arpa --agent-refuse 2.0.192.in-addr.arpa --agent-refuse corp.example}"
+read -r -a DNSARGS <<<"${SW_NS_DNS_ARGS:---internet-interface wan0 --exec-comp-zones declared --upstream 203.0.113.1 --zone corp.example=192.0.2.53 --zone 100.51.198.in-addr.arpa=192.0.2.53 --zone 2.0.192.in-addr.arpa=192.0.2.53 --agent-refuse 100.51.198.in-addr.arpa --agent-refuse 2.0.192.in-addr.arpa --agent-refuse corp.example}"
 mount -t tmpfs swharness /mnt || { echo "NS-SMOKE verdict=FAIL reason=no_tmpfs"; exit 3; }
 # harness-private /run (the planted /run socket of the F1(b) arms lives
 # there). /tmp stays the real one so callers' temp paths remain visible; the
@@ -694,6 +694,224 @@ arm f2.zone_add_victims_unchanged "$VFP0" "$(vicfp)"
 arm f2.zone_add_links_replaced "0 0 0" "$(n=0; for x in unbound.conf zones.json; do [ -L "$RUN/dns/exec/$x" ] && n=$((n+1)); done; echo $n) $(stat -c %u "$RUN/dns/exec/unbound.conf") $(stat -c %u "$RUN/dns/exec/zones.json")"
 arm dns.zone_add_exec_only 1 "$(grep -c 'name: "lab.example' "$RUN/dns/exec/unbound.conf")"
 arm dns.zone_add_agent_untouched 0 "$(grep -c 'lab.example' "$RUN/dns/agent/unbound.conf")"
+# s4e8 W1 fix (Pentest W1-3): TCP-ONLY tells dns-up `--exec-comp-zones none`
+# (the generator does), and then no competition zone can be added for exec:
+# dns-up refuses one named alongside it, and dns-zone-add refuses outright.
+# Run in a scratch run dir that holds no links, so nothing here touches the
+# instances above: dns-up records its state and then fails at the links.
+TZ="$T/tcpz"
+arm w13.dns_up_refuses_zone_with_none dns_zone_with_exec_comp_zones_none "$(python3 -I "$G" dns-up --run "$TZ" --internet-interface wan0 --upstream 203.0.113.1 --exec-comp-zones none --zone x.example=192.0.2.53 --agent-dns-uid 2301 --exec-dns-uid 2302 2>/dev/null | grep -o 'reason=[a-z_]*' | cut -d= -f2)"
+python3 -I "$G" dns-up --run "$TZ" --internet-interface wan0 --upstream 203.0.113.1 --exec-comp-zones none --agent-dns-uid 2301 --exec-dns-uid 2302 >/dev/null 2>&1
+TZS() { python3 -c 'import json,sys;d=json.load(open(sys.argv[1])).get("dns",{});print(d.get("exec_comp_zones"), len(d.get("zones",{})))' "$TZ/state.json" 2>/dev/null || echo "no_state"; }
+arm w13.dns_up_records_none "none 0" "$(TZS)"
+TZF() { find "$TZ" -type f -exec sha256sum {} + 2>/dev/null | sort | sha256sum | cut -c1-16; }
+tzf0=$(TZF)
+arm w13.zone_add_refused dns_zone_add_refused_exec_comp_zones_none "$(python3 -I "$G" dns-zone-add --run "$TZ" tcp.example --resolver 192.0.2.53 2>/dev/null | grep -o 'reason=[a-z_]*' | cut -d= -f2)"
+arm w13.zone_add_refused_wrote_nothing "none 0 same" "$(TZS) $([ "$(TZF)" = "$tzf0" ] && echo same || echo changed)"
+# go-red: sw-ns with the refusal removed (LANDED) goes past it on the same
+# state (it then stops at the missing links, before any write)
+mkdir -p "$T/mutz"; cp "$G" "$T/mutz/sw-ns.py"
+landed=$(python3 - "$T/mutz/sw-ns.py" <<'PYM'
+import sys, hashlib
+p = sys.argv[1]; s = open(p).read()
+a = '    if ecz != "declared":\n        die("dns_zone_add_refused_exec_comp_zones_%s" % ("none" if ecz == "none" else "unrecorded"))\n'
+n = s.count(a); t = s.replace(a, ""); open(p, "w").write(t)
+print("yes" if n == 1 and hashlib.sha256(t.encode()).digest() != hashlib.sha256(s.encode()).digest() else "no")
+PYM
+)
+r=$(python3 -I "$T/mutz/sw-ns.py" dns-zone-add --run "$TZ" tcp.example --resolver 192.0.2.53 2>/dev/null | grep -o 'reason=[a-z_]*' | cut -d= -f2)
+arm w13.gored_zone_add_past_guard "yes not_refused" "$landed $([ "$r" = dns_zone_add_refused_exec_comp_zones_none ] && echo refused || echo not_refused)"
+# capability control: dns.zone_add_exec_only above (declared) added lab.example
+# s4e8 W1 second fix (Shielding item 4): wrote_nothing as an INSTRUMENT. The
+# TZ state above holds no links, so a guard-removed zone add stops before
+# any write and that arm could never read `changed`. Here a copy of the REAL
+# run state (the one dns.zone_add_exec_only wrote to: links, accounts,
+# upstreams), with exec_comp_zones set to none and the recorded instance
+# start times blanked (so nothing is signalled), is fed to the clean sw-ns
+# (refused, same) and to the guard-removed mutant (it writes: changed). The
+# mutant's zone add reloads the fence in this netns, so it is restored from
+# the real state at once.
+TZR="$T/tzreal"; mkdir -p "$TZR"
+python3 - "$RUN/state.json" "$TZR/state.json" <<'PYM'
+import json, sys
+st = json.load(open(sys.argv[1])); st["dns"]["exec_comp_zones"] = "none"
+for v in (st.get("dns_pids") or {}).values():
+    v["start"] = "0"
+json.dump(st, open(sys.argv[2], "w"))
+PYM
+TZRF() { find "$TZR" -type f ! -name state.json.lock -exec sha256sum {} + 2>/dev/null | sort | sha256sum | cut -c1-16; }
+tzr0=$(TZRF)
+r=$(python3 -I "$G" dns-zone-add --run "$TZR" tcp.example --resolver 192.0.2.53 2>/dev/null | grep -o 'reason=[a-z_]*' | cut -d= -f2)
+arm w13.real_state_zone_add_refused_wrote_nothing "dns_zone_add_refused_exec_comp_zones_none same" "$r $([ "$(TZRF)" = "$tzr0" ] && echo same || echo changed)"
+# the mutant needs what sw-ns finds beside itself in the real tree: the
+# qtype module it stages (the allowlist is LIVE here) and swwindow
+mkdir -p "$T/mutz/units"; cp "$HERE/../units/unbound-qtype-allow.py" "$T/mutz/units/"; cp "$HERE/../swwindow.py" "$HERE/../swcommon.py" "$T/mutz/"
+zr=$(python3 -I "$T/mutz/sw-ns.py" dns-zone-add --run "$TZR" tcp.example --resolver 192.0.2.53 2>&1 | tail -1)
+echo "   mutant zone add on the real-state copy: ${zr:0:160}"
+arm w13.gored_real_state_guard_removed_writes changed "$([ "$(TZRF)" = "$tzr0" ] && echo same || echo changed)"
+# s4e8 W1 second fix (Pentest R5 gap 1): `none` is sw-ns's DEFAULT, so a
+# dns-up run by hand without the flag cannot forward a competition zone.
+# Go-red: the W1 default (declared) goes past the refusal.
+dud() { python3 -I "$1" dns-up --run "$T/tzd" --internet-interface wan0 --upstream 203.0.113.1 --zone x.example=192.0.2.53 --agent-dns-uid 2301 --exec-dns-uid 2302 2>/dev/null | grep -o 'reason=[a-z_:]*' | cut -d= -f2; }
+arm r5.dns_up_default_none_refuses_zone dns_zone_with_exec_comp_zones_none "$(dud "$G")"
+mkdir -p "$T/mutd"; cp "$G" "$T/mutd/sw-ns.py"
+landed=$(python3 - "$T/mutd/sw-ns.py" <<'PYM'
+import sys, hashlib
+p = sys.argv[1]; s = open(p).read()
+a = 's.add_argument("--exec-comp-zones", choices=("declared", "none"), default="none",'
+n = s.count(a); t = s.replace(a, a.replace('default="none"', 'default="declared"')); open(p, "w").write(t)
+print("yes" if n == 1 and hashlib.sha256(t.encode()).digest() != hashlib.sha256(s.encode()).digest() else "no")
+PYM
+)
+r=$(dud "$T/mutd/sw-ns.py")
+arm r5.gored_default_declared_not_refused "yes not_refused" "$landed $([ "$r" = dns_zone_with_exec_comp_zones_none ] && echo refused || echo not_refused)"
+# fail closed on a state that records no exec_comp_zones (written before s4e8)
+mkdir -p "$T/tzu"; python3 -c 'import json,sys; st=json.load(open(sys.argv[1])); st["dns"].pop("exec_comp_zones", None); json.dump(st, open(sys.argv[2], "w"))' "$RUN/state.json" "$T/tzu/state.json"
+arm r5.zone_add_unrecorded_refused dns_zone_add_refused_exec_comp_zones_unrecorded "$(python3 -I "$G" dns-zone-add --run "$T/tzu" tcp.example --resolver 192.0.2.53 2>/dev/null | grep -o 'reason=[a-z_]*' | cut -d= -f2)"
+# Pentest R5 gap 2: dns-zone-add takes an exclusive flock on state.json.lock
+# (dns-up too) before it reads the state. Held by another process for 2 s,
+# the zone add waits for it; go-red: the lock call removed, it does not.
+LKH="$T/lockhold.py"
+printf '%s\n' 'import fcntl, os, sys, time' 'fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)' \
+  'fcntl.flock(fd, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(2.0)' > "$LKH"
+lkt() { # sw-ns: seconds a zone add on TZ took while the lock was held
+  rm -f "$T/lk.ready"; python3 -I "$LKH" "$TZ/state.json.lock" "$T/lk.ready" & local hp=$!
+  for _ in $(seq 1 100); do [ -e "$T/lk.ready" ] && break; sleep 0.02; done
+  local t0; t0=$(date +%s%N); python3 -I "$1" dns-zone-add --run "$TZ" tcp.example --resolver 192.0.2.53 >/dev/null 2>&1
+  local t1; t1=$(date +%s%N); wait $hp; echo $(( (t1 - t0) / 1000000 )); }
+ms=$(lkt "$G")
+arm r5.zone_add_waits_for_state_lock waited "$([ "$ms" -ge 1500 ] && echo waited || echo "no_wait:${ms}ms")"
+mkdir -p "$T/mutl"; cp "$G" "$T/mutl/sw-ns.py"
+landed=$(python3 - "$T/mutl/sw-ns.py" <<'PYM'
+import sys, hashlib
+p = sys.argv[1]; s = open(p).read()
+a = '    _lock = lock_state(a.run)    # noqa: F841 -- held to process exit (R5 gap 2)\n    st = load_state(a.run)\n    # s4e8 W1 fix (Pentest W1-3): refused'
+n = s.count(a); t = s.replace(a, '    st = load_state(a.run)\n    # s4e8 W1 fix (Pentest W1-3): refused'); open(p, "w").write(t)
+print("yes" if n == 1 and hashlib.sha256(t.encode()).digest() != hashlib.sha256(s.encode()).digest() else "no")
+PYM
+)
+ms=$(lkt "$T/mutl/sw-ns.py")
+arm r5.gored_no_lock_does_not_wait "yes no_wait" "$landed $([ "$ms" -lt 1000 ] && echo no_wait || echo "waited:${ms}ms")"
+# ---- s4e8 (Shielding N5 = Pentest R11): EVERY state writer takes the lock ----
+# dns-up and dns-zone-add alone held it. An unlocked writer (net-up, up,
+# load, unload, dns-egress, dns-down, down; sw-guard's restart_holders and
+# its close-time digest record) could save a copy of the state it read
+# BEFORE a locked writer's change: the `declared` a TCP-ONLY dns-up had just
+# replaced with `none` came back, and the zone-add guard read it.
+# (1) structure, over the source: every function that calls save_state calls
+# lock_state before its first load_state or save_state.
+LOCKAST="$T/lockast.py"
+cat > "$LOCKAST" <<'PYL'
+import ast, sys
+out = []
+for path in sys.argv[1:]:
+    bad, n = [], 0
+    for fn in ast.walk(ast.parse(open(path).read())):
+        if not isinstance(fn, ast.FunctionDef) or fn.name in ("save_state", "load_state", "lock_state"):
+            continue
+        calls = []
+        for c in ast.walk(fn):
+            if isinstance(c, ast.Call):
+                f = c.func
+                nm = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+                if nm in ("save_state", "load_state", "lock_state"):
+                    calls.append((c.lineno, c.col_offset, nm))
+        names = [c[2] for c in sorted(calls)]
+        if "save_state" not in names:
+            continue
+        n += 1
+        first = min(i for i, x in enumerate(names) if x != "lock_state")
+        if "lock_state" not in names[:first]:
+            bad.append(fn.name)
+    out.append("writers=%d unlocked=%s" % (n, ",".join(sorted(bad)) or "none"))
+print(" ".join(out))
+PYL
+arm r11.every_state_writer_locks_before_it_reads "writers=9 unlocked=none writers=2 unlocked=none" "$(python3 -I "$LOCKAST" "$G" "$HERE/../sw-guard")"
+# go-red: the lock taken out of one writer (unload), LANDED
+mkdir -p "$T/mutu"; cp "$G" "$T/mutu/sw-ns.py"
+landed=$(python3 - "$T/mutu/sw-ns.py" <<'PYM'
+import sys, hashlib
+p = sys.argv[1]; s = open(p).read()
+a = 'def cmd_unload(a):\n    _lock = lock_state(a.run)    # noqa: F841 -- held to process exit (N5 = R11)\n'
+n = s.count(a); t = s.replace(a, 'def cmd_unload(a):\n'); open(p, "w").write(t)
+print("yes" if n == 1 and hashlib.sha256(t.encode()).digest() != hashlib.sha256(s.encode()).digest() else "no")
+PYM
+)
+arm r11.gored_unlocked_writer_is_named "yes writers=9 unlocked=cmd_unload" "$landed $(python3 -I "$LOCKAST" "$T/mutu/sw-ns.py")"
+# (2) behaviour: with the lock held by another process for 2 s, unload and
+# net-up wait for it (scratch run dirs: unload has no table to delete, and
+# net-up stops at its own refusal before it creates anything)
+lkc() { # sw-ns subcommand...: ms the command took while the lock was held
+  local bin="$1" d="$T/r11-$RANDOM"; shift; mkdir -p "$d"
+  echo '{"dns": {"exec_comp_zones": "none", "zones": {}}}' > "$d/state.json"
+  rm -f "$T/lk.ready"; python3 -I "$LKH" "$d/state.json.lock" "$T/lk.ready" & local hp=$!
+  for _ in $(seq 1 100); do [ -e "$T/lk.ready" ] && break; sleep 0.02; done
+  local t0; t0=$(date +%s%N); python3 -I "$bin" "$@" --run "$d" >/dev/null 2>&1
+  local t1; t1=$(date +%s%N); wait $hp; echo $(( (t1 - t0) / 1000000 )); }
+ms=$(lkc "$G" unload)
+arm r11.unload_waits_for_state_lock waited "$([ "$ms" -ge 1500 ] && echo waited || echo "no_wait:${ms}ms")"
+ms=$(lkc "$G" net-up)
+arm r11.net_up_waits_for_state_lock waited "$([ "$ms" -ge 1500 ] && echo waited || echo "no_wait:${ms}ms")"
+ms=$(lkc "$T/mutu/sw-ns.py" unload)
+arm r11.gored_unlocked_unload_does_not_wait no_wait "$([ "$ms" -lt 1000 ] && echo no_wait || echo "waited:${ms}ms")"
+# (3) the race itself, interleaved on purpose. Writer A is sw-ns's own
+# cmd_unload, run in a harness process whose save_state is wrapped (test
+# side only, nothing sw-ns honours) to signal "A has read the state" and
+# then hold A's write until writer B is done, or 3 s. Writer B is the CLEAN
+# sw-ns through its CLI: a TCP-ONLY `dns-up --exec-comp-zones none`. The
+# state starts `declared`. With A locked, B cannot start until A has written
+# and gone, so B's `none` is the last write. Go-red (A unlocked, the mutant
+# above): B writes `none` in between and A's stale save restores `declared`.
+RACE="$T/race.py"
+cat > "$RACE" <<'PYR'
+import importlib.machinery, importlib.util, os, sys, time
+swns, run, fd = sys.argv[1], sys.argv[2], sys.argv[3]
+ld = importlib.machinery.SourceFileLoader("swns_race", swns)
+ns = importlib.util.module_from_spec(importlib.util.spec_from_loader("swns_race", ld)); ld.exec_module(ns)
+real_save = ns.save_state
+def held_save(r, st):
+    open(os.path.join(fd, "a_has_read"), "w").close()
+    t0 = time.time()
+    while not os.path.exists(os.path.join(fd, "b_done")) and time.time() - t0 < 3.0:
+        time.sleep(0.02)
+    real_save(r, st)
+ns.save_state = held_save
+class A:
+    pass
+a = A(); a.run = run
+ns.cmd_unload(a)
+PYR
+race() { # the sw-ns writer A is taken from: prints the state's final exec_comp_zones
+  local d="$T/race-$RANDOM"; mkdir -p "$d/run" "$d/f"
+  echo '{"dns": {"exec_comp_zones": "declared", "zones": {}}}' > "$d/run/state.json"
+  python3 -I "$RACE" "$1" "$d/run" "$d/f" >/dev/null 2>&1 & local rp=$!
+  for _ in $(seq 1 250); do [ -e "$d/f/a_has_read" ] && break; sleep 0.02; done
+  local seen=0; [ -e "$d/f/a_has_read" ] && seen=1
+  python3 -I "$G" dns-up --run "$d/run" --internet-interface wan0 --upstream 203.0.113.1 --exec-comp-zones none --agent-dns-uid 2301 --exec-dns-uid 2302 >/dev/null 2>&1
+  touch "$d/f/b_done"; wait $rp
+  echo "a_read=$seen final=$(python3 -c 'import json,sys;print((json.load(open(sys.argv[1])).get("dns") or {}).get("exec_comp_zones"))' "$d/run/state.json" 2>/dev/null)"; }
+arm r11.race_locked_writer_keeps_none "a_read=1 final=none" "$(race "$G")"
+arm r11.gored_race_unlocked_writer_restores_declared "a_read=1 final=declared" "$(race "$T/mutu/sw-ns.py")"
+# the mutant zone add and the r5/r11 dns-ups reloaded the fence here: restore it
+arm w13.fence_restored_from_real_state PASS "$(python3 -I "$G" dns-egress --run "$RUN" 2>/dev/null | tail -1 | grep -o 'verdict=[A-Z]*' | cut -d= -f2)"
+# sw-guard's own refusal, on the applied mode, before sw-ns is called
+GZ="$T/gz"; mkdir -p "$GZ/run/swarnam" "$GZ.l3/run/swarnam"
+echo '{"mode": "TCP-ONLY"}' > "$GZ/run/swarnam/applied.json"; echo '{"mode": "L3"}' > "$GZ.l3/run/swarnam/applied.json"
+gzr() { local o; o=$(python3 -I "$1" zone add tcp.example --resolver 192.0.2.53 --prefix "$2" 2>&1 | tail -1)
+  case "$o" in *"refused in mode TCP-ONLY"*) echo refused ;; *"reason=sw-ns.py"*) echo reached_sw_ns ;; *) echo "other:${o:0:60}" ;; esac; }
+SWG="$HERE/../sw-guard"
+arm w13.guard_zone_add_refused_tcponly refused "$(gzr "$SWG" "$GZ")"
+arm w13.guard_zone_add_l3_reaches_sw_ns reached_sw_ns "$(gzr "$SWG" "$GZ.l3")"
+mkdir -p "$T/mutg"; for f in sw-guard sw-ns.py swhost.py swcommon.py swwindow.py sw-guard-gen.py; do cp "$HERE/../$f" "$T/mutg/"; done
+landed=$(python3 - "$T/mutg/sw-guard" <<'PYM'
+import sys, hashlib
+p = sys.argv[1]; s = open(p).read()
+a = '    if mode == "TCP-ONLY":\n        raise Fail("zone add is refused in mode TCP-ONLY'
+n = s.count(a); t = s.replace(a, '    if False:\n        raise Fail("zone add is refused in mode TCP-ONLY'); open(p, "w").write(t)
+print("yes" if n == 1 and hashlib.sha256(t.encode()).digest() != hashlib.sha256(s.encode()).digest() else "no")
+PYM
+)
+arm w13.gored_guard_reaches_sw_ns "yes reached_sw_ns" "$landed $(gzr "$T/mutg/sw-guard" "$GZ")"
 
 echo "== spawn into request cgroup and end causes (A1.2, P4-5)"
 python3 -I "$G" limits | tail -1

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """socks-stub-helper.py -- a STUB jumpbox helper for socks-smoke. It listens
-on a Unix socket, speaks SWT1/SWR1 exactly as sw-socks.py's docstring
-specifies, and COUNTS the frames it receives, so the smoke can tell whether
-the front sent anything at all.
+on a Unix socket, speaks SWC2/SWT2/SWR2 (frames version 2: challenge,
+authenticated request, authenticated reply) exactly as sw-socks.py's
+docstring specifies, with the session key and helper nonce it is given, and
+COUNTS the frames it receives, so the smoke can tell whether the front sent
+anything at all. It checks each request's MAC and counts the result
+(auth_ok, auth_bad) but, being permissive, answers either way.
 
 It is deliberately PERMISSIVE: in `connect` mode it admits every request (no
 window, no scope, no local-address check), so each front control is measured
@@ -15,7 +18,13 @@ Modes (read from --mode at each frame; default connect):
                    timeout/no_address truthfully; relay on ok
   status:<s>:<r>   reply status s, reason r, resolved 198.51.100.99 (a
                    non-zero address, so a front that leaks it is visible; F11)
-  garbage          a 14-byte reply with a bad magic
+  garbage          a reply with a bad magic
+  badmac           an ok reply whose MAC is wrong (a listener without the key)
+  oldreply         a version-1 SWR1 ok reply (14 bytes, no MAC), then close
+  othernonce       a challenge carrying another helper nonce
+  replay:<c>:<r>   send challenge <c> (hex) instead of a fresh one, read the
+                   request, then send <r> (hex) as the reply, verbatim: a
+                   listener replaying a recorded exchange
   badseq           an ok reply whose seq is off by one
   noreply          read until EOF, never reply
   ok_zero          ok with resolved 0.0.0.0
@@ -29,11 +38,15 @@ Modes (read from --mode at each frame; default connect):
                    of A2.2 alone: early data reaches a target only if the
                    front forwarded it.
 Stats (--stats, JSON, rewritten after every frame): frames, malformed,
-extra_bytes, last {atype, addr, port}.
+auth_ok, auth_bad, extra_bytes, last {atype, addr, port}, last_chal and
+last_reply (hex of the last challenge and reply sent; the smoke records an
+exchange to replay it).
 Test code: stdlib only, no Swarnam imports.
 """
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import socket
@@ -43,7 +56,9 @@ import threading
 import time
 
 LOCK = threading.Lock()
-STATS = {"frames": 0, "malformed": 0, "extra_bytes": 0, "last": None}
+STATS = {"frames": 0, "malformed": 0, "auth_ok": 0, "auth_bad": 0, "extra_bytes": 0, "last": None,
+         "last_reply": None, "last_chal": None}
+L_REQ, L_REP = b"swarnam-l1-req\0", b"swarnam-l1-rep\0"
 ARGS = None
 
 
@@ -72,8 +87,21 @@ def recv_exact(s, n):
     return out
 
 
-def reply(s, seq, st, rs, v4="0.0.0.0", magic=b"SWR1"):
-    s.sendall(magic + struct.pack(">IBB", seq & 0xFFFFFFFF, st, rs) + socket.inet_aton(v4))
+def mac16(*parts):
+    return hmac.new(bytes.fromhex(ARGS.key), b"".join(parts), hashlib.sha256).digest()[:16]
+
+
+def _reply(s, seq, st, rs, v4="0.0.0.0", magic=b"SWR2", ctx=None, badmac=False):
+    body = magic + struct.pack(">IBB", seq & 0xFFFFFFFF, st, rs) + socket.inet_aton(v4)
+    if magic == b"SWR1":
+        out = body
+    else:
+        m = mac16(L_REP, ctx["chal"], ctx["fnonce"], body)
+        out = body + (bytes(16) if badmac else m)
+    with LOCK:
+        STATS["last_reply"] = out.hex()
+        save()
+    s.sendall(out)
 
 
 def pump(a, b):
@@ -107,21 +135,50 @@ def resolve(atype, addr):
 def handle(s):
     s.settimeout(5.0)
     try:
-        h = recv_exact(s, 10)
-        if len(h) < 10 or h[:4] != b"SWT1":
+        m = mode()
+        nonce = bytes.fromhex(ARGS.nonce)
+        if m == "othernonce":
+            nonce = bytes(16)
+        chal = b"SWC2" + nonce + os.urandom(16)
+        if m.startswith("replay:"):
+            chal = bytes.fromhex(m.split(":")[1])
+        else:
+            with LOCK:
+                STATS["last_chal"] = chal.hex()
+                save()
+        s.sendall(chal)
+        h = recv_exact(s, 26)
+        if len(h) < 26 or h[:4] != b"SWT2":
             with LOCK:
                 STATS["malformed"] += 1
                 save()
             return
-        seq, atype, alen = struct.unpack(">IBB", h[4:])
+        seq = struct.unpack(">I", h[4:8])[0]
+        fnonce, atype, alen = h[8:24], h[24], h[25]
         addr = recv_exact(s, alen)
-        port = struct.unpack(">H", recv_exact(s, 2))[0]
+        pb = recv_exact(s, 2)
+        mac = recv_exact(s, 16)
+        port = struct.unpack(">H", pb)[0]
+        ok = hmac.compare_digest(mac, mac16(L_REQ, chal, h + addr + pb))
+        ctx = {"chal": chal, "fnonce": fnonce}
         with LOCK:
             STATS["frames"] += 1
+            STATS["auth_ok" if ok else "auth_bad"] += 1
             STATS["last"] = {"atype": atype, "port": port,
                              "addr": socket.inet_ntoa(addr) if atype == 1 else addr.decode("ascii", "replace")}
             save()
-        m = mode()
+
+        bad = m == "badmac"
+
+        def reply(s_, seq_, st, rs, v4="0.0.0.0", magic=b"SWR2"):
+            return _reply(s_, seq_, st, rs, v4, magic, ctx, bad)
+        if m.startswith("replay:"):
+            s.sendall(bytes.fromhex(m.split(":")[2]))
+            s.settimeout(2.0)
+            recv_exact(s, 1)
+            return
+        if m == "oldreply":
+            return reply(s, seq, 0, 0, resolve(atype, addr) or "198.51.100.10", magic=b"SWR1")
         if m.startswith("delay:"):
             time.sleep(float(m.split(":", 1)[1]))
             m = "connect"
@@ -133,6 +190,8 @@ def handle(s):
             return
         if m == "garbage":
             return reply(s, seq, 0, 0, "198.51.100.10", magic=b"XXXX")
+        if m == "badmac":
+            m = "connect"
         if m == "badseq":
             return reply(s, seq + 1, 0, 0, resolve(atype, addr) or "198.51.100.10")
         if m == "noreply":
@@ -200,6 +259,8 @@ def main():
     ap.add_argument("--stats", required=True)
     ap.add_argument("--mode", required=True)
     ap.add_argument("--names", default="{}")
+    ap.add_argument("--key", required=True, help="the session key, hex (test code)")
+    ap.add_argument("--nonce", required=True, help="the helper nonce, hex")
     ARGS = ap.parse_args()
     try:
         os.unlink(ARGS.sock)
