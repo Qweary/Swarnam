@@ -962,8 +962,8 @@ def render_ruleset(m):
     # the close. Ahead of it, per principal (P4-2): a competition source is
     # dropped unless it is still an allow4 element, or (infra principals) its
     # address, protocol and source port are an infra4_<principal> element.
-    # Both are reach sets: once flushed, a comp4 source is dropped whatever
-    # it sends (measured for TCP, UDP, ICMP errors and a generic protocol;
+    # Both are reach sets: once flushed, a comp4 source outside allow4 is
+    # dropped (measured for TCP, UDP, ICMP errors and a generic protocol;
     # see PROTOCOL.md section 11). A principal with no competition reach gets
     # nothing back from comp4 at all.
     # s4e8 (Pentest PT-C1 = Shielding L1): the infra clause reads `th sport`,
@@ -977,7 +977,9 @@ def render_ruleset(m):
     # s4e8 (Pentest PT-C2 = Shielding L2): those drops also cut the ICMP
     # errors (fragmentation-needed, TTL-exceeded, unreachable) a competition
     # router outside allow4 sends about a flow exec holds to an ALLOWED
-    # target, which reached exec before R10. One accept restores exactly
+    # target, which reached exec before R10 in DIRECT and in the rootless
+    # harness (in L3, WireGuard AllowedIPs drop a router outside them;
+    # reasoned, PROTOCOL.md section 11). One accept restores exactly
     # them, and it must stand AHEAD of both drops (the first one drops every
     # ICMP packet from such a source): `ct state related` and ICMP, keyed on
     # the ORIGINAL flow's destination being an allow4 element, so the close's

@@ -705,8 +705,11 @@ arm $LB.rx_generic_flow_still_tracked 1 "$(grep '^RXHOLD ' "$W/run-$LB.out" | cu
 # s4e8 (G9): ICMP errors forged from a source OUTSIDE comp4. Window open, the
 # one about the flow to the allowed target arrives (the keyed accept: the PRE
 # control, above 0) and the one about the infra flow does not (the G9 drop;
-# before it, that error arrived: a capability cost). After the flush both
-# read 0, with the flows still tracked (the arm above).
+# before it, that error arrived: a capability cost). After the flush:
+# `fxt=0 fxi=0`. The generic flow's conntrack entry still reads present
+# (`rx_generic_flow_still_tracked`). That the two UDP flows are still
+# tracked is shown by the `g9` go-red, where the same errors arrive after
+# the flush.
 arm $LB.rxpre_forged_outside_comp4 "fxt=3 fxi=0" "$(P $LB RXPREX)"
 arm $LB.rxpost_forged_outside_comp4_after_flush "fxt=0 fxi=0" "$(P $LB RXPOSTX)"
 
