@@ -583,17 +583,19 @@ def other_pid():
 class Helper:
     """One real sw-tcp-helper in J, its stdout parsed, its stdin ours."""
 
-    def __init__(self, prog, uid=1, nofile=256, no_ctypes=False, argv=("--listen", "tcp:127.0.0.1:0"), key=KEY):
+    def __init__(self, prog, uid=1, nofile=256, no_ctypes=False, argv=("--listen", "tcp:127.0.0.1:0"), key=KEY,
+                 boot=None):
         """no_ctypes: run the file through an exec bootstrap (as a stdin
         payload would be) with `import ctypes` made to fail. key: the L1
         session key sent as the first control frame (None: none sent)."""
-        run = ('python3 -I -c "$1" "$0"' if no_ctypes else 'python3 -I "$0"') + "".join(" " + a for a in argv)
+        boot = NO_CTYPES_BOOT if no_ctypes else boot
+        run = ('python3 -I -c "$1" "$0"' if boot else 'python3 -I "$0"') + "".join(" " + a for a in argv)
         script = ("mount --bind {fx}/hosts /etc/hosts && mount --bind {fx}/nss /etc/nsswitch.conf && "
                   "mount --bind {fx}/resolv /etc/resolv.conf && ulimit -Sn {n} && "
                   "exec setpriv --reuid={u} --regid={u} --clear-groups {run}").format(fx=FX, n=nofile, u=uid, run=run)
         err = logfile()
         self.p = subprocess.Popen(["nsenter", "--net=" + NS_J, "unshare", "--mount", "sh", "-c", script, prog,
-                                   NO_CTYPES_BOOT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
+                                   boot or ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
         err.close()
         PROCS.append(self.p)
         self.prog, self.frames, self.cv, self.n = prog, [], threading.Condition(), 0
@@ -684,6 +686,17 @@ class Helper:
 
 NO_CTYPES_BOOT = ("import sys; sys.modules['ctypes'] = None; p = sys.argv[1]; sys.argv = sys.argv[1:]; "
                   "g = {'__name__': '__main__', '__file__': p}; exec(compile(open(p).read(), p, 'exec'), g)")
+
+# as sw-tunnel's bootstrap does: PR_SET_DUMPABLE 0 first, then the file as a payload
+NONDUMP_BOOT = ("import sys, ctypes; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); p = sys.argv[1]; "
+                "sys.argv = sys.argv[1:]; "
+                "g = {'__name__': '__main__', '__file__': p}; exec(compile(open(p).read(), p, 'exec'), g)")
+# an interposed prctl that does nothing and answers 0 (what an rc file's LD_PRELOAD does, Pentest R-4)
+NOOP_PRCTL_BOOT = ("import sys, ctypes\n_C = ctypes.CDLL\nclass _L:\n"
+                   "    def __init__(s, *a, **k): s.__dict__['l'] = _C(*a, **k)\n"
+                   "    def __getattr__(s, n): return (lambda *a: 0) if n == 'prctl' else getattr(s.l, n)\n"
+                   "ctypes.CDLL = _L\nctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\np = sys.argv[1]; sys.argv = sys.argv[1:]\n"
+                   "g = {'__name__': '__main__', '__file__': p}; exec(compile(open(p).read(), p, 'exec'), g)")
 
 
 def wopen(rem=3600.0, eid="e1", state="OPEN"):
@@ -1815,9 +1828,27 @@ def g_consts(hp, fp=None):
     env_reads = len(re.findall(r"\benviron\b|\bgetenv\b|\benvironb\b", src))
     knob = ("extra_arg=%s env_reads=%d" % ("refused" if rc == 2 else "rc:%s" % rc, env_reads),
             "extra_arg=refused env_reads=0")
+    # Pentest R-4 / F-D: HELLO's nondumpable is the helper's own reading. Run from a file it is
+    # dumpable (False); after PR_SET_DUMPABLE 0, as sw-tunnel's bootstrap does, True; with a
+    # prctl that does nothing and answers 0, False (the /proc ownership reading); with no
+    # ctypes, False (dumpable, read from /proc alone).
+    nd = []
+    for kw in ({}, {"boot": NONDUMP_BOOT}, {"boot": NOOP_PRCTL_BOOT}, {"no_ctypes": True}):
+        nd.append(str(Helper(hp, **kw).hello.get("nondumpable", "absent")))
+        stop_all()
+    # Shielding FL-R3: the pre-auth pool against the front's cap, read from the two shipped files
+    def const(path, name):
+        with open(path) as fh:
+            m = re.findall(r"^%s = (\d+)\b" % name, fh.read(), re.M)
+        return int(m[0]) if len(m) == 1 else -1
+    pm, mc = const(hp, "PREAUTH_MAX"), const(fp or CLEAN_FRONT, "MAX_CONNS_DEFAULT")
+    pair = ("preauth_above_front_default=%s" % (pm > mc > 0), "preauth_above_front_default=True")
     h = Helper(hp)
     x = h.hello
-    return {"no_knob": knob, "hello": ("stale_s=%s exit_stale_s=%s end_grace_s=%s attempt_s=%s total_s=%s resolve_s=%s "
+    return {"no_knob": knob, "preauth_pair": pair,
+            "dumpable": ("file=%s set_first=%s noop_prctl=%s no_ctypes=%s" % tuple(nd),
+                         "file=False set_first=True noop_prctl=False no_ctypes=False"),
+            "hello": ("stale_s=%s exit_stale_s=%s end_grace_s=%s attempt_s=%s total_s=%s resolve_s=%s "
                       "frame_s=%s tier_b=%s" % (x.get("stale_s"), x.get("exit_stale_s"), x.get("end_grace_s"),
                                                 x.get("connect_attempt_s"), x.get("connect_total_s"),
                                                 x.get("resolve_budget_s"), x.get("frame_s"), x.get("tier_b")),
@@ -3019,6 +3050,14 @@ MUTANTS = [
      [("        busy = self.n_live >= self.data_max         # Pentest F5: the data cap",
        "        busy = False", 1)]),
     # F-C: the pre-auth pool's eviction removed (the pool is unbounded; nothing is evicted)
+    # R-4 / F-D: HELLO claims non-dumpable without reading it
+    ("nondumpable_unread", "consts.dumpable", H,
+     [('"preauth_max": PREAUTH_MAX, "nondumpable": _nondumpable(),', '"preauth_max": PREAUTH_MAX, "nondumpable": True,', 1)]),
+    # R-4: the /proc ownership reading removed (prctl's answer alone, which a no-op prctl fakes)
+    ("nondumpable_prctl_only", "consts.dumpable", H,
+     [("            own = os.stat(\"/proc/self/fd\").st_uid != os.getuid()\n", "            own = None\n", 1)]),
+    # FL-R3: the pre-auth pool no larger than the front's default cap
+    ("preauth_at_front_cap", "consts.preauth_pair", H, [("\nPREAUTH_MAX = 576 ", "\nPREAUTH_MAX = 512 ", 1)]),
     ("no_preauth_evict", "caps.preauth", H,
      [("            if len(self.pre) >= PREAUTH_MAX:            # F-C: the oldest pre-auth connection goes\n"
        "                self.counts[\"preauth_evicted\"] += 1\n"

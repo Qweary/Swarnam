@@ -89,7 +89,14 @@ Laptop -> helper:
           "listen_unavailable"}; the helper never listens for anyone else.
 Helper -> laptop: HELLO (once, first: pid, build, helper_nonce, the bound
 listener, the Tier B label, every constant below and the fd limit; `build`
-is the bootstrap's verified digest under sw-tunnel, Shielding B4), ACK, PONG, REFUSED,
+is the bootstrap's verified digest under sw-tunnel, Shielding B4;
+`nondumpable` is this process's OWN reading of whether another process of
+the same account can open its /proc files, true only when prctl's
+PR_GET_DUMPABLE reads 0 AND /proc/self/fd is not owned by this uid, false
+when either says dumpable, null when neither could be read. sw-tunnel
+refuses to go on unless it is true (Pentest R-4, F-D). It is self-reported:
+it shows a missing ctypes or an rc file's preload, and a hostile account
+can make it say anything), ACK, PONG, REFUSED,
 REJECT, EVENT (window, staleness and exit transitions) and BYE (the last
 line, with the exit reason and the counters). Output is buffered without
 blocking; past CTRL_OUT_MAX it is dropped and counted ctrl_out_dropped.
@@ -101,9 +108,14 @@ blocking; past CTRL_OUT_MAX it is dropped and counted ctrl_out_dropped.
      PREAUTH_MAX, which takes no data or busy slot and never pauses the
      listener. An accept with that pool full EVICTS the oldest pre-auth
      connection (closed, no reply, counted preauth_evicted; Pentest F-C =
-     Shielding FL-7). PREAUTH_MAX is above the front's own connection cap
-     (sw-socks MAX_CONNS_DEFAULT 512), so the front alone never evicts its
-     own requests. A co-tenant without the key therefore takes no data
+     Shielding FL-7). PREAUTH_MAX is above the front's DEFAULT connection
+     cap (sw-socks MAX_CONNS_DEFAULT 512; the helper smoke's
+     consts.preauth_pair pins the pair), so a front at its default never
+     evicts its own requests. That holds at the default ONLY (Shielding
+     FL-R3): the front accepts a configured max_conns up to 65536, and a
+     front configured above PREAUTH_MAX can evict its own. Whoever writes
+     the front's config (W3's apply) must leave max_conns at or below
+     PREAUTH_MAX. A co-tenant without the key therefore takes no data
      slot and cannot pause the listener, but a flood fast enough to accept
      PREAUTH_MAX connections inside one front round trip can still evict a
      real request: this bounds that denial of service, it does not remove
@@ -405,6 +417,33 @@ def _build():
 
 
 BUILD = _build()
+
+
+def _nondumpable():
+    """This process's own dumpable state, for HELLO (Pentest R-4, F-D): True
+    only when BOTH readings say non-dumpable, False when either says
+    dumpable, None when neither could be taken. Two readings, because an
+    interposed prctl that does nothing also answers 0: the kernel hands a
+    non-dumpable process's /proc/<pid>/fd to root, so a directory still
+    owned by this uid is dumpable whatever prctl said. (As root the
+    ownership reading says nothing and prctl stands alone.)"""
+    got = None
+    if ctypes is not None:
+        try:
+            got = ctypes.CDLL(None, use_errno=True).prctl(3, 0, 0, 0, 0) == 0     # PR_GET_DUMPABLE
+        except Exception:
+            got = None
+    own = None
+    try:
+        if os.getuid() != 0:
+            own = os.stat("/proc/self/fd").st_uid != os.getuid()
+    except OSError:
+        own = None
+    if got is False or own is False:
+        return False
+    if got is None and own is None:
+        return None
+    return True
 
 
 def now():
@@ -1748,7 +1787,7 @@ class Helper:
                 "frame_s": FRAME_S, "resolve_budget_s": RESOLVE_BUDGET_S,
                 "connect_attempt_s": CONNECT_ATTEMPT_S, "connect_total_s": CONNECT_TOTAL_S,
                 "data_max": self.data_max, "data_max_code": DATA_MAX, "busy_max": BUSY_MAX,
-                "preauth_max": PREAUTH_MAX,
+                "preauth_max": PREAUTH_MAX, "nondumpable": _nondumpable(),
                 "dns_threads": DNS_THREADS, "dns_queue_max": DNS_QUEUE_MAX, "dns_rate": DNS_RATE,
                 "dns_burst": DNS_BURST, "nofile": list(self.nofile), "listen_frame": "refused_until_A3"}
 
