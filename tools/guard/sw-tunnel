@@ -18,7 +18,8 @@ root-owned file.
                                                   the forward answer?
   sw-tunnel tcp --stop                            stop the running one
 Last line of each: SW-TUNNEL tcp <up|check|stop|down> ... or
-SW-TUNNEL tcp verdict=FAIL reason=<why>.
+SW-TUNNEL tcp verdict=FAIL reason=<why>. Those lines are value-free. What a
+reason means for the operator, and every WARN, is a sentence on stderr.
 
 The root-owned inputs are read under the code constant PREFIX ("/"). There
 is no option that moves them (Shielding FL-8 = Pentest I2): a test patches
@@ -50,26 +51,54 @@ REFUSALS (start), each before any ssh is run:
                       be owned by this uid, mode 2750 (group swtcp; root
                       provisions it), with no default ACL (B8, Pentest F1).
   already_running     a live sw-tunnel is recorded in the status file.
-And one after them, before the master is started (it runs `ssh -G` only):
-  sshcfg:*            the alias did not resolve to the connection keys the
-                      allow-list needs (step 0): sshcfg:missing:<key> names
-                      the key.
+And these after them, before the master is started (only `ssh -G` runs):
+  sshcfg:missing:<key>   the alias did not resolve to a connection key the
+                      allow-list needs (step 0).
+  sshcfg:proxycommand the config sets a ProxyCommand for the alias or for
+                      one of its ProxyJump hops (Pentest F-1). None is run:
+                      write the jump as ProxyJump. A ProxyCommand that is
+                      not an ssh jump is refused too (operator ruling G8).
+  sshcfg:resolve:*    `ssh -G` failed or timed out. :env_dropped=<n> on the
+                      end says n environment variables were kept from it
+                      (step 0), which a config that expands one would cause.
+  sshcfg:env_unset:<key> / sshcfg:env_value:<key>
+                      an IdentityFile or CertificateFile names a ${VAR}
+                      that is not set, or whose value holds another ${...}.
+  sshcfg:value:<key>  an algorithm list is not a plain comma list of names.
+  sshcfg:defaults:*   `ssh -F none -G` (this ssh's own defaults) failed.
+  sshcfg:alias_form / sshcfg:proxyjump_form / sshcfg:proxyjump_depth
+                      the alias or a ProxyJump value is not a form this
+                      program passes on, or the chain is deeper than 4.
 
 THE SEQUENCE (start):
   0. THE ALLOW-LIST (operator ruling G3; Pentest R-1 and Shielding B-1 are
      one class: the operator's ssh client config and environment reaching
      the guard's master). The operator's alias is resolved ONCE, with
-     `ssh -G <alias>` (their config is read, never edited, and `Match exec`
-     lines in it run as they do for their own ssh). From that output ONLY
+     `ssh -G <alias>` (their config is read, never edited). `Match exec`
+     lines in it RUN then, on the laptop as the operator, as they do for
+     the operator's own ssh: resolving is running the operator's config,
+     and what such a command starts is the operator's, not this program's.
+     Its output does not reach `ssh -G`'s (measured). From that output ONLY
      the connection keys are taken: HostName, Port, User, IdentityFile,
      IdentitiesOnly, UserKnownHostsFile, GlobalKnownHostsFile, HostKeyAlias,
-     StrictHostKeyChecking, IdentityAgent and ProxyJump or ProxyCommand.
-     HostName, Port and User must be present: sshcfg:missing:<key> names a
-     missing one, sshcfg:resolve:* a resolution that failed. Nothing else
-     the config says reaches any ssh this program starts: a key that is not
-     on that list (CertificateFile, a cipher or algorithm list, SendEnv,
-     any forward) is NOT carried, so a jumpbox that needs one fails to
-     connect (hello:none; ssh.log beside the status file says why).
+     StrictHostKeyChecking, IdentityAgent, ProxyJump, and (operator ruling
+     G7) CertificateFile and the algorithm lists HostKeyAlgorithms,
+     KexAlgorithms, PubkeyAcceptedAlgorithms, Ciphers and MACs. An
+     algorithm list is carried only when it differs from what this ssh
+     prints with no config at all (`ssh -F none -G`, read once), and only
+     as a plain comma list of names. HostName, Port and User must be
+     present. Nothing else the config says reaches any ssh this program
+     starts: a key that is not on that list (SendEnv, any forward, a
+     ProxyCommand) is NOT carried.
+     THE ENVIRONMENT `ssh -G` IS GIVEN (Pentest F-2): `ssh -G` expands
+     ${VAR} in some keys and prints the value raw, so a value holding a
+     newline would write a line of its own into the output read here.
+     Every variable whose name or value holds a control character is
+     dropped before `ssh -G` runs; the NAMES are warned about on stderr and
+     recorded (env_dropped), never a value. A config that expands a
+     dropped variable does not resolve (sshcfg:resolve:*:env_dropped=<n>).
+     ${VAR} in IdentityFile and CertificateFile, which `ssh -G` prints
+     unexpanded, is expanded here from that same environment (Pentest F-4).
   1. The master is `ssh -F none -M -S <ctl>` (no config file is read, the
      user's or the system's), given those keys as -o options and the fixed
      options ControlPersist=no, ClearAllForwardings=yes,
@@ -91,9 +120,15 @@ THE SEQUENCE (start):
      `ssh -F none <the hop's connection keys and the fixed options> -W
      [next]:port <hop>`, nested for a chain. A hop's own configured
      ProxyJump is honoured the same way when the chain does not name what
-     comes before it. A ProxyCommand the operator configured is passed as
-     written: it is the operator's own program, run on the laptop in the
-     scrubbed environment (one that needs another variable fails there).
+     comes before it. That built ProxyCommand is the ONLY one any ssh
+     started here is given. A ProxyCommand the operator's config sets, for
+     the alias or for any hop, is REFUSED (sshcfg:proxycommand; Pentest
+     F-1, measured): ssh would run it on the laptop, and the usual one,
+     `ssh -W %h:%p hop`, is an ssh that reads the operator's whole config,
+     so the hop entry's local command ran and its forward opened a laptop
+     listener with unscoped reach that step 6b cannot see (the hop is not
+     the master). The accepted cost (operator ruling G8): a ProxyCommand
+     that is not an ssh jump is refused too.
      Every -O call below also carries -F none (Shielding B-1 = Pentest F-A:
      an -O call that reads the config sends the master its forwards).
      The ControlPath is in
@@ -115,7 +150,7 @@ THE SEQUENCE (start):
      (Pentest R-4, measured: an LD_PRELOAD that makes prctl a no-op). The
      helper therefore READS ITS OWN STATE and reports it in HELLO as
      nondumpable (the prctl reading AND the ownership of its own
-     /proc/self/environ must both say so), and step 3 refuses any other
+     /proc/self/fd must both say so), and step 3 WARNS about any other
      value. That report is the jumpbox's own word: it shows the benign
      failures (no ctypes; an rc file's preload), and a hostile jumpbox
      account can still lie. It then writes
@@ -133,11 +168,26 @@ THE SEQUENCE (start):
      socket), the master and FWD_SOCK OUTLIVE the helper (Pentest F-B,
      measured), so this process's teardown is the load-bearing layer
      there, not a second one.
-  3. HELLO is awaited (30 s): its build must equal the manifest digest,
-     and its nondumpable must be true (else hello:dumpable, or
-     hello:dumpable_unknown when the helper could not read it).
-     Lines before it that are not JSON (rc-file noise) are counted, and a
-     failure says how many: hello:<why>:garbage=<n>.
+  3. HELLO is awaited (30 s): its build must equal the manifest digest.
+     A nondumpable that is not true is WARNED about and recorded, not
+     refused (operator ruling G6): the up line carries warn=helper_dumpable
+     (or warn=helper_dumpable_unknown when the helper could not read it),
+     stderr says what it means, and the status file keeps
+     helper.nondumpable and the word in `warn`. The reading only shows
+     benign failures, and what it guards is the jumpbox account's own
+     reach; refusing would cost the whole jumpbox.
+     Lines before HELLO that are not JSON (rc-file noise) are counted, and
+     a failure says how many and NAMES ITS CAUSE (Shielding N-4):
+     hello:<why>:garbage=<n>. <why> is the helper's own BYE reason when it
+     sent one (bootstrap_digest); otherwise a word read from the master's
+     stderr, first match first: ssh_auth, ssh_key_file, ssh_certificate,
+     ssh_agent, ssh_auth_too_many, ssh_host_key, ssh_no_matching_cipher
+     (_kex, _hostkey, _mac), ssh_resolve, ssh_refused, ssh_timeout,
+     ssh_unreachable, ssh_closed, ssh_jump_refused, ssh_option,
+     ssh_env_unset, remote_command (the jumpbox could not run the python
+     named); else ssh_exit_<rc>, or timeout when ssh was still running.
+     The words are read from ssh.log beside the status file, which keeps
+     ssh's own sentences (and every jump hop's).
   4. KEY: a fresh 32-byte session key (Pentest L1) for THIS helper, sent
      over the helper's stdin only. Then SCOPE (from scope.json) and WINDOW
      (from the token).
@@ -154,39 +204,63 @@ THE SEQUENCE (start):
      reply passes; a failure is retried once at once, and two in a row
      tear the tunnel down, reason data_probe:<why>. forward.checked_t is
      the time of the last probe, and helper_open requires it fresh.
-  6b. LISTENER CHECK (a detector, not a boundary): the master's listening
-     sockets (its own socket fds matched against
+     Each probe has ONE deadline for all of it (PROBE_S at start,
+     LIVE_PROBE_S in the loop; Shielding N-1): a peer that drips bytes
+     cannot hold this single-threaded loop past it (why = deadline), and a
+     stop signal ends a probe within a quarter second.
+  6b. LISTENER CHECK (a detector, not a boundary; it judges NAMES and
+     socket inodes read from /proc, it does not hold the sockets): the
+     master's listening sockets (its own socket fds matched against
      /proc/<master>/net/{tcp,tcp6,unix}) must be no TCP listener and
      exactly TWO unix listeners: one whose whole path is FWD_SOCK and one
      whose whole path is the control socket or ssh's temporary bind name
-     for it (<ctl>.<letters and digits>). The unix path is the REST of the
-     table line, compared exactly, so a path with a space in it is not cut
-     short; a second listener of either kind is extra (which is how a
-     path that a newline cuts short in the table is caught); lines that do
-     not parse are other processes' and are skipped, since a line can only
-     add a listener, never hide one of the master's. The set seen at start
-     is pinned and must not change. listeners:extra / listeners:missing /
-     listeners:unreadable at start; listener_* in the loop.
+     for it (<ctl>.<letters and digits>). The unix path is everything
+     after the one space that follows the inode, compared exactly, so a
+     path with a space in it is not cut short and one that begins with a
+     space is not FWD_SOCK (Shielding N-5); a second listener of either
+     kind is extra (which is how a path that a newline cuts short in the
+     table is caught). The table shows the name a socket was BOUND with,
+     not where its file is now, so the set of names seen at start AND the
+     set of socket inodes behind them are both pinned and must not change:
+     a forward cancelled and replaced by one bound under a name the table
+     renders as FWD_SOCK, its file then renamed to FWD_SOCK (Pentest F-3),
+     keeps the names and changes an inode (listener_swapped). Lines that
+     do not parse are skipped: no line can HIDE one of the master's
+     listeners. A line can ADD one, though: any process in the laptop's
+     network namespace can bind a name that carries a forged row with the
+     master's inode (the table is world-readable), which reads as extra
+     and tears the tunnel down (Shielding N-2). That is a denial of
+     service that fails closed; the agent is in its own namespace.
+     listeners:extra / listeners:missing / listeners:unreadable at start;
+     listener_extra, listener_missing, listener_swapped or
+     listener_unreadable in the loop.
      WHAT IT SEES (measured, Pentest R-3 / Shielding FL-R1): a listener
      that is present on the LAPTOP when the check runs, at start and once
      every POLL_S. WHAT IT DOES NOT: a listener the master asked the
      jumpbox's sshd for (a RemoteForward, even one added through the
      control socket later); a forward added, used and cancelled between
-     two checks; anything a different ssh of the operator's uid does. The
+     two checks, or a swap undone between two checks; anything a
+     different ssh of the operator's uid does. The
      boundary against other uids is the 0700 directory the control socket
-     is in; against the operator's own uid there is none. For the jumpbox
+     is in; against the operator's own uid there is none. Behind this
+     check, the data-path probe of step 6 bounds how long a swapped
+     forward can stand in for FWD_SOCK: it does not answer with the
+     helper's nonce and this session's MAC, so two probes in a row fail
+     (at most REFRESH_S plus two probes later). For the jumpbox
      half the controls are the allow-list above (the master reads no
      config), ClearAllForwardings and -F none on every -O call.
   7. TUNNEL_CRED (beside FWD_SOCK, 0640, group swtcp through the setgid
      directory) is written: {"v":1,"key","master_pid","helper_nonce"}, the
      front's credential for this helper (sw-socks.py read_cred).
   8. The success line: SW-TUNNEL tcp up forward=ok helper=ok
-     scope=pending|gen:<id> window=<state>.
+     scope=pending|gen:<id> window=<state>, then warn=<word> for each
+     warning (step 3) and env_dropped=<n> when variables were kept from
+     `ssh -G` (step 0).
 THE LOOP: every POLL_S, applied.json is read again (Shielding FL-3): a mode
 other than TCP-ONLY, or a file that cannot be read as root-owned, tears the
 tunnel down, reason mode_changed. The master's listeners are checked again
-as in step 6b (reason listener_extra, listener_missing or
-listener_unreadable). The token and
+as in step 6b (reason listener_extra, listener_missing, listener_swapped
+or listener_unreadable). The token and
 scope.json are read (no-follow, owner
 root, not group/world-writable); a change is pushed at once, the WINDOW is
 re-sent every REFRESH_S regardless (the helper's staleness bound is 120 s),
@@ -231,7 +305,8 @@ jumpbox sends can grow the file or change its shape (Shielding FL-2).
               FWD_SOCK (start, then every REFRESH_S)}
   helper     {"state": "ok"|"closed"|"gone"|"unknown", "pid", "build",
               "helper_nonce", "listen_port", "tier_b",
-              "nondumpable": true (HELLO's; start refuses anything else),
+              "nondumpable": true, false or null (HELLO's own reading;
+                anything but true is warned about, step 3),
               "last_pong_t": epoch float of the last PONG (HELLO before the
                 first), on THIS laptop's clock,
               "window": null or exactly the keys state, known, expired,
@@ -246,6 +321,10 @@ jumpbox sends can grow the file or change its shape (Shielding FL-2).
   scope      {"state": "pending"|"ok"|"invalid", "gen_id", "pushed_t"}
   window     {"state": OPEN|CLOSING|CLOSED|ABSENT|MISSING, "expired",
               "pushed_t"}: sw-tunnel's OWN reading of the root-owned token
+  warn       a list of warning words (helper_dumpable,
+             helper_dumpable_unknown); empty when there is none
+  env_dropped  the NAMES (at most 16, never a value) of the environment
+             variables kept from `ssh -G` for a control character
   manifest_digest  the helper digest B4 checked; build  this file's sha256
 CONSUMER CONTRACT (consumer_view below is its code; W3 uses it or copies it
 exactly):
@@ -319,7 +398,8 @@ FLOOR_PROBE = ("0.0.0.1", 1)        # a FLOOR address: the helper refuses it wit
 C_MAGIC, T_MAGIC, R_MAGIC = b"SWC2", b"SWT2", b"SWR2"
 NONCE_LEN, MAC_LEN, KEY_LEN = 16, 16, 32
 L_REQ, L_REP = b"swarnam-l1-req\0", b"swarnam-l1-rep\0"
-LIVE_PROBE_S = 4.0                  # R-5: the loop's data-path probe (retried once)
+LIVE_PROBE_S = 4.0                  # R-5: the loop's data-path probe (retried once); N-1: the
+                                    # WHOLE probe ends by this deadline, however its bytes arrive
 # G3, THE ALLOW-LIST. No ssh this program starts reads a config file (-F none);
 # these are the only options any of them is given, plus the connection keys below.
 SSH_OPTS = ("ControlPersist=no", "ClearAllForwardings=yes", "ExitOnForwardFailure=yes",
@@ -339,9 +419,21 @@ CONN_KEYS = (("hostname", "HostName", "one"), ("port", "Port", "one"), ("user", 
              ("userknownhostsfile", "UserKnownHostsFile", "list"),
              ("globalknownhostsfile", "GlobalKnownHostsFile", "list"),
              ("hostkeyalias", "HostKeyAlias", "one"),
-             ("stricthostkeychecking", "StrictHostKeyChecking", "one"))
+             ("stricthostkeychecking", "StrictHostKeyChecking", "one"),
+             ("certificatefile", "CertificateFile", "many"))
 CONN_REQUIRED = ("hostname", "port", "user")
+# G7: the algorithm lists, carried ONLY when they differ from what `ssh -F none -G` prints
+# (an explicit HostKeyAlgorithms equal to the default would still turn off ssh's ordering
+# of that list by the known host keys). Each value must be a plain comma list of names.
+ALGO_KEYS = (("hostkeyalgorithms", "HostKeyAlgorithms"), ("kexalgorithms", "KexAlgorithms"),
+             ("pubkeyacceptedalgorithms", "PubkeyAcceptedAlgorithms"), ("ciphers", "Ciphers"),
+             ("macs", "MACs"))
+ALGO_RE = re.compile(r"[A-Za-z0-9@._,-]{1,8192}\Z")
+# the keys `ssh -G` prints with ${VAR} NOT expanded (measured, OpenSSH 10.4): expanded here
+ENV_PATH_KEYS = ("identityfile", "certificatefile")
+ENV_REF = re.compile(r"\$\{([^}]*)\}")
 ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME")      # the environment of every ssh started here
+NAMES_MAX = 16                                      # dropped-variable names kept for the record
 JUMP_DEPTH = 4
 CTL_TMP = re.compile(r"\.[A-Za-z0-9]{1,64}\Z")     # ssh's temporary bind name beside the control socket
 
@@ -374,6 +466,27 @@ exec(compile(p,"sw-tcp-helper","exec"),{"__name__":"__main__","__sw_build__":"@D
 
 class Fail(Exception):
     pass
+
+
+# what the operator is told (stderr) beside a verdict line; the line itself stays value-free
+HINTS = (
+    ("sshcfg:proxycommand",
+     "the ssh config for this alias, or for one of its ProxyJump hops, sets ProxyCommand. sw-tunnel "
+     "runs no configured ProxyCommand: the usual one (`ssh -W %h:%p hop`) is an ssh that reads your "
+     "whole config, forwards and local commands included. Write the jump as `ProxyJump hop` instead; "
+     "sw-tunnel then reaches each hop itself. A ProxyCommand that is not an ssh jump is refused too."),
+    ("sshcfg:env_unset",
+     "an IdentityFile or CertificateFile names a ${VARIABLE} that is not set (or was dropped for a "
+     "control character; see the WARN above). Export it, or write the path out."),
+    ("sshcfg:resolve",
+     "`ssh -G <alias>` failed. Run it yourself to see why. If a WARN above names dropped environment "
+     "variables, your config expands one of them."),
+    ("hello:ssh_", "ssh did not reach the helper; its own words are in ssh.log beside the status file "
+                   "($XDG_RUNTIME_DIR/swarnam-tunnel/ssh.log)."),
+)
+WARN_DUMPABLE = ("sw-tunnel: WARN: the helper %s (helper.nondumpable in the status file). Another process "
+                 "of the jumpbox ACCOUNT may be able to read this tunnel's control channel, its session "
+                 "key included. The tunnel is up; the front still enforces scope and window.\n")
 
 
 def utc(t=None):
@@ -614,13 +727,18 @@ def unlink_own(path, kind):
             pass
 
 
-def master_listeners(pid):
+def master_listener_rows(pid):
     """The listening sockets the process `pid` holds (laptop side, step 6b):
     its own socket fds matched against its netns' tcp, tcp6 and unix tables.
-    A list of "tcp:<hex addr>" and "unix:<path>", the path being the WHOLE
-    rest of the table line. A line that does not parse is skipped (it is not
-    one of this process's: the kernel writes the fields before the path
-    itself). Raises OSError if a table or the fd list cannot be read."""
+    A list of (name, socket inode), the name "tcp:<hex addr>" or
+    "unix:<path>". The unix path is everything after the ONE space that
+    follows the inode, so a path that begins with a space keeps it
+    (Shielding N-5) and one with a space inside is not cut short. A line
+    that does not parse is skipped: no line can hide one of this process's
+    listeners, though another process in this network namespace can ADD a
+    row that reads as one (it binds a name carrying a forged line with this
+    process's inode; Shielding N-2), which fails closed. Raises OSError if
+    a table or the fd list cannot be read."""
     inodes = set()
     for fd in os.listdir("/proc/%d/fd" % pid):
         try:
@@ -636,19 +754,25 @@ def master_listeners(pid):
                 p = line.split()
                 try:
                     if len(p) > 9 and p[3] == "0A" and int(p[9]) in inodes:
-                        out.append("%s:%s" % (name, p[1]))
+                        out.append(("%s:%s" % (name, p[1]), int(p[9])))
                 except ValueError:
                     continue
     with open("/proc/%d/net/unix" % pid, errors="surrogateescape") as f:
         for line in f.read().split("\n")[1:]:
-            p = line.split(None, 7)                 # Num RefCount Protocol Flags Type St Inode [Path]
+            p = line.split(None, 6)                 # Num RefCount Protocol Flags Type St <Inode[ Path]>
             try:
-                if len(p) < 7 or not int(p[3], 16) & 0x10000 or int(p[6]) not in inodes:
+                ino, _sp, path = p[6].partition(" ")  # the path: all that follows the inode's ONE space
+                if not int(p[3], 16) & 0x10000 or int(ino) not in inodes:
                     continue
-            except ValueError:
+            except (ValueError, IndexError):
                 continue
-            out.append("unix:%s" % (p[7] if len(p) > 7 else ""))
+            out.append(("unix:%s" % path, int(ino)))
     return out
+
+
+def master_listeners(pid):
+    """master_listener_rows' names alone."""
+    return [n for n, _i in master_listener_rows(pid)]
 
 
 def listener_verdict(names, ctl, pinned=None):
@@ -688,35 +812,134 @@ def ssh_env():
     return {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
 
 
+_RESOLVE_ENV = []
+
+
+def resolve_env():
+    """(environment, dropped names) for `ssh -G` (Pentest F-2). `ssh -G`
+    expands ${VAR} in some keys and prints the value raw, so a variable
+    whose value holds a newline writes a line of its own into that output,
+    which reads as a key of the allow-list. Every variable whose name or
+    value holds a control character (below 0x20, or 0x7f) is therefore
+    DROPPED before `ssh -G` runs. Only the NAMES are kept, for the record;
+    a value is never printed or stored. Computed once."""
+    if not _RESOLVE_ENV:
+        env, dropped = {}, []
+        for k, v in os.environ.items():
+            if any(ord(c) < 32 or ord(c) == 127 for c in k + v):
+                dropped.append("".join(c if c.isascii() and c.isprintable() and c != " " else "?"
+                                       for c in k)[:SCALAR_STR_MAX])
+            else:
+                env[k] = v
+        _RESOLVE_ENV.append((env, sorted(dropped)))
+    return _RESOLVE_ENV[0]
+
+
+def env_dropped():
+    return resolve_env()[1]
+
+
+def env_expand(key, v):
+    """${VAR} in a value `ssh -G` printed unexpanded (IdentityFile and
+    CertificateFile; Pentest F-4), from the environment `ssh -G` itself was
+    given: the master's own environment is scrubbed and has no such
+    variable. A percent sign in the variable's value is doubled, since the
+    master expands %-tokens in the option afterwards and ssh does not expand
+    them in a variable's value. An unset variable (or one dropped for a
+    control character) is refused naming the KEY, as is a value that holds
+    another ${...} (ssh has no way to quote one)."""
+    env = resolve_env()[0]
+
+    def sub(m):
+        x = env.get(m.group(1))
+        if x is None:
+            raise Fail("sshcfg:env_unset:%s" % key)
+        if "${" in x:
+            raise Fail("sshcfg:env_value:%s" % key)
+        return x.replace("%", "%%")
+    return ENV_REF.sub(sub, v)
+
+
+def ssh_g(ssh, args, env):
+    """One `ssh -G`: {lower-case key: [values]}, every line of its output.
+    A value is everything after the key's ONE space, unstripped, so a path
+    that begins with a space stays that path."""
+    try:
+        r = subprocess.run([ssh] + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=20, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail("resolve:%s" % type(e).__name__)
+    if r.returncode != 0:
+        raise Fail("resolve:rc_%d" % r.returncode)
+    out = {}
+    for line in r.stdout.decode("utf-8", "surrogateescape").split("\n"):
+        k, sp, v = line.partition(" ")
+        if sp and v.strip():
+            out.setdefault(k, []).append(v)
+    return out
+
+
+_DEFAULTS = {}
+
+
+def ssh_defaults(ssh):
+    """What `ssh -F none -G` prints for the algorithm keys: this ssh's own
+    defaults, read with no config file and the scrubbed environment. It
+    takes no key from anywhere; it is the comparison that decides whether
+    an algorithm list the alias resolved to was SET by the operator's
+    config. Read once."""
+    if ssh not in _DEFAULTS:
+        try:
+            d = ssh_g(ssh, ["-F", "none", "-G", "--", "sw-tunnel-defaults.invalid"], ssh_env())
+        except Fail as e:
+            raise Fail("sshcfg:defaults:%s" % str(e).split(":", 1)[1])
+        _DEFAULTS[ssh] = {k: d.get(k, [None])[0] for k, _o in ALGO_KEYS}
+    return _DEFAULTS[ssh]
+
+
 def resolve_alias(ssh, alias, user=None, port=None):
     """`ssh -G <alias>` once: {lower-case key: [values]} for the keys this
     program uses, nothing else. The operator's config is read here and
-    nowhere else. Raises Fail naming what is missing."""
+    nowhere else. Raises Fail naming what is missing, or naming the key
+    this program will not carry (sshcfg:proxycommand)."""
     if not alias or alias.startswith("-") or any(c.isspace() for c in alias):
         raise Fail("sshcfg:alias_form")
-    argv = [ssh, "-G"]
+    argv = ["-G"]
     if user:
         argv += ["-l", user]
     if port:
         argv += ["-p", str(port)]
+    env, dropped = resolve_env()
     try:
-        r = subprocess.run(argv + ["--", alias], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, timeout=20)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise Fail("sshcfg:resolve:%s" % type(e).__name__)
-    if r.returncode != 0:
-        raise Fail("sshcfg:resolve:rc_%d" % r.returncode)
-    want = {k for k, _o, _kind in CONN_KEYS} | {"proxyjump", "proxycommand", "identityagent"}
-    out = {}
-    for line in r.stdout.decode("utf-8", "surrogateescape").split("\n"):
-        k, _, v = line.partition(" ")
-        if k in want and v.strip():
-            out.setdefault(k, []).append(v.strip())
+        got = ssh_g(ssh, argv + ["--", alias], env)
+    except Fail as e:
+        # a config that expands a dropped variable fails here: the count says to look at the names
+        raise Fail("sshcfg:%s%s" % (e, ":env_dropped=%d" % len(dropped) if dropped else ""))
+    want = {k for k, _o, _kind in CONN_KEYS} | {k for k, _o in ALGO_KEYS} | {"proxyjump", "identityagent"}
+    out = {k: v for k, v in got.items() if k in want}
+    # Pentest F-1: a ProxyCommand the config sets is a program ssh would run on the laptop
+    # (the usual one, `ssh -W %h:%p hop`, is an ssh that reads the operator's WHOLE config:
+    # its forwards, its local command). None is carried. Checked for every alias resolved
+    # here, so for the jumpbox and for every ProxyJump hop alike.
+    if (got.get("proxycommand") or ["none"])[0].strip().lower() != "none":
+        raise Fail("sshcfg:proxycommand")
     for k in CONN_REQUIRED:
-        if k not in out:
+        out[k] = [v.strip() for v in out.get(k, []) if v.strip()]
+        if not out[k]:
             raise Fail("sshcfg:missing:%s" % k)
     if not out["port"][0].isdigit() or not 1 <= int(out["port"][0]) <= 65535:
         raise Fail("sshcfg:missing:port")
+    for k in ENV_PATH_KEYS:
+        if k in out:
+            out[k] = [env_expand(k, v) for v in out[k]]
+    dflt = ssh_defaults(ssh)
+    for k, _o in ALGO_KEYS:
+        v = out.pop(k, [None])[0]
+        if v is None or v == dflt.get(k):
+            continue                                # this ssh's own default: not carried
+        if not ALGO_RE.match(v):
+            raise Fail("sshcfg:value:%s" % k)
+        out[k] = [v]
     return out
 
 
@@ -726,11 +949,14 @@ def conn_opts(res):
     for k, opt, kind in CONN_KEYS:
         for v in res.get(k, [])[:(None if kind == "many" else 1)]:
             opts.append("%s=%s" % (opt, v if kind == "list" else oq(v)))
-    ia = (res.get("identityagent") or ["SSH_AUTH_SOCK"])[0]
+    for k, opt in ALGO_KEYS:
+        if k in res:
+            opts.append("%s=%s" % (opt, res[k][0]))
+    ia = (res.get("identityagent") or ["SSH_AUTH_SOCK"])[0].strip()
     if ia == "SSH_AUTH_SOCK":
         ia = os.environ.get("SSH_AUTH_SOCK") or "none"
-    elif ia.startswith("$"):
-        ia = os.environ.get(ia[1:].strip("{}")) or "none"
+    elif ia.startswith("$") and not ia.startswith("${"):
+        ia = resolve_env()[0].get(ia[1:]) or "none"     # `$VAR`: -G prints it as written
     opts.append("IdentityAgent=%s" % oq(ia))        # authentication only: ForwardAgent=no is fixed
     return opts
 
@@ -757,11 +983,13 @@ def parse_jump(spec):
 
 def proxy_option(ssh, res, depth=0):
     """The ProxyCommand OPTION VALUE that reaches the alias resolved as
-    `res`, or None. The operator's ProxyCommand is passed as written. A
-    ProxyJump is rebuilt from hops resolved here, each `ssh -F none ... -W`,
-    so no hop reads the operator's config either. A command built here is
+    `res`, or None. The ONLY ProxyCommand any ssh started here is given is
+    one BUILT here: a ProxyJump is rebuilt from hops resolved here, each
+    `ssh -F none ... -W`, so no hop reads the operator's config. A
+    ProxyCommand the operator's config sets, for the alias or for any hop,
+    never gets this far (resolve_alias refuses it). A command built here is
     percent-doubled once per ssh that will expand it."""
-    if res.get("proxyjump") and res["proxyjump"][0].lower() != "none":
+    if res.get("proxyjump") and res["proxyjump"][0].strip().lower() != "none":
         if depth >= JUMP_DEPTH:
             raise Fail("sshcfg:proxyjump_depth")
         hops = parse_jump(res["proxyjump"][0])
@@ -775,8 +1003,7 @@ def proxy_option(ssh, res, depth=0):
             argv += ["-W", "[%s]:%s" % (nxt["hostname"][0], nxt["port"][0]), "--", h]
             via = " ".join(shlex.quote(a) for a in argv).replace("%", "%%")
         return via
-    pc = (res.get("proxycommand") or ["none"])[0]
-    return None if pc.lower() == "none" else pc
+    return None
 
 
 def master_argv(ssh, alias, ctl, remote_cmd):
@@ -788,6 +1015,46 @@ def master_argv(ssh, alias, ctl, remote_cmd):
     for o in SSH_OPTS + tuple(conn_opts(res)) + (("ProxyCommand=%s" % px,) if px else ()):
         argv += ["-o", o]
     return argv + ["-T", "--", alias, remote_cmd]
+
+
+# N-4 / G7: why the master never said HELLO, as a value-free word read from its stderr
+# (ssh.log, which also holds the stderr of every jump hop). The FIRST line that matches wins:
+# the cause comes before its consequences ("Connection closed" after a hop's "Permission denied").
+SSH_CAUSES = (
+    (r"no matching cipher found", "ssh_no_matching_cipher"),
+    (r"no matching key exchange method found", "ssh_no_matching_kex"),
+    (r"no matching host key type found", "ssh_no_matching_hostkey"),
+    (r"no matching mac found", "ssh_no_matching_mac"),
+    # ("no such identity" is not read: ssh says it for each DEFAULT key file that does not
+    # exist, since `ssh -G` prints those and they are passed on like any other)
+    (r"load key |bad permissions|unprotected private key", "ssh_key_file"),
+    (r"certificate", "ssh_certificate"),
+    (r"host key verification failed|host identification has changed|host key is known", "ssh_host_key"),
+    (r"could not resolve hostname", "ssh_resolve"),
+    (r"connection refused", "ssh_refused"),
+    (r"timed out", "ssh_timeout"),
+    (r"no route to host|network is unreachable", "ssh_unreachable"),
+    (r"too many authentication failures", "ssh_auth_too_many"),
+    (r"agent refused|sign_and_send_pubkey", "ssh_agent"),
+    (r"permission denied", "ssh_auth"),
+    (r"env var .* has no value|invalid environment expansion", "ssh_env_unset"),
+    (r"bad configuration option|unsupported option|command-line: line|command-line line", "ssh_option"),
+    (r"stdio forwarding failed|administratively prohibited|open failed", "ssh_jump_refused"),
+    (r"connection (closed|reset) by|kex_exchange_identification", "ssh_closed"),
+    (r"^(?!no such identity).*(not found|no such file or directory)", "remote_command"),
+)
+SSH_CAUSES = tuple((re.compile(p), w) for p, w in SSH_CAUSES)
+
+
+def ssh_cause(text, rc):
+    """The cause word for a master that never said HELLO: the first line of
+    its stderr that names one, else ssh_exit_<rc> when it has exited, else
+    timeout (it was still running at HELLO_S)."""
+    for line in text.lower().split("\n"):
+        for pat, word in SSH_CAUSES:
+            if pat.search(line):
+                return word
+    return "timeout" if rc is None else "ssh_exit_%d" % rc
 
 
 def pdeathsig():
@@ -823,39 +1090,69 @@ def state_dir():
 
 # ─────────────────────────────── probe ────────────────────────────────────
 
-def probe(key, master_pid, nonce, timeout=PROBE_S):
+class _Deadline(Exception):
+    pass
+
+
+def probe(key, master_pid, nonce, timeout=PROBE_S, abort=None):
     """forward=ok, MEASURED: one authenticated request for a floor address
-    through FWD_SOCK; True only on a MAC-verified scope_denied reply."""
+    through FWD_SOCK; "ok" only on a MAC-verified scope_denied reply.
+    `timeout` is ONE deadline for the whole probe (Shielding N-1): a peer
+    that sends a byte now and then cannot hold it longer, whatever it
+    sends; that reads "deadline". abort() is asked every PROBE_SLICE_S and
+    ends the probe at once ("aborted") when it answers true."""
+    end = time.monotonic() + timeout
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
-    s.settimeout(timeout)
     try:
+        s.settimeout(max(0.001, timeout))
         s.connect(FWD_SOCK)
         pid, uid, _g = struct.unpack("iII", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         if uid != os.getuid() or (master_pid is not None and pid != master_pid):
             return "peercred"
-        chal = recv_n(s, 4 + 2 * NONCE_LEN)
+        chal = recv_n(s, 4 + 2 * NONCE_LEN, end, abort)
         if chal[:4] != C_MAGIC or chal[4:4 + NONCE_LEN] != nonce:
             return "challenge"
         fn = os.urandom(NONCE_LEN)
         body = (T_MAGIC + struct.pack(">I", 0) + fn + bytes((1, 4)) + socket.inet_aton(FLOOR_PROBE[0])
                 + struct.pack(">H", FLOOR_PROBE[1]))
+        s.settimeout(max(0.001, end - time.monotonic()))
         s.sendall(body + mac16(key, L_REQ, chal, body))
-        r = recv_n(s, 14 + MAC_LEN)
+        r = recv_n(s, 14 + MAC_LEN, end, abort)
         if len(r) < 14 + MAC_LEN or r[:4] != R_MAGIC:
             return "reply"
         if not hmac.compare_digest(r[14:], mac16(key, L_REP, chal, fn, r[:14])):
             return "reply_mac"
         return "ok" if r[8] == 4 else "status_%d" % r[8]
+    except _Deadline as e:
+        return str(e)
     except OSError as e:
         return "connect:%s" % errno.errorcode.get(e.errno, type(e).__name__)
     finally:
         s.close()
 
 
-def recv_n(s, n):
+PROBE_SLICE_S = 0.25
+
+
+def recv_n(s, n, end=None, abort=None):
+    """Up to n bytes (fewer on EOF). With `end` (a monotonic time) the whole
+    read stops there, raising _Deadline("deadline"), however slowly the
+    bytes arrive; abort() true raises _Deadline("aborted")."""
     out = b""
     while len(out) < n:
-        b = s.recv(n - len(out))
+        if end is not None:
+            left = end - time.monotonic()
+            if abort is not None and abort():
+                raise _Deadline("aborted")
+            if left <= 0:
+                raise _Deadline("deadline")
+            s.settimeout(min(left, PROBE_SLICE_S))
+        try:
+            b = s.recv(n - len(out))
+        except socket.timeout:
+            if end is None:
+                raise
+            continue
         if not b:
             break
         out += b
@@ -885,7 +1182,8 @@ class Tunnel:
         self.ping_t, self.status_t, self.poll_t = 0.0, 0.0, 0.0
         self.closing, self.stop_sig = False, None
         self.close_dl, self.pong_mono, self.garbage, self.oversize = None, None, 0, False
-        self.nb, self.pinned = None, None
+        self.nb, self.pinned, self.pinned_ino = None, None, None
+        self.warn = []                        # G6: warned and recorded, not refused
 
     # ── status ──
     def write_status(self, force=False):
@@ -898,6 +1196,7 @@ class Tunnel:
                "t": round(time.time(), 3), "updated": utc(), "state": self.state, "reason": self.reason,
                "master_pid": self.ssh.pid if self.ssh else None, "forward": self.forward,
                "helper": self.helper, "scope": self.scope, "window": self.window,
+               "warn": list(self.warn), "env_dropped": env_dropped()[:NAMES_MAX],
                "manifest_digest": self.digest, "build": BUILD}
         data = json.dumps(doc, sort_keys=True, default=lambda o: None) + "\n"
         if len(data.encode()) > STATUS_MAX:
@@ -1053,12 +1352,17 @@ class Tunnel:
         self.flush(block_s=HELLO_S)
         h = self.await_frame(lambda f: f.get("type") in ("HELLO", "BYE"), HELLO_S)
         if h is None or h.get("type") != "HELLO":
-            why = scalar((h or {}).get("why")) or "none"
+            # N-4: the cause, named. The helper's own BYE says why; with no BYE it is ssh's.
+            why = scalar((h or {}).get("why")) or self.no_hello_cause()
             raise Fail("hello:%s:garbage=%d" % (str(why)[:32], self.garbage))
         if h.get("build") != self.digest:
             raise Fail("hello:build_mismatch")
-        if h.get("nondumpable") is not True:           # R-4 / F-D: the helper's own reading
-            raise Fail("hello:dumpable" if h.get("nondumpable") is False else "hello:dumpable_unknown")
+        nd = h.get("nondumpable") if isinstance(h.get("nondumpable"), bool) else None
+        if nd is not True:                             # G6: WARNED and recorded, not refused
+            self.warn.append("helper_dumpable" if nd is False else "helper_dumpable_unknown")
+            sys.stderr.write(WARN_DUMPABLE % ("says it is dumpable" if nd is False
+                                              else "could not read its dumpable state"))
+            sys.stderr.flush()
         nonce, listen = h.get("helper_nonce"), str(h.get("listen", ""))
         try:
             port = int(listen.rsplit(":", 1)[1])
@@ -1070,7 +1374,7 @@ class Tunnel:
         self.hello, self.nb = h, nb
         self.pong_mono = time.monotonic()
         self.helper.update(state="ok", pid=scalar(h.get("pid")), build=self.digest, helper_nonce=nonce,
-                           listen_port=port, tier_b=scalar(h.get("tier_b")), nondumpable=True,
+                           listen_port=port, tier_b=scalar(h.get("tier_b")), nondumpable=nd,
                            last_pong_t=round(time.time(), 3))
         self.send({"type": "KEY", "k": self.key.hex()})
         ack = self.await_frame(lambda f: f.get("type") == "ACK" and f.get("of") == "KEY", 10.0)
@@ -1091,7 +1395,9 @@ class Tunnel:
         why = self.listener_check()
         if why:
             raise Fail("listeners:%s" % why)
-        self.pinned = sorted(master_listeners(self.ssh.pid))   # 6b: the set must not change
+        rows = master_listener_rows(self.ssh.pid)
+        self.pinned = sorted(n for n, _i in rows)             # 6b: the set of NAMES must not change
+        self.pinned_ino = sorted(i for _n, i in rows)         # F-3: nor the SOCKETS behind them
         write_private(TUNNEL_CRED, json.dumps({"v": 1, "key": self.key.hex(), "master_pid": self.ssh.pid,
                                                "helper_nonce": nonce}, sort_keys=True) + "\n", 0o640)
         self.await_frame(lambda f: f.get("type") == "ACK" and f.get("of") == "SCOPE", 2.0) \
@@ -1099,17 +1405,39 @@ class Tunnel:
         self.state = "up"
         self.write_status(force=True)
         sg = self.helper.get("scope_gen")
-        say("SW-TUNNEL tcp up forward=ok helper=ok scope=%s window=%s pid=%d" % (
-            "gen:%s" % sg if sg else "pending", self.window["state"], os.getpid()))
+        nd_ = len(env_dropped())
+        say("SW-TUNNEL tcp up forward=ok helper=ok scope=%s window=%s%s%s pid=%d" % (
+            "gen:%s" % sg if sg else "pending", self.window["state"],
+            "".join(" warn=%s" % w for w in self.warn), " env_dropped=%d" % nd_ if nd_ else "", os.getpid()))
+
+    def no_hello_cause(self):
+        """N-4: why no HELLO came, from the master's stderr (ssh.log)."""
+        rc = None
+        try:
+            rc = self.ssh.wait(1.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        try:
+            fd = os.open(os.path.join(self.sdir, "ssh.log"), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                text = os.read(fd, 1 << 16).decode("utf-8", "replace")
+            finally:
+                os.close(fd)
+        except OSError:
+            text = ""
+        return ssh_cause(text, rc)
 
     def listener_check(self):
         """Step 6b: None, or why the master's listeners are not exactly its
         control socket and FWD_SOCK (and, once pinned, the same two)."""
         try:
-            names = master_listeners(self.ssh.pid)
+            rows = master_listener_rows(self.ssh.pid)
         except (OSError, ValueError):
             return "unreadable"
-        return listener_verdict(names, self.ctl, self.pinned)
+        why = listener_verdict([n for n, _i in rows], self.ctl, self.pinned)
+        if why is None and self.pinned_ino is not None and sorted(i for _n, i in rows) != self.pinned_ino:
+            return "swapped"                  # F-3: the same names on other sockets
+        return why
 
     def data_probe(self):
         """R-5: one authenticated round trip through FWD_SOCK; any
@@ -1117,10 +1445,13 @@ class Tunnel:
         status 5). One retry; None when it answered, else why."""
         res = "none"
         for _ in range(2):
-            res = probe(self.key, self.ssh.pid, self.nb, timeout=LIVE_PROBE_S)
+            res = probe(self.key, self.ssh.pid, self.nb, timeout=LIVE_PROBE_S,
+                        abort=lambda: self.stop_sig is not None)
             if res == "ok" or res.startswith("status_"):
                 self.forward.update(state="ok", checked_t=round(time.time(), 3))
                 return None
+            if self.stop_sig is not None:
+                return None                   # a stop signal ends the probe; the loop acts on it
         self.forward.update(state="fail")
         return res
 
@@ -1259,6 +1590,13 @@ def cmd_tcp(a):
         raise Fail("already_running")
     t = Tunnel(a, paths, sdir)
     t.digest, t.payload = digest, payload
+    dropped = env_dropped()
+    if dropped:                               # F-2: the NAMES, never a value
+        sys.stderr.write("sw-tunnel: WARN: %d environment variable(s) hold a control character and are "
+                         "not given to `ssh -G`: %s%s. A config that expands one of them will not "
+                         "resolve.\n" % (len(dropped), ", ".join(dropped[:NAMES_MAX]),
+                                         ", ..." if len(dropped) > NAMES_MAX else ""))
+        sys.stderr.flush()
 
     def _sig(n, _f):
         t.stop_sig = n
@@ -1295,8 +1633,10 @@ def cmd_check(a):
     except Exception:
         res = "no_cred"
     h, sc, w = st.get("helper") or {}, st.get("scope") or {}, st.get("window") or {}
-    say("SW-TUNNEL tcp check up=yes forward=%s helper=%s scope=%s window=%s" % (
-        res, h.get("state"), "gen:%s" % h["scope_gen"] if h.get("scope_gen") else sc.get("state"), w.get("state")))
+    wn = st.get("warn") if isinstance(st.get("warn"), list) else []
+    say("SW-TUNNEL tcp check up=yes forward=%s helper=%s scope=%s window=%s%s" % (
+        res, h.get("state"), "gen:%s" % h["scope_gen"] if h.get("scope_gen") else sc.get("state"), w.get("state"),
+        "".join(" warn=%s" % scalar(x) for x in wn[:4] if isinstance(scalar(x), str))))
     return 0 if res == "ok" else 1
 
 
@@ -1342,6 +1682,10 @@ def main(argv=None):
             raise Fail("usage:python")
         return cmd_tcp(a)
     except Fail as e:
+        for k, text in HINTS:
+            if str(e).startswith(k):
+                sys.stderr.write("sw-tunnel: %s\n" % text)
+                sys.stderr.flush()
         say("SW-TUNNEL tcp verdict=FAIL reason=%s" % str(e)[:120])
         return 1
 

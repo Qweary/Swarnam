@@ -96,7 +96,11 @@ PermitTunnel yes
 PermitTTY yes
 AcceptEnv SWX_* LC_*
 LogLevel VERBOSE
+TrustedUserCAKeys /run/fx/ca.pub
 """
+# G7: a second sshd in J that speaks ONE cipher, which is not among the client's defaults
+SSHD2_CONFIG = SSHD_CONFIG.replace("Port 22\n", "Port 2222\n").replace(
+    "PidFile /run/sshd-j.pid", "PidFile /run/sshd-j2.pid") + "Ciphers aes128-cbc\n"
 SSH_CONFIG = """Host jb
   HostName 10.201.0.2
   User op
@@ -165,6 +169,39 @@ AGENTCFG = """Host jb
   StrictHostKeyChecking no
   LogLevel ERROR
 """
+# Pentest F-1: the usual jump written as a ProxyCommand. The inner ssh reads a config (here
+# named with -F; an operator's reads ~/.ssh/config), so the hop's own entry applies to it:
+# its local command, and with ClearAllForwardings no its forward.
+PCMDCFG = SSH_CONFIG + "  ProxyCommand /usr/bin/ssh -F /run/fx/ssh_pcmd -W %h:%p hop\n" + """Host hop
+  HostName 10.201.0.2
+  User op
+  IdentityFile /run/fx/client
+  IdentitiesOnly yes
+  UserKnownHostsFile /dev/null
+  StrictHostKeyChecking no
+  ClearAllForwardings no
+""" + HOP_LINES
+# F-1, the hop's side: a ProxyJump whose hop entry carries a ProxyCommand (not an ssh)
+PCMDHOPCFG = JUMPCFG + "  ProxyCommand /usr/bin/touch /run/logs/hop-pcmd-ran\n"
+# Pentest F-2: a key sw-tunnel never carries (ControlPath) expands a variable; the alias has
+# NO IdentityFile and there is no agent, so only a forged `identityfile` line can log in
+ENVNLCFG = AGENTCFG + "  ControlPath /run/home/lop/${SWNL}\n"
+ENVNL_FORGED = "c\nidentityfile /run/fx/client"
+# G7 + Pentest F-4: the key and an explicit certificate, both under ${SWKEYS}; the key is NOT
+# in authorized_keys (only the certificate, signed by the CA sshd trusts, logs in), and the
+# certificate is NOT beside the key (ssh finds <key>-cert.pub by itself)
+G7CERTCFG = """Host jb
+  HostName 10.201.0.2
+  User op
+  IdentityFile ${SWKEYS}/client2
+  CertificateFile ${SWKEYS}/certs/c2-%r.pub
+  IdentitiesOnly yes
+  UserKnownHostsFile /dev/null
+  StrictHostKeyChecking no
+  LogLevel ERROR
+"""
+G7CIPHERCFG = SSH_CONFIG + "  Port 2222\n  Ciphers +aes128-cbc\n"
+ALGO_OPTS = ("HostKeyAlgorithms", "KexAlgorithms", "PubkeyAcceptedAlgorithms", "Ciphers", "MACs")
 # the shim: the dev aid --ssh names. It records the master's argv (the one call with "--"
 # that is neither -G nor -W) so the driver can ask ssh itself what that argv resolves to.
 SHIM = """#!/bin/sh
@@ -245,6 +282,18 @@ def setup():
     shutil.copyfile(FX + "/client.pub", FX + "/authorized_keys")
     os.chmod(FX + "/authorized_keys", 0o644)
     put(FX + "/sshd_config", SSHD_CONFIG)
+    put(FX + "/sshd2_config", SSHD2_CONFIG)
+    # G7: a CA, and a second client key that logs in ONLY with its certificate
+    for k in ("ca", "client2"):
+        sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", FX + "/" + k)
+    sh("ssh-keygen", "-q", "-s", FX + "/ca", "-I", "swsmoke", "-n", "op", FX + "/client2.pub")
+    mkdir(FX + "/certs", 0o755)
+    os.replace(FX + "/client2-cert.pub", FX + "/certs/c2-op.pub")
+    os.chown(FX + "/client2", LOP, LOP)
+    os.chmod(FX + "/client2", 0o600)
+    for n, text in (("pcmd", PCMDCFG), ("pcmdhop", PCMDHOPCFG), ("envnl", ENVNLCFG), ("g7cert", G7CERTCFG),
+                    ("g7cipher", G7CIPHERCFG)):
+        shim(n, text)
     shim("config", SSH_CONFIG)
     os.symlink(FX + "/ssh-config", FX + "/ssh")
     shim("hostile", HOSTILE)
@@ -372,13 +421,13 @@ class Targets:
         c.close()
 
 
-def start_sshd():
-    p = subprocess.Popen(["nsenter", "--net=" + NS_J, "/usr/sbin/sshd", "-D", "-e", "-f", FX + "/sshd_config"],
-                         stdout=subprocess.DEVNULL, stderr=open(LOGS + "/sshd.log", "ab"))
+def start_sshd(cfg="sshd_config", port=22, log="sshd.log"):
+    p = subprocess.Popen(["nsenter", "--net=" + NS_J, "/usr/sbin/sshd", "-D", "-e", "-f", FX + "/" + cfg],
+                         stdout=subprocess.DEVNULL, stderr=open(LOGS + "/" + log, "ab"))
     end = time.monotonic() + 8
     while time.monotonic() < end:
         try:
-            in_ns(NS_J, lambda: socket.create_connection(("10.201.0.2", 22), timeout=0.5).close())
+            in_ns(NS_J, lambda: socket.create_connection(("10.201.0.2", port), timeout=0.5).close())
             return p
         except OSError:
             time.sleep(0.1)
@@ -387,6 +436,7 @@ def start_sshd():
 
 TG = Targets()
 SSHD = start_sshd()
+SSHD2 = start_sshd("sshd2_config", 2222, "sshd2.log")
 LOP_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/run/home/lop", "XDG_RUNTIME_DIR": XDG}
 AS_LOP = ["setpriv", "--reuid=%d" % LOP, "--regid=%d" % LOP, "--clear-groups"]
 # the operator's ssh-agent, holding the client key (not in PROCS: it lives for the whole run)
@@ -459,6 +509,7 @@ def tunnel(prog, extra=(), ssh=FX + "/ssh", wait_line=True, env_extra=None):
     p = subprocess.Popen(["setpriv", "--reuid=%d" % LOP, "--regid=%d" % LOP, "--clear-groups",
                           "python3", "-I", prog, "tcp", "--jumpbox", "jb", "--ssh", ssh]
                          + list(extra), stdout=subprocess.PIPE, stderr=err, env=env)
+    p.errpath = err.name
     err.close()
     PROCS.append(p)
     p.lines = []
@@ -658,6 +709,25 @@ LOSYN = LoSyn()
 def line_of(p):
     """The verdict words of a sw-tunnel line, build stripped."""
     return re.sub(r" (build|pid)=\S+", "", p.line or "")
+
+
+def stderr_of(p):
+    """What sw-tunnel wrote to stderr (the operator's sentences)."""
+    try:
+        with open(p.errpath, "rb") as f:
+            return f.read().decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def master_opts():
+    """The -o option NAMES of the master's argv, as the shim recorded it."""
+    try:
+        with open(LOGS + "/master.argv", "rb") as f:
+            args = [a.decode(errors="replace") for a in f.read().split(b"\0")[:-1]]
+    except OSError:
+        return None
+    return [args[i + 1].split("=", 1)[0] for i, a in enumerate(args[:-1]) if a == "-o"]
 
 
 # ──────────────────────────────── groups ──────────────────────────────────
@@ -1045,6 +1115,8 @@ def jumpbox_listeners():
     hport = (tstatus().get("helper") or {}).get("listen_port")
     names = []
     for a in tcp_listen(SSHD.pid):
+        if a == "10.201.0.2:2222":
+            continue                            # the fixture's second sshd (g7.cipher)
         names.append("sshd" if a == "10.201.0.2:22" else "helper" if a == "127.0.0.1:%s" % hport else "remote:" + a)
     return ",".join(sorted(names)) or "none"
 
@@ -1194,7 +1266,8 @@ def g_cap(prog):
     stop_all()
     p = tunnel(prog, ssh=FX + "/ssh-agentkey")
     finish(p, 40)
-    out["no_agent"] = (line_of(p), "SW-TUNNEL tcp verdict=FAIL reason=hello:none:garbage=0")
+    # Shielding N-4: the failure names its cause (ssh's own "Permission denied")
+    out["no_agent"] = (line_of(p), "SW-TUNNEL tcp verdict=FAIL reason=hello:ssh_auth:garbage=0")
     stop_all()
     s0 = sessions()
     p = tunnel(prog, ssh=FX + "/ssh-nouser")
@@ -1214,11 +1287,17 @@ def g_parser(prog):
     a space after FWD_SOCK's; the control socket's name and a space; its
     name and a newline; a second ctl.<suffix>; and a plain one (the
     control). fwd_replaced holds the space-named path INSTEAD of FWD_SOCK:
-    two listeners, which only reading the whole path tells apart."""
+    two listeners, which only reading the whole path tells apart.
+    fwd_leadspace (Shielding N-5) holds, INSTEAD of FWD_SOCK, a relative
+    name that is a space and then FWD_SOCK's path: two listeners, which
+    only keeping the path's leading space tells apart."""
     TN = load_tn(prog, "ps")
     d = "/run/parser"
     shutil.rmtree(d, ignore_errors=True)
     mkdir(d, 0o700)
+    cwd = "/run/parser-cwd"                 # where the relative name " /run/swarnam-tcp/fwd.sock" is bound
+    twin_dir = cwd + "/ " + os.path.dirname(FWD_SOCK)
+    os.makedirs(twin_dir, exist_ok=True)
     ctl = d + "/ctl"
     code = ("import socket,sys,time\nk=[]\nfor n in sys.argv[1:]:\n s=socket.socket(socket.AF_UNIX);"
             "s.bind(n.encode().decode('unicode_escape'));s.listen(1);k.append(s)\nprint('ready',flush=True)\ntime.sleep(60)\n")
@@ -1227,15 +1306,15 @@ def g_parser(prog):
     for label, held in (("exact", [tmp, FWD_SOCK]), ("fwd_space", [tmp, FWD_SOCK, FWD_SOCK + " x"]),
                         ("fwd_replaced", [tmp, FWD_SOCK + " x"]), ("ctl_space", [tmp, FWD_SOCK, ctl + " evil"]),
                         ("ctl_newline", [tmp, FWD_SOCK, ctl + "\\nevil"]), ("ctl_second", [tmp, FWD_SOCK, ctl + ".x"]),
-                        ("plain", [tmp, FWD_SOCK, d + "/plain"])):
+                        ("plain", [tmp, FWD_SOCK, d + "/plain"]), ("fwd_leadspace", [tmp, " " + FWD_SOCK])):
         for f in os.listdir(d):
             os.unlink(os.path.join(d, f))
-        for f in (FWD_SOCK, FWD_SOCK + " x"):
+        for f in (FWD_SOCK, FWD_SOCK + " x", twin_dir + "/" + os.path.basename(FWD_SOCK)):
             try:
                 os.unlink(f)
             except OSError:
                 pass
-        c = subprocess.Popen(["python3", "-I", "-c", code] + held, stdout=subprocess.PIPE)
+        c = subprocess.Popen(["python3", "-I", "-c", code] + held, stdout=subprocess.PIPE, cwd=cwd)
         c.stdout.readline()
         try:
             names = TN.master_listeners(c.pid)
@@ -1251,7 +1330,7 @@ def g_parser(prog):
         except OSError:
             pass
     return {"fool": (" ".join(res), "exact=none/2 fwd_space=extra/3 fwd_replaced=extra/2 ctl_space=extra/3 "
-                                    "ctl_newline=extra/3 ctl_second=extra/3 plain=extra/3")}
+                                    "ctl_newline=extra/3 ctl_second=extra/3 plain=extra/3 fwd_leadspace=extra/2")}
 
 
 def port_open(port):
@@ -1352,7 +1431,14 @@ def g_rc(prog):
     bash, whose rc (sourced for an sshd command) prints a partial line. The
     bootstrap's leading newline ends it, so the tunnel is up. Without it
     (go-red no_rc_newline) the HELLO line is garbage and the FAIL carries
-    the garbage-line count."""
+    the garbage-line count.
+    preload (operator ruling G6, which FLIPPED this arm): the rc file
+    preloads a prctl that does nothing, so the helper is dumpable and says
+    so. It used to assert a refusal (hello:dumpable, no helper left). It
+    now asserts that the tunnel is UP with the helper running, and that
+    the warning is in all three places an operator or a reader looks: the
+    word warn=helper_dumpable on the up line, helper.nondumpable false and
+    the word in the status file's `warn`, and a sentence on stderr."""
     rc = "/run/home/op/.bashrc"
     set_op_shell("/bin/bash")
     try:
@@ -1364,14 +1450,19 @@ def g_rc(prog):
         # Pentest R-4: the rc file preloads a prctl that does nothing, so the bootstrap's
         # PR_SET_DUMPABLE 0 is undone silently. The helper reads its own state (prctl says
         # non-dumpable, the ownership of its /proc/self/fd says otherwise) and HELLO says
-        # dumpable; sw-tunnel refuses, and no helper is left.
+        # dumpable; sw-tunnel WARNS, records it and goes on (G6).
         put(rc, "export LD_PRELOAD=%s/noprctl.so\n" % FX, 0o644, OP)
         p = tunnel(prog, extra=())
         finish(p, 40)
-        time.sleep(0.5)
-        out["preload"] = ("so=%s %s helper_procs=%d" % ("built" if os.path.exists(FX + "/noprctl.so") else "NOT-BUILT",
-                                                        re.sub(r" scope=\S+ window=\S+", "", line_of(p)), helper_procs()),
-                          "so=built SW-TUNNEL tcp verdict=FAIL reason=hello:dumpable helper_procs=0")
+        time.sleep(1.5)
+        st = tstatus()
+        out["preload"] = ("so=%s %s helper_procs=%d status_nondumpable=%s status_warn=%s stderr_warn=%s" % (
+            "built" if os.path.exists(FX + "/noprctl.so") else "NOT-BUILT",
+            re.sub(r" scope=\S+ window=\S+", "", line_of(p)), helper_procs(),
+            (st.get("helper") or {}).get("nondumpable"), ",".join(st.get("warn") or []) or "none",
+            "yes" if "WARN: the helper says it is dumpable" in stderr_of(p) else "no"),
+            "so=built SW-TUNNEL tcp up forward=ok helper=ok warn=helper_dumpable helper_procs=1 "
+            "status_nondumpable=False status_warn=helper_dumpable stderr_warn=yes")
         return out
     finally:
         try:
@@ -1394,6 +1485,266 @@ def g_dumpable(prog):
                            capture_output=True, timeout=10)
         res.append(r.stdout.decode().strip() or "none")
     return {"fd0": ("procs=%d fd0=%s" % (len(res), ",".join(sorted(res)) or "none"), "procs=1 fd0=PermissionError")}
+
+
+def g_pcmd(prog):
+    """Pentest F-1 (blocking): a ProxyCommand the operator's config sets is
+    REFUSED before any login, with the sentence that says to write a
+    ProxyJump. plain: the usual `ssh -W %h:%p hop`, whose hop entry has a
+    local command and (ClearAllForwardings no) a forward: no login, the
+    hop's command did not run, no laptop listener opened, and stderr names
+    ProxyJump. As first built it was passed as written (go-red
+    proxycommand_passed): the tunnel came up, the hop's local command ran
+    and 127.0.0.1:2226 listened on the laptop. hop: a ProxyJump whose HOP
+    entry sets a ProxyCommand (here not an ssh at all) is refused the same
+    way, and that command never runs. The capability control is cap.jump:
+    the same jump written as ProxyJump is up."""
+    out = {}
+    for f in (LOGS + "/hop-localcmd-ran", LOGS + "/hop-pcmd-ran"):
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    s0 = sessions()
+    p = tunnel(prog, ssh=FX + "/ssh-pcmd", env_extra=HOSTILE_ENV)
+    finish(p, 40)
+    time.sleep(1.0)
+    out["plain"] = ("%s sessions=+%d hop_localcmd=%s laptop_2226=%s hint=%s" % (
+        re.sub(r" scope=\S+ window=\S+", "", line_of(p)), sessions() - s0, os.path.exists(LOGS + "/hop-localcmd-ran"),
+        port_open(2226), "ProxyJump" if "ProxyJump" in stderr_of(p) else "none"),
+        "SW-TUNNEL tcp verdict=FAIL reason=sshcfg:proxycommand sessions=+0 hop_localcmd=False laptop_2226=closed "
+        "hint=ProxyJump")
+    stop_all()
+    s0 = sessions()
+    p = tunnel(prog, ssh=FX + "/ssh-pcmdhop", env_extra=HOSTILE_ENV)
+    finish(p, 40)
+    time.sleep(0.5)
+    out["hop"] = ("%s sessions=+%d hop_pcmd_ran=%s" % (
+        re.sub(r" scope=\S+ window=\S+", "", line_of(p)), sessions() - s0, os.path.exists(LOGS + "/hop-pcmd-ran")),
+        "SW-TUNNEL tcp verdict=FAIL reason=sshcfg:proxycommand sessions=+0 hop_pcmd_ran=False")
+    return out
+
+
+def g_envnl(prog):
+    """Pentest F-2: `ssh -G` expands ${VAR} in ControlPath (a key never
+    carried) and prints the value raw, so a value with a newline writes a
+    line of its own. forged: the variable carries `identityfile <the
+    client key>` for an alias that has NO IdentityFile and no agent. The
+    variable is dropped before `ssh -G` runs, so the forged line no longer
+    appears: the config that expands it does not resolve, no login is
+    made, stderr names the variable and never its value. As first built
+    (go-red no_env_drop) the forged key logged in and the tunnel was up.
+    control: the same config and a clean value cannot log in (it has no
+    key), which is what makes the go-red's `up` the forged line's doing.
+    unrelated: an ordinary config, and a variable with a control character
+    that the config does not use (an exported shell function looks like
+    this): the tunnel is up, says env_dropped=1, and the status file
+    records the NAME only."""
+    out = {}
+    s0 = sessions()
+    p = tunnel(prog, ssh=FX + "/ssh-envnl", env_extra={"SWNL": ENVNL_FORGED})
+    finish(p, 40)
+    err = stderr_of(p)
+    out["forged"] = ("%s sessions=+%d stderr_name=%s stderr_value=%s" % (
+        re.sub(r" scope=\S+ window=\S+", "", line_of(p)), sessions() - s0, "SWNL" if "SWNL" in err else "none",
+        "LEAKED" if "identityfile" in err or "/run/fx/client" in err else "absent"),
+        "SW-TUNNEL tcp verdict=FAIL reason=sshcfg:resolve:rc_255:env_dropped=1 sessions=+0 stderr_name=SWNL "
+        "stderr_value=absent")
+    stop_all()
+    p = tunnel(prog, ssh=FX + "/ssh-envnl", env_extra={"SWNL": "c"})
+    finish(p, 40)
+    out["control"] = (line_of(p), "SW-TUNNEL tcp verdict=FAIL reason=hello:ssh_auth:garbage=0")
+    stop_all()
+    p = tunnel(prog, env_extra={"SWFN": "() {  echo secret-body\n}"})
+    finish(p, 40)
+    time.sleep(1.2)
+    st, err = tstatus(), stderr_of(p)
+    try:
+        with open(STATUS_T) as f:
+            raw = f.read()
+    except OSError:
+        raw = ""
+    out["unrelated"] = ("%s status_names=%s stderr_name=%s value=%s" % (
+        re.sub(r" scope=\S+ window=\S+", "", line_of(p)), ",".join(st.get("env_dropped") or []) or "none",
+        "SWFN" if "SWFN" in err else "none", "LEAKED" if "secret-body" in err + raw else "absent"),
+        "SW-TUNNEL tcp up forward=ok helper=ok env_dropped=1 status_names=SWFN stderr_name=SWFN value=absent")
+    return out
+
+
+def master_unix():
+    """The unix names of the laptop master's own listening sockets (the
+    driver's reading of the table, by the master's socket inodes)."""
+    for pid in pids_of(b"/usr/bin/ssh", LOP):
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                if b"\0-M\0" not in f.read():
+                    continue
+            ino = set()
+            for fd in os.listdir("/proc/%d/fd" % pid):
+                try:
+                    l = os.readlink("/proc/%d/fd/%s" % (pid, fd))
+                except OSError:
+                    continue
+                if l.startswith("socket:["):
+                    ino.add(int(l[8:-1]))
+            return unix_listen(pid, ino)
+        except OSError:
+            continue
+    return []
+
+
+def g_swap(prog):
+    """Pentest F-3: through the control socket the operator's uid CANCELS
+    the real FWD_SOCK forward, adds an unscoped one bound at FWD_SOCK plus
+    a newline and a letter (which the unix table renders as exactly
+    FWD_SOCK), and renames that socket file to FWD_SOCK. The NAMES step 6b
+    reads are unchanged; the socket behind FWD_SOCK's name is another one.
+    The pinned inode set sees it at the next poll: down within 3 s, reason
+    listener_swapped. sw-tunnel is SIGSTOPped across the three steps so
+    that no poll lands between the cancel and the add (which would read
+    listener_missing: a race in the arm, not in the check). As first built
+    (go-red no_inode_pin) the tunnel was still up 3 s later, the swapped
+    forward reaching the target unscoped until the data probe failed."""
+    p = tunnel(prog)
+    hport = (tstatus().get("helper") or {}).get("listen_port") or 0
+    evil = FWD_SOCK + "\nX"
+    os.kill(p.pid, signal.SIGSTOP)
+    try:
+        r1 = subprocess.run(AS_LOP + ["/usr/bin/ssh", "-F", "none", "-S", CTL, "-O", "cancel", "-L",
+                                      "%s:127.0.0.1:%d" % (FWD_SOCK, hport), "jb"], env=LOP_ENV,
+                            capture_output=True, timeout=15)
+        r2 = subprocess.run(AS_LOP + ["/usr/bin/ssh", "-F", "none", "-S", CTL, "-O", "forward", "-L",
+                                      "%s:%s:%d" % (evil, TGT[0], TGT[1]), "jb"], env=LOP_ENV,
+                            capture_output=True, timeout=15)
+        r3 = subprocess.run(AS_LOP + ["python3", "-I", "-c", "import os,sys; os.rename(sys.argv[1], sys.argv[2])",
+                                      evil, FWD_SOCK], env=LOP_ENV, capture_output=True, timeout=10)
+        shown = master_unix().count(FWD_SOCK)       # the MASTER's listeners the table names FWD_SOCK
+    finally:
+        os.kill(p.pid, signal.SIGCONT)
+    t0 = time.monotonic()
+    wait_for(lambda: tstatus().get("state") == "down", 3.0)
+    dt = time.monotonic() - t0
+    st = tstatus()
+    for f in (evil,):
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    return {"rename": ("cancel_rc=%d add_rc=%d rename_rc=%d table_rows_named_fwd=%d tunnel=%s reason=%s within_3s=%s" % (
+        r1.returncode, r2.returncode, r3.returncode, shown, st.get("state"), st.get("reason"),
+        "yes" if dt < 3.0 else "no"),
+        "cancel_rc=0 add_rc=0 rename_rc=0 table_rows_named_fwd=1 tunnel=down reason=listener_swapped within_3s=yes")}
+
+
+def g_g7(prog):
+    """Operator ruling G7: CertificateFile and the algorithm lists are
+    carried from `ssh -G`.
+    cert_env: the key is not in authorized_keys; only its certificate
+    (signed by the CA sshd trusts) logs in, and it is named by an explicit
+    CertificateFile that is not beside the key. Both paths are written
+    with ${SWKEYS} (Pentest F-4: `ssh -G` prints them unexpanded, and the
+    master's environment is scrubbed) and the certificate's with %r, which
+    the master expands. The tunnel is up, and the master was given NO
+    algorithm option: an ordinary config's lists equal this ssh's own
+    defaults and are not carried.
+    env_unset: the same config without the variable is refused before any
+    login, naming the key.
+    cipher: a jumpbox (the second sshd) that speaks one cipher the client
+    does not offer by default, and a config that adds it. The tunnel is
+    up, and Ciphers is the only algorithm option the master was given.
+    Without the carry (go-red no_algo_keys) the failure NAMES its cause:
+    hello:ssh_no_matching_cipher (Shielding N-4)."""
+    out = {}
+
+    def algo():
+        o = master_opts()
+        return "noargv" if o is None else ",".join(x for x in o if x in ALGO_OPTS) or "none"
+    p = tunnel(prog, ssh=FX + "/ssh-g7cert", env_extra={"SWKEYS": FX})
+    finish(p, 40)
+    o = master_opts() or []
+    out["cert_env"] = ("%s cert_opts=%d algo_opts=%s" % (
+        re.sub(r" scope=\S+ window=\S+", "", line_of(p)), o.count("CertificateFile"), algo()),
+        "SW-TUNNEL tcp up forward=ok helper=ok cert_opts=1 algo_opts=none")
+    stop_all()
+    s0 = sessions()
+    p = tunnel(prog, ssh=FX + "/ssh-g7cert")
+    finish(p, 40)
+    out["env_unset"] = ("%s sessions=+%d hint=%s" % (line_of(p), sessions() - s0,
+                                                    "yes" if "is not set" in stderr_of(p) else "no"),
+                        "SW-TUNNEL tcp verdict=FAIL reason=sshcfg:env_unset:identityfile sessions=+0 hint=yes")
+    stop_all()
+    p = tunnel(prog, ssh=FX + "/ssh-g7cipher")
+    finish(p, 40)
+    out["cipher"] = ("%s algo_opts=%s" % (re.sub(r" scope=\S+ window=\S+", "", line_of(p)), algo()),
+                     "SW-TUNNEL tcp up forward=ok helper=ok algo_opts=Ciphers")
+    return out
+
+
+def g_probe(prog):
+    """Shielding N-1, in process (sw-tunnel's own probe, against a peer this
+    driver puts at FWD_SOCK): the probe has ONE deadline. drip: the peer
+    sends one byte of the challenge every half second for 8 s. A 2 s probe
+    is back within 3 s, reading deadline. With a timeout per read (as
+    first built; go-red probe_deadline_per_read) it is held the whole 8 s.
+    silent: a peer that sends nothing reads the same. abort: the stop flag
+    raised 0.3 s into a 30 s probe ends it within a second."""
+    TN = load_tn(prog, "pb")
+    try:
+        os.unlink(FWD_SOCK)
+    except OSError:
+        pass
+    ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ls.bind(FWD_SOCK)
+    ls.listen(4)
+    mode = {"m": "drip"}
+
+    def serve():
+        while True:
+            try:
+                c, _ = ls.accept()
+            except OSError:
+                return
+            threading.Thread(target=one, args=(c, mode["m"]), daemon=True).start()
+
+    def one(c, m):
+        try:
+            if m == "drip":
+                for _ in range(16):
+                    c.sendall(b"S")
+                    time.sleep(0.5)
+            else:
+                time.sleep(12)
+        except OSError:
+            pass
+        c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    res = []
+    try:
+        for m, to in (("drip", 2.0), ("silent", 2.0)):
+            mode["m"] = m
+            t0 = time.monotonic()
+            r = TN.probe(b"k" * 32, os.getpid(), b"n" * 16, timeout=to)
+            res.append("%s=%s/within_3s=%s" % (m, r, time.monotonic() - t0 < 3.0))
+        mode["m"] = "silent"
+        flag = threading.Event()
+        threading.Timer(0.3, flag.set).start()
+        t0 = time.monotonic()
+        r = TN.probe(b"k" * 32, os.getpid(), b"n" * 16, timeout=30.0, abort=flag.is_set)
+        res.append("abort=%s/within_1s=%s" % (r, time.monotonic() - t0 < 1.0))
+    except Exception as e:
+        res.append("error:%s" % type(e).__name__)
+    finally:
+        try:
+            ls.shutdown(socket.SHUT_RDWR)     # wakes the accept, so the listener really goes
+        except OSError:
+            pass
+        ls.close()
+        try:
+            os.unlink(FWD_SOCK)
+        except OSError:
+            pass
+    return {"drip": (" ".join(res), "drip=deadline/within_3s=True silent=deadline/within_3s=True "
+                                    "abort=aborted/within_1s=True")}
 
 
 def load_tn(prog, tag):
@@ -1525,7 +1876,8 @@ GROUPS = {"consts": g_consts, "status": g_status, "contract": g_contract, "refus
           "bootstrap": g_bootstrap, "up": g_up, "b5": g_b5, "forward": g_forward, "drop": g_drop,
           "pdeath": g_pdeath, "closed": g_closed, "closebound": g_closebound, "wedge": g_wedge, "mode": g_mode,
           "stop": g_stop, "hostile": g_hostile, "own": g_own, "lcheck": g_lcheck, "rc": g_rc,
-          "dumpable": g_dumpable, "cap": g_cap, "parser": g_parser, "dataprobe": g_dataprobe}
+          "dumpable": g_dumpable, "cap": g_cap, "parser": g_parser, "dataprobe": g_dataprobe,
+          "pcmd": g_pcmd, "envnl": g_envnl, "swap": g_swap, "g7": g_g7, "probe": g_probe}
 for _k in KIND_LINES:
     GROUPS["k" + _k] = kind_group(_k)
 
@@ -1533,7 +1885,7 @@ F_NONE = [('[self.a.ssh, "-F", "none", "-S", self.ctl, "-O", "forward", "-L",',
            '[self.a.ssh, "-S", self.ctl, "-O", "forward", "-L",', 1),
           ('[self.a.ssh, "-F", "none", "-S", self.ctl, "-O", "exit", self.a.jumpbox]',
            '[self.a.ssh, "-S", self.ctl, "-O", "exit", self.a.jumpbox]', 1)]
-LCHECK = [("        return listener_verdict(names, self.ctl, self.pinned)\n", "        return None\n", 1)]
+LCHECK = [("        why = listener_verdict([n for n, _i in rows], self.ctl, self.pinned)\n", "        return None\n", 1)]
 # G3's layers, one edit each. A go-red that re-admits a channel kind removes EVERY layer
 # that keeps that kind out, and its comment says how many that is.
 A_FNONE = ('    argv = [ssh, "-F", "none", "-M", "-S", ctl]\n', '    argv = [ssh, "-M", "-S", ctl]\n', 1)
@@ -1551,6 +1903,16 @@ A_RCMD = (_TAIL, '            "PermitLocalCommand=no", "RequestTTY=no")\nHOP_OPT
 A_TTY = (_TAIL, '            "PermitLocalCommand=no", "RemoteCommand=none")\nHOP_OPTS', 1)
 A_T = ('    return argv + ["-T", "--", alias, remote_cmd]\n', '    return argv + ["--", alias, remote_cmd]\n', 1)
 A_PIN = ("    if pinned is not None and sorted(names) != pinned:\n", "    if False:\n", 1)
+# F-3: the pinned socket inodes, a further layer behind the pinned names
+A_INOPIN = ("        if why is None and self.pinned_ino is not None and sorted(i for _n, i in rows) != self.pinned_ino:\n",
+            "        if False:\n", 1)
+_PATHLINE = '                ino, _sp, path = p[6].partition(" ")  # the path: all that follows the inode\'s ONE space\n'
+A_FIRSTWORD = (_PATHLINE, '                ino, path = (p[6].split() + [""])[:2]\n', 1)
+# F-1: the refusal removed and the configured command passed as written, as first built (2 edits)
+A_PCMD = [('    if (got.get("proxycommand") or ["none"])[0].strip().lower() != "none":\n'
+           '        raise Fail("sshcfg:proxycommand")\n', '    out["proxycommand"] = got.get("proxycommand", [])\n', 1),
+          ('        return via\n    return None\n', '        return via\n    pc = (res.get("proxycommand") or ["none"])[0]\n'
+           '    return None if pc.lower() == "none" else pc\n', 1)]
 A_OURCTL = ('    argv = [ssh, "-F", "none", "-M", "-S", ctl]\n', '    argv = [ssh]\n', 1)
 
 MUTANTS = [
@@ -1659,25 +2021,27 @@ MUTANTS = [
      [('    opts.append("IdentityAgent=%s" % oq(ia))        # authentication only: ForwardAgent=no is fixed\n', "", 1)]),
     # a missing needed key not refused
     ("no_required_keys", "cap.missing_key",
-     [('    for k in CONN_REQUIRED:\n        if k not in out:\n            raise Fail("sshcfg:missing:%s" % k)\n', "", 1)]),
+     [('        if not out[k]:\n            raise Fail("sshcfg:missing:%s" % k)\n', "", 1)]),
     # FL-R1 = R-2: the unix path read as the line's next word (as first built)
     ("parser_first_word", "parser.fool",
-     [("            p = line.split(None, 7)                 # Num RefCount Protocol Flags Type St Inode [Path]\n",
-       "            p = line.split()\n", 1)]),
+     [A_FIRSTWORD]),
+    # N-5: the path's leading space stripped (as first built)
+    ("parser_strips_leading_space", "parser.fool",
+     [(_PATHLINE, '                ino, path = (p[6].split(None, 1) + [""])[:2]\n', 1)]),
     # FL-R1 = R-2: any ctl.* name accepted, any number of them (as first built)
     ("ctl_prefix_any", "parser.fool",
      [("    for grp in (fwd, ctls):\n        if grp:\n            rest.remove(grp[0])\n",
        "    rest = [n for n in rest if n not in fwd and not n.startswith(cp)]\n", 1)]),
     # both of the above together (step 6b's reader as first built), on real ssh: the
     # space-named forward passes. The pinned set is a further layer and is removed too
-    # (measured: with it in place neither of these two moved) (3 edits, labelled)
+    # (measured: with it in place neither of these two moved), and so are the pinned inodes
+    # behind it (4 edits, labelled)
     ("listeners_as_first_built", "lcheck.space",
-     [A_PIN, ("            p = line.split(None, 7)                 # Num RefCount Protocol Flags Type St Inode [Path]\n",
-       "            p = line.split()\n", 1),
+     [A_PIN, A_INOPIN, A_FIRSTWORD,
       ("    for grp in (fwd, ctls):\n        if grp:\n            rest.remove(grp[0])\n",
        "    rest = [n for n in rest if n not in fwd and not n.startswith(cp)]\n", 1)]),
-    ("ctl_prefix_any_ssh", "lcheck.ctlprefix",          # and the pinned set (2 edits, labelled)
-     [A_PIN, ("    for grp in (fwd, ctls):\n        if grp:\n            rest.remove(grp[0])\n",
+    ("ctl_prefix_any_ssh", "lcheck.ctlprefix",          # and both pinned sets (3 edits, labelled)
+     [A_PIN, A_INOPIN, ("    for grp in (fwd, ctls):\n        if grp:\n            rest.remove(grp[0])\n",
        "    rest = [n for n in rest if n not in fwd and not n.startswith(cp)]\n", 1)]),
     # R-5: the repeated data-path probe removed
     ("no_data_probe", "dataprobe.lo_down", [("                if not self.closing:\n", "                if False:\n", 1)]),
@@ -1686,9 +2050,39 @@ MUTANTS = [
     # R-5: helper_open no longer keyed on the data path's last probe
     ("open_ignores_forward", "contract.forward",
      [('                   and fw.get("state") == "ok" and ct is not None and now_t - ct <= PONG_MAX_S)\n', "                   )\n", 1)]),
-    # R-4 / F-D: HELLO's nondumpable not required
-    ("no_dumpable_refusal", "rc.preload",
-     [('        if h.get("nondumpable") is not True:           # R-4 / F-D: the helper\'s own reading\n', "        if False:\n", 1)]),
+    # G6: the dumpable warning not raised (the up line and the status file say nothing)
+    ("no_dumpable_warn", "rc.preload",
+     [('            self.warn.append("helper_dumpable" if nd is False else "helper_dumpable_unknown")\n',
+       "            pass\n", 1)]),
+    # F-1: a configured ProxyCommand passed as written (for the alias; for a jump hop)
+    ("proxycommand_passed", "pcmd.plain", A_PCMD),
+    ("proxycommand_passed_hop", "pcmd.hop", A_PCMD),
+    # F-2: control-character variables no longer dropped from `ssh -G`'s environment
+    ("no_env_drop", "envnl.forged",
+     [("            if any(ord(c) < 32 or ord(c) == 127 for c in k + v):\n", "            if False:\n", 1)]),
+    # F-3: the socket inodes behind the listeners' names not pinned
+    ("no_inode_pin", "swap.rename", [A_INOPIN]),
+    # F-4: ${VAR} in IdentityFile and CertificateFile passed on unexpanded
+    ("no_env_expand", "g7.cert_env",
+     [("            out[k] = [env_expand(k, v) for v in out[k]]\n", "            pass\n", 1)]),
+    # G7: CertificateFile not carried
+    ("no_certificate_file", "g7.cert_env",
+     [('             ("stricthostkeychecking", "StrictHostKeyChecking", "one"),\n'
+       '             ("certificatefile", "CertificateFile", "many"))\n',
+       '             ("stricthostkeychecking", "StrictHostKeyChecking", "one"))\n', 1)]),
+    # G7: an algorithm list carried even when it equals this ssh's own default
+    ("algo_defaults_carried", "g7.cert_env",
+     [("        if v is None or v == dflt.get(k):\n", "        if v is None:\n", 1)]),
+    # G7: the algorithm lists not carried (and N-4: the failure then names its cause)
+    ("no_algo_keys", "g7.cipher",
+     [('            raise Fail("sshcfg:value:%s" % k)\n        out[k] = [v]\n',
+       '            raise Fail("sshcfg:value:%s" % k)\n', 1)]),
+    # N-4: the cause not read from ssh's stderr (every connection failure reads hello:none)
+    ("cause_unnamed", "cap.no_agent", [(' or self.no_hello_cause()\n', ' or "none"\n', 1)]),
+    # N-1: the probe's timeout applied to each read, not to the probe (as first built)
+    ("probe_deadline_per_read", "probe.drip",
+     [("        chal = recv_n(s, 4 + 2 * NONCE_LEN, end, abort)\n",
+       "        s.settimeout(timeout)\n        chal = recv_n(s, 4 + 2 * NONCE_LEN)\n", 1)]),
 ]
 # the go-reds that run on a fault-injected copy of the mutant
 MUTANT_BASE = {"no_bootstrap_digest": TAMPER, "no_forward_probe": DEADFWD}
@@ -1794,5 +2188,6 @@ if __name__ == "__main__":
         except Exception:
             pass
         stop(SSHD)
+        stop(SSHD2)
         stop(AGENT)
     sys.exit(rc)
