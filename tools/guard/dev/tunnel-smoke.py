@@ -90,6 +90,11 @@ AllowUsers op
 AuthorizedKeysFile /run/fx/authorized_keys
 AllowTcpForwarding yes
 AllowStreamLocalForwarding yes
+AllowAgentForwarding yes
+X11Forwarding yes
+PermitTunnel yes
+PermitTTY yes
+AcceptEnv SWX_* LC_*
 LogLevel VERBOSE
 """
 SSH_CONFIG = """Host jb
@@ -107,14 +112,68 @@ FWD_LINES = """  LocalForward 127.0.0.1:2223 198.51.100.10:8080
   RemoteForward 127.0.0.1:2224 127.0.0.1:9
 """
 FWDCFG = SSH_CONFIG + FWD_LINES
-# Pentest F7: an operator config that would add a pty, a command, an agent and a local
-# command, and (B-1 = F-A) all three kinds of forward
-HOSTILE = SSH_CONFIG + """  RequestTTY force
-  RemoteCommand echo hostile-remote-command
+# Operator ruling G3: EVERY channel kind an operator's ssh config can ask for. One config
+# per kind (so one kind's effect cannot mask another's) and one with all of them.
+FOREIGN_CTL = "/run/home/lop/foreign-ctl"
+KIND_LINES = {
+    "fwd": FWD_LINES,
+    "x11": "  ForwardX11 yes\n  ForwardX11Trusted yes\n",
+    "agent": "  ForwardAgent yes\n",
+    "tun": "  Tunnel yes\n",
+    "gss": "  GSSAPIAuthentication yes\n  GSSAPIDelegateCredentials yes\n",
+    "local": "  PermitLocalCommand yes\n  LocalCommand touch /run/logs/localcmd-ran\n",
+    "env": "  SendEnv SWX_SEND LC_*\n  SetEnv SWX_SET=1\n",
+    "rcmd": "  RemoteCommand echo hostile-remote-command\n",
+    "tty": "  RequestTTY force\n",
+    "ctl": "  ControlMaster auto\n  ControlPath %s\n" % FOREIGN_CTL,
+}
+HOSTILE = SSH_CONFIG + "".join(KIND_LINES[k] for k in KIND_LINES)
+# what the operator's desktop session would hand any ssh it starts
+HOSTILE_ENV = {"DISPLAY": "localhost:77", "XAUTHORITY": "/run/home/lop/.Xauthority", "WAYLAND_DISPLAY": "wayland-0",
+               "SSH_AUTH_SOCK": "/run/home/lop/agent.sock", "LANG": "C.UTF-8", "LC_SWX": "1", "SWX_SEND": "1"}
+FAR_WATCH = ("DISPLAY", "SSH_AUTH_SOCK", "SWX_SEND", "SWX_SET", "LC_SWX", "LANG", "XAUTHORITY", "WAYLAND_DISPLAY")
+# the capability control: an ordinary config, reached through a jump host whose OWN entry is hostile
+HOP_LINES = """  PermitLocalCommand yes
+  LocalCommand touch /run/logs/hop-localcmd-ran
+  ForwardX11 yes
   ForwardAgent yes
-  PermitLocalCommand yes
-  LocalCommand touch /run/fx/localcmd-ran
-""" + FWD_LINES
+  LocalForward 127.0.0.1:2226 127.0.0.1:9
+"""
+JUMPCFG = """Host jb
+  HostName 10.201.0.2
+  Port 22
+  User op
+  IdentityFile /run/fx/client
+  IdentitiesOnly yes
+  UserKnownHostsFile /dev/null
+  StrictHostKeyChecking no
+  LogLevel ERROR
+  ProxyJump hop
+Host hop
+  HostName 10.201.0.2
+  User op
+  IdentityFile /run/fx/client
+  IdentitiesOnly yes
+  UserKnownHostsFile /dev/null
+  StrictHostKeyChecking no
+""" + HOP_LINES
+# the key only in the operator's agent: no IdentityFile for the alias
+AGENTCFG = """Host jb
+  HostName 10.201.0.2
+  User op
+  UserKnownHostsFile /dev/null
+  StrictHostKeyChecking no
+  LogLevel ERROR
+"""
+# the shim: the dev aid --ssh names. It records the master's argv (the one call with "--"
+# that is neither -G nor -W) so the driver can ask ssh itself what that argv resolves to.
+SHIM = """#!/bin/sh
+m=0; x=0
+for a in "$@"; do case "$a" in --) m=1;; -G|-W) x=1;; esac; done
+if [ $m = 1 ] && [ $x = 0 ]; then printf '%%s\\0' "$@" > /run/logs/master.argv; fi
+%sexec /usr/bin/ssh -F /run/fx/ssh_%s "$@"
+"""
+NOPRCTL_C = "int prctl(int o, unsigned long a, unsigned long b, unsigned long c, unsigned long d) { return 0; }\n"
 
 
 def sh(*a):
@@ -141,6 +200,13 @@ def mkdir(d, mode, uid=0, gid=None):
     os.makedirs(d, exist_ok=True)
     os.chown(d, uid, uid if gid is None else gid)
     os.chmod(d, mode)
+
+
+def shim(name, text, pre=""):
+    """An ssh config and the shim that reads it; the shim's path."""
+    put(FX + "/ssh_" + name, text)
+    put(FX + "/ssh-" + name, SHIM % (pre, name), 0o755)
+    return FX + "/ssh-" + name
 
 
 def setup():
@@ -179,12 +245,20 @@ def setup():
     shutil.copyfile(FX + "/client.pub", FX + "/authorized_keys")
     os.chmod(FX + "/authorized_keys", 0o644)
     put(FX + "/sshd_config", SSHD_CONFIG)
-    put(FX + "/ssh_config", SSH_CONFIG)
-    put(FX + "/ssh_hostile", HOSTILE)
-    put(FX + "/ssh_fwdcfg", FWDCFG)
-    put(FX + "/ssh-fwdcfg", "#!/bin/sh\nexec /usr/bin/ssh -F /run/fx/ssh_fwdcfg \"$@\"\n", 0o755)
-    put(FX + "/ssh", "#!/bin/sh\nexec /usr/bin/ssh -F /run/fx/ssh_config \"$@\"\n", 0o755)
-    put(FX + "/ssh-hostile", "#!/bin/sh\nexec /usr/bin/ssh -F /run/fx/ssh_hostile \"$@\"\n", 0o755)
+    shim("config", SSH_CONFIG)
+    os.symlink(FX + "/ssh-config", FX + "/ssh")
+    shim("hostile", HOSTILE)
+    shim("fwdcfg", FWDCFG)
+    for k, lines in KIND_LINES.items():
+        shim("k" + k, SSH_CONFIG + lines)
+    shim("jump", JUMPCFG)
+    shim("agentkey", AGENTCFG)
+    # `ssh -G` whose answer lacks the user (a missing needed key must fail loudly, naming it)
+    shim("nouser", SSH_CONFIG, 'if [ "$1" = -G ]; then /usr/bin/ssh -F /run/fx/ssh_nouser "$@" | grep -v "^user "; exit 0; fi\n')
+    # Pentest R-4: a prctl that does nothing, for an rc file to preload
+    put(FX + "/noprctl.c", NOPRCTL_C)
+    subprocess.run(["gcc", "-shared", "-fPIC", "-o", FX + "/noprctl.so", FX + "/noprctl.c"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for n in ("J", "T"):
         sh("ip", "netns", "add", n)
     sh("ip", "link", "add", "vl", "type", "veth", "peer", "name", "vjl", "netns", "J")
@@ -313,6 +387,17 @@ def start_sshd():
 
 TG = Targets()
 SSHD = start_sshd()
+LOP_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/run/home/lop", "XDG_RUNTIME_DIR": XDG}
+AS_LOP = ["setpriv", "--reuid=%d" % LOP, "--regid=%d" % LOP, "--clear-groups"]
+# the operator's ssh-agent, holding the client key (not in PROCS: it lives for the whole run)
+AGENT = subprocess.Popen(AS_LOP + ["ssh-agent", "-D", "-a", HOSTILE_ENV["SSH_AUTH_SOCK"]], env=LOP_ENV,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for _ in range(50):
+    if os.path.exists(HOSTILE_ENV["SSH_AUTH_SOCK"]):
+        break
+    time.sleep(0.1)
+subprocess.run(AS_LOP + ["ssh-add", "-q", FX + "/client"], env=dict(LOP_ENV, SSH_AUTH_SOCK=HOSTILE_ENV["SSH_AUTH_SOCK"]),
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def sessions():
@@ -362,9 +447,14 @@ def pids_of(pat, uid=None):
     return out
 
 
-def tunnel(prog, extra=(), ssh=FX + "/ssh", wait_line=True):
+def tunnel(prog, extra=(), ssh=FX + "/ssh", wait_line=True, env_extra=None):
     """sw-tunnel tcp as lop; returns the process with .line (its first line)."""
     env = {"PATH": "/usr/bin:/bin", "HOME": "/run/home/lop", "XDG_RUNTIME_DIR": XDG}
+    env.update(env_extra or {})
+    try:
+        os.unlink(LOGS + "/master.argv")
+    except OSError:
+        pass
     err = logfile()
     p = subprocess.Popen(["setpriv", "--reuid=%d" % LOP, "--regid=%d" % LOP, "--clear-groups",
                           "python3", "-I", prog, "tcp", "--jumpbox", "jb", "--ssh", ssh]
@@ -497,7 +587,7 @@ def stop_all():
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline and (helper_procs() or procs(b"/usr/bin/ssh", LOP)):
         time.sleep(0.1)
-    for p in (FWD_SOCK, CRED, CTL, STATUS_T):
+    for p in (FWD_SOCK, CRED, CTL, STATUS_T, FOREIGN_CTL):
         try:
             os.unlink(p)
         except OSError:
@@ -845,9 +935,12 @@ def g_closebound(prog):
 
 
 def g_wedge(prog):
-    """Shielding FL-2: a wedged helper (SIGSTOP, transport alive) sends no
-    PONG; PONG_MAX_S (30 s) after the last one the helper reads unknown and
-    the tunnel is down, reason pong_timeout. Read up to 40 s."""
+    """A wedged helper (SIGSTOP, transport alive) answers neither a data
+    request nor a PING. The data-path probe (Pentest R-5) is what tears the
+    tunnel down first, reason data_probe; behind it, PONG_MAX_S (30 s)
+    after the last PONG, is the PONG timeout (Shielding FL-2), which the
+    go-red no_data_probe shows firing alone (reason pong_timeout, helper
+    unknown). Read up to 40 s."""
     p = tunnel(prog)
     hp = pids_of(b"exec(bytes.fromhex", OP)
     for pid in hp:
@@ -858,9 +951,9 @@ def g_wedge(prog):
     st = tstatus()
     h = st.get("helper") or {}
     return {"pong": ("stopped=%s tunnel=%s reason=%s helper=%s within_40s=%s fwd_sock=%s" % (
-        "yes" if hp else "no", st.get("state"), st.get("reason"), h.get("state"), "yes" if dt < 40.0 else "no",
-        "present" if os.path.lexists(FWD_SOCK) else "absent"),
-        "stopped=yes tunnel=down reason=pong_timeout helper=unknown within_40s=yes fwd_sock=absent")}
+        "yes" if hp else "no", st.get("state"), str(st.get("reason")).split(":")[0], h.get("state"),
+        "yes" if dt < 40.0 else "no", "present" if os.path.lexists(FWD_SOCK) else "absent"),
+        "stopped=yes tunnel=down reason=data_probe helper=gone within_40s=yes fwd_sock=absent")}
 
 
 def g_mode(prog):
@@ -889,12 +982,17 @@ def g_mode(prog):
 
 
 def unix_listen(pid_net, inodes=None):
+    """The driver's own reading of a unix table: (inode, path) per LISTENING
+    row, the path being everything after the seventh field's separator
+    (found by regular expression, not by splitting the line into words)."""
     out = []
-    with open("/proc/%d/net/unix" % pid_net) as f:
-        for line in f.read().splitlines()[1:]:
-            q = line.split()
-            if len(q) > 6 and int(q[3], 16) & 0x10000 and (inodes is None or int(q[6]) in inodes):
-                out.append(q[7] if len(q) > 7 else "-")
+    with open("/proc/%d/net/unix" % pid_net, "rb") as f:
+        rows = f.read().split(b"\n")[1:]
+    for row in rows:
+        m = re.match(rb"\S+ [0-9A-Fa-f]{8} [0-9A-Fa-f]{8} ([0-9A-Fa-f]{8}) [0-9A-Fa-f]{4} [0-9A-Fa-f]{2} +(\d+)(?: (.*))?\Z",
+                     row, re.S)
+        if m and int(m.group(1), 16) & 0x10000 and (inodes is None or int(m.group(2)) in inodes):
+            out.append((m.group(3) or b"").decode(errors="replace"))
     return out
 
 
@@ -933,7 +1031,8 @@ def laptop_listeners():
                 if l.startswith("socket:["):
                     ino.add(int(l[8:-1]))
             for u in unix_listen(pid, ino):
-                names.append("fwd" if u == FWD_SOCK else "ctl" if u.startswith(CTL) else "unix:" + u)
+                names.append("fwd" if u == FWD_SOCK else "ctl" if re.fullmatch(re.escape(CTL) + r"(\.[A-Za-z0-9]+)?", u)
+                             else "unix:" + u.replace(" ", "<sp>"))
             names += ["tcp:" + t for t in tcp_listen(pid, ino)]
         except OSError:
             continue
@@ -950,24 +1049,209 @@ def jumpbox_listeners():
     return ",".join(sorted(names)) or "none"
 
 
-def g_hostile(prog):
-    """Pentest F7 + Shielding B-1 = Pentest F-A: an operator ssh config that
-    asks for a pty, a remote command, agent forwarding, a local command AND
-    a LocalForward, a DynamicForward and a RemoteForward for the alias
-    changes nothing: the tunnel is up, the local command never ran, the
-    laptop master holds exactly its control socket and FWD_SOCK (the
-    driver's own /proc reading) and the jumpbox has no listener but sshd's
-    and the helper's."""
+def helper_far():
+    """What the FAR END got, read from the helper's own process in J: its
+    environment names of interest and whether its stdin is a pty."""
+    pids = pids_of(b"exec(bytes.fromhex", OP)
+    if not pids:
+        return "far_env=nohelper tty=nohelper"
+    names, tty = set(), "no"
     try:
-        os.unlink(FX + "/localcmd-ran")
+        with open("/proc/%d/environ" % pids[0], "rb") as f:
+            names = {kv.split(b"=", 1)[0].decode(errors="replace") for kv in f.read().split(b"\0") if kv}
+        tty = "yes" if os.readlink("/proc/%d/fd/0" % pids[0]).startswith("/dev/pts") else "no"
     except OSError:
-        pass
-    p = tunnel(prog, ssh=FX + "/ssh-hostile")
+        return "far_env=unreadable tty=unreadable"
+    if "USER" not in names and "HOME" not in names:
+        return "far_env=unreadable tty=%s" % tty
+    return "far_env=%s tty=%s" % (",".join(sorted(n for n in names if n in FAR_WATCH)) or "none", tty)
+
+
+def master_envnames():
+    for pid in pids_of(b"/usr/bin/ssh", LOP):
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                if b"\0-M\0" not in f.read():
+                    continue
+            with open("/proc/%d/environ" % pid, "rb") as f:
+                return ",".join(sorted(kv.split(b"=", 1)[0].decode(errors="replace") for kv in f.read().split(b"\0") if kv))
+        except OSError:
+            continue
+    return "nomaster"
+
+
+def effective(cfg):
+    """ssh's OWN resolution of the argv sw-tunnel gave its master (recorded by
+    the shim), under the same config the shim reads: `ssh -G <that argv>`.
+    A config-level reading, not a far-end one; it is there for the kinds
+    this rootless harness cannot exercise end to end (GSSAPI, tun)."""
+    try:
+        with open(LOGS + "/master.argv", "rb") as f:
+            args = [a.decode(errors="replace") for a in f.read().split(b"\0")[:-1]]
+    except OSError:
+        return "noargv"
+    if "--" not in args:
+        return "noargv"
+    args = args[:args.index("--") + 2]
+    r = subprocess.run(AS_LOP + ["/usr/bin/ssh", "-F", FX + "/ssh_" + cfg, "-G"] + args, env=LOP_ENV,
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+    d = {}
+    for line in r.stdout.decode(errors="replace").splitlines():
+        k, _, v = line.partition(" ")
+        d.setdefault(k, []).append(v)
+    one = ("forwardx11", "forwardagent", "tunnel", "gssapidelegatecredentials", "permitlocalcommand", "requesttty")
+    return "%s ctl_is_ours=%s fwd_lines=%d env_lines=%d cmd_lines=%d" % (
+        " ".join("%s=%s" % (k, ",".join(d.get(k, ["-"]))) for k in one), d.get("controlpath") == [CTL],
+        sum(len(d.get(k, [])) for k in ("localforward", "remoteforward", "dynamicforward")),
+        sum(len(d.get(k, [])) for k in ("sendenv", "setenv")),
+        sum(len([v for v in d.get(k, []) if v != "none"]) for k in ("remotecommand", "localcommand")))
+
+
+# master_env: sw-tunnel hands its ssh PATH and HOME (all this harness's environment has of
+# the four names it keeps); PWD is added by the shim's own /bin/sh, not by sw-tunnel.
+CLEAN_CHANNELS = ("SW-TUNNEL tcp up forward=ok helper=ok localcmd=False far_env=none tty=no master_env=HOME,PATH,PWD "
+                  "laptop=ctl,fwd jumpbox=helper,sshd foreign_ctl=absent "
+                  "eff: forwardx11=no forwardagent=no tunnel=false gssapidelegatecredentials=no "
+                  "permitlocalcommand=no requesttty=false ctl_is_ours=True fwd_lines=0 env_lines=0 cmd_lines=0")
+
+
+def channels(prog, cfg):
+    """One start under config `cfg` and the operator's desktop environment,
+    then EVERY channel read: at the far end (the helper's environment and
+    stdin, J's listeners), on the laptop (the local command's mark, the
+    master's environment and listeners, a foreign control socket) and what
+    ssh resolves the master's argv to."""
+    for f in (LOGS + "/localcmd-ran",):
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    p = tunnel(prog, ssh=FX + "/ssh-" + cfg, env_extra=HOSTILE_ENV)
+    finish(p, 40)
+    time.sleep(0.7)
+    return "%s localcmd=%s %s master_env=%s laptop=%s jumpbox=%s foreign_ctl=%s eff: %s" % (
+        re.sub(r" scope=\S+ window=\S+", "", line_of(p)), os.path.exists(LOGS + "/localcmd-ran"), helper_far(),
+        master_envnames(), laptop_listeners(), jumpbox_listeners(),
+        "present" if os.path.lexists(FOREIGN_CTL) else "absent", effective(cfg))
+
+
+def g_hostile(prog):
+    """Operator ruling G3 (Pentest R-1, F7; Shielding B-1 = Pentest F-A): an
+    operator ssh config asking for EVERY channel kind at once (the three
+    forwards, X11 trusted, the agent, a tun device, GSSAPI delegation, a
+    local command, SendEnv and SetEnv, a remote command, a pty, and a
+    foreign ControlMaster/ControlPath), started from a desktop session's
+    environment, yields none of them on the master. Read at the far end
+    where the harness can (see channels)."""
+    return {"config": (channels(prog, "hostile"), CLEAN_CHANNELS)}
+
+
+def kind_group(kind):
+    def g(prog):
+        return {"only": (channels(prog, "k" + kind), CLEAN_CHANNELS)}
+    g.__doc__ = "G3, one channel kind alone (%s): the same reading as hostile.config." % kind
+    return g
+
+
+def g_cap(prog):
+    """G3's capability control: an ordinary config still connects and the
+    tunnel works.
+    jump: HostName, Port, User, IdentityFile and ProxyJump, the jump host's
+    own entry being hostile (a local command, X11, the agent, a forward).
+    Two logins are accepted (the hop's and the target's), a request through
+    the front reaches the target, and the hop's local command never ran:
+    the hop is started by sw-tunnel as `ssh -F none`, not by ssh from the
+    operator's config.
+    agent_key: the key is ONLY in the operator's agent (no IdentityFile):
+    the tunnel is up (the agent socket is passed as IdentityAgent), and the
+    far end has no agent. no_agent: the same with no agent in the
+    environment cannot authenticate.
+    missing_key: an `ssh -G` answer without the user is refused, naming it,
+    before any login."""
+    out = {}
+    for f in (LOGS + "/hop-localcmd-ran",):
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    f = front()
+    s0, a0 = sessions(), TG.acc
+    p = tunnel(prog, ssh=FX + "/ssh-jump", env_extra=HOSTILE_ENV)
+    finish(p, 40)
+    rep, echo = via()
     time.sleep(0.5)
-    return {"config": ("%s localcmd=%s laptop=%s jumpbox=%s" % (
-        re.sub(r" scope=\S+ window=\S+", "", line_of(p)), os.path.exists(FX + "/localcmd-ran"),
-        laptop_listeners(), jumpbox_listeners()),
-        "SW-TUNNEL tcp up forward=ok helper=ok localcmd=False laptop=ctl,fwd jumpbox=helper,sshd")}
+    out["jump"] = ("%s sessions=+%d rep=%s echo=%s acc=%d hop_localcmd=%s %s laptop=%s jumpbox=%s" % (
+        re.sub(r" scope=\S+ window=\S+", "", line_of(p)), sessions() - s0, rep, echo, TG.acc - a0,
+        os.path.exists(LOGS + "/hop-localcmd-ran"), helper_far(), laptop_listeners(), jumpbox_listeners()),
+        "SW-TUNNEL tcp up forward=ok helper=ok sessions=+2 rep=00 echo=True acc=1 hop_localcmd=False "
+        "far_env=none tty=no laptop=ctl,fwd jumpbox=helper,sshd")
+    stop_all()
+    p = tunnel(prog, ssh=FX + "/ssh-agentkey", env_extra={"SSH_AUTH_SOCK": HOSTILE_ENV["SSH_AUTH_SOCK"]})
+    finish(p, 40)
+    time.sleep(0.3)
+    out["agent_key"] = ("%s %s" % (re.sub(r" scope=\S+ window=\S+", "", line_of(p)), helper_far()),
+                        "SW-TUNNEL tcp up forward=ok helper=ok far_env=none tty=no")
+    stop_all()
+    p = tunnel(prog, ssh=FX + "/ssh-agentkey")
+    finish(p, 40)
+    out["no_agent"] = (line_of(p), "SW-TUNNEL tcp verdict=FAIL reason=hello:none:garbage=0")
+    stop_all()
+    s0 = sessions()
+    p = tunnel(prog, ssh=FX + "/ssh-nouser")
+    finish(p, 40)
+    out["missing_key"] = ("%s sessions=+%d" % (line_of(p), sessions() - s0),
+                          "SW-TUNNEL tcp verdict=FAIL reason=sshcfg:missing:user sessions=+0")
+    return out
+
+
+def g_parser(prog):
+    """Shielding FL-R1 = Pentest R-2, hostile inputs aimed at step 6b's
+    reader itself (sw-tunnel's own master_listeners and listener_verdict,
+    in process, against a child that holds the listeners). exact: one
+    control socket under ssh's temporary name and FWD_SOCK read as no
+    finding. Then one more listener each time, named to fool a reader that
+    splits the table line into words or accepts any ctl.* name: a path with
+    a space after FWD_SOCK's; the control socket's name and a space; its
+    name and a newline; a second ctl.<suffix>; and a plain one (the
+    control). fwd_replaced holds the space-named path INSTEAD of FWD_SOCK:
+    two listeners, which only reading the whole path tells apart."""
+    TN = load_tn(prog, "ps")
+    d = "/run/parser"
+    shutil.rmtree(d, ignore_errors=True)
+    mkdir(d, 0o700)
+    ctl = d + "/ctl"
+    code = ("import socket,sys,time\nk=[]\nfor n in sys.argv[1:]:\n s=socket.socket(socket.AF_UNIX);"
+            "s.bind(n.encode().decode('unicode_escape'));s.listen(1);k.append(s)\nprint('ready',flush=True)\ntime.sleep(60)\n")
+    res = []
+    tmp = ctl + ".Ab12Cd34Ef56Gh78"
+    for label, held in (("exact", [tmp, FWD_SOCK]), ("fwd_space", [tmp, FWD_SOCK, FWD_SOCK + " x"]),
+                        ("fwd_replaced", [tmp, FWD_SOCK + " x"]), ("ctl_space", [tmp, FWD_SOCK, ctl + " evil"]),
+                        ("ctl_newline", [tmp, FWD_SOCK, ctl + "\\nevil"]), ("ctl_second", [tmp, FWD_SOCK, ctl + ".x"]),
+                        ("plain", [tmp, FWD_SOCK, d + "/plain"])):
+        for f in os.listdir(d):
+            os.unlink(os.path.join(d, f))
+        for f in (FWD_SOCK, FWD_SOCK + " x"):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        c = subprocess.Popen(["python3", "-I", "-c", code] + held, stdout=subprocess.PIPE)
+        c.stdout.readline()
+        try:
+            names = TN.master_listeners(c.pid)
+            v = TN.listener_verdict(names, ctl)
+            res.append("%s=%s/%d" % (label, "none" if v is None else v.split(":", 1)[0], len(names)))
+        except Exception as e:
+            res.append("%s=error:%s" % (label, type(e).__name__))
+        c.kill()
+        c.wait()
+    for f in (FWD_SOCK, FWD_SOCK + " x"):
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    return {"fool": (" ".join(res), "exact=none/2 fwd_space=extra/3 fwd_replaced=extra/2 ctl_space=extra/3 "
+                                    "ctl_newline=extra/3 ctl_second=extra/3 plain=extra/3")}
 
 
 def port_open(port):
@@ -1005,18 +1289,54 @@ def g_own(prog):
 
 
 def g_lcheck(prog):
-    """Step 6b in the loop: a forward added to the master after start
-    (here through its control socket by the operator's uid) is seen within
-    POLL_S, and the tunnel tears down, reason listener_extra."""
+    """Step 6b in the loop, on real ssh: a forward added to the master
+    after start through its control socket (by the operator's uid) and
+    left in place is seen within POLL_S and the tunnel tears down, reason
+    listener_extra. extra: a TCP forward. space: a unix forward whose path
+    is FWD_SOCK's, a space and a letter (Shielding FL-R1). ctlprefix: a
+    unix forward named <ctl>.x (Pentest R-2). Both of the last two passed
+    the check as first built."""
+    out = {}
+    for sub, spec in (("extra", "127.0.0.1:2225:127.0.0.1:9"), ("space", FWD_SOCK + " x:127.0.0.1:9"),
+                      ("ctlprefix", CTL + ".x:127.0.0.1:9")):
+        p = tunnel(prog)
+        r = subprocess.run(AS_LOP + ["/usr/bin/ssh", "-F", "none", "-S", CTL, "-O", "forward", "-L", spec, "jb"],
+                           env=LOP_ENV, capture_output=True, timeout=15)
+        wait_for(lambda: tstatus().get("state") == "down", 4.0)
+        st = tstatus()
+        out[sub] = ("added_rc=%d tunnel=%s reason=%s" % (r.returncode, st.get("state"), st.get("reason")),
+                    "added_rc=0 tunnel=down reason=listener_extra")
+        stop_all()
+        for f in (FWD_SOCK + " x", CTL + ".x"):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+    return out
+
+
+def g_dataprobe(prog):
+    """Pentest R-5: PONG shows the control channel, not the data path. J's
+    loopback is taken down under a running tunnel: sshd can no longer
+    connect to the helper's listener, while the control channel (the ssh
+    session, over the link) and the helper's PONGs go on. The data-path
+    probe sw-tunnel repeats every REFRESH_S fails, twice, and the tunnel is
+    down within 20 s, reason data_probe. Without it (go-red no_data_probe)
+    the tunnel stays up, its status says the helper is open, and a request
+    gets nothing."""
+    TN = load_tn(prog, "dp")
     p = tunnel(prog)
-    env = {"PATH": "/usr/bin:/bin", "HOME": "/run/home/lop", "XDG_RUNTIME_DIR": XDG}
-    r = subprocess.run(["setpriv", "--reuid=%d" % LOP, "--regid=%d" % LOP, "--clear-groups", "/usr/bin/ssh",
-                        "-F", "none", "-S", CTL, "-O", "forward", "-L", "127.0.0.1:2225:127.0.0.1:9", "jb"],
-                       env=env, capture_output=True, timeout=15)
-    wait_for(lambda: tstatus().get("state") == "down", 4.0)
-    st = tstatus()
-    return {"extra": ("added_rc=%d tunnel=%s reason=%s" % (r.returncode, st.get("state"), st.get("reason")),
-                      "added_rc=0 tunnel=down reason=listener_extra")}
+    before = direct()
+    sh("ip", "-n", "J", "link", "set", "lo", "down")
+    try:
+        wait_for(lambda: tstatus().get("state") == "down", 20.0)
+        st = tstatus()
+        view = TN.consumer_view(st, time.time(), lambda _p: True)
+        got = "before=%s tunnel=%s reason=%s consumer_open=%s direct=%s" % (
+            before, st.get("state"), str(st.get("reason")).split(":")[0], view["helper_open"], direct(timeout=3.0))
+    finally:
+        sh("ip", "-n", "J", "link", "set", "lo", "up")
+    return {"lo_down": (got, "before=0/0 tunnel=down reason=data_probe consumer_open=False direct=no_cred")}
 
 
 def set_op_shell(shell):
@@ -1039,7 +1359,20 @@ def g_rc(prog):
         put(rc, "printf rc-noise-nonl\n", 0o644, OP)
         p = tunnel(prog, extra=())
         finish(p, 40)
-        return {"partial": (re.sub(r" scope=\S+ window=\S+", "", line_of(p)), "SW-TUNNEL tcp up forward=ok helper=ok")}
+        out = {"partial": (re.sub(r" scope=\S+ window=\S+", "", line_of(p)), "SW-TUNNEL tcp up forward=ok helper=ok")}
+        stop_all()
+        # Pentest R-4: the rc file preloads a prctl that does nothing, so the bootstrap's
+        # PR_SET_DUMPABLE 0 is undone silently. The helper reads its own state (prctl says
+        # non-dumpable, the ownership of its /proc/self/fd says otherwise) and HELLO says
+        # dumpable; sw-tunnel refuses, and no helper is left.
+        put(rc, "export LD_PRELOAD=%s/noprctl.so\n" % FX, 0o644, OP)
+        p = tunnel(prog, extra=())
+        finish(p, 40)
+        time.sleep(0.5)
+        out["preload"] = ("so=%s %s helper_procs=%d" % ("built" if os.path.exists(FX + "/noprctl.so") else "NOT-BUILT",
+                                                        re.sub(r" scope=\S+ window=\S+", "", line_of(p)), helper_procs()),
+                          "so=built SW-TUNNEL tcp verdict=FAIL reason=hello:dumpable helper_procs=0")
+        return out
     finally:
         try:
             os.unlink(rc)
@@ -1146,6 +1479,7 @@ def g_contract(prog):
 
     def doc(**kw):
         d = {"state": "up", "t": now, "pid": 1, "window": {"expired": False},
+             "forward": {"state": "ok", "checked_t": now},
              "helper": {"state": "ok", "window": {"expired": False}, "last_pong_t": now}}
         for k, v in kw.items():
             if k == "own":
@@ -1158,6 +1492,10 @@ def g_contract(prog):
                 d["helper"]["state"] = v
             elif k == "age":
                 d["t"] = now - v
+            elif k == "fwd":
+                d["forward"]["state"] = v
+            elif k == "probe":
+                d["forward"]["checked_t"] = now - v
         return d
 
     def r(d):
@@ -1166,8 +1504,11 @@ def g_contract(prog):
     got = "base=%s own_expired=%s helper_expired=%s pong_31s=%s stale_4s=%s unknown=%s missing=%s" % (
         r(doc()), r(doc(own=True)), r(doc(hexp=True)), r(doc(pong=31)), r(doc(age=4)), r(doc(hstate="unknown")),
         r(None))
+    # Pentest R-5: open also needs the data path probed ok, and recently
+    fw = "base=%s forward_fail=%s probe_31s=%s" % (r(doc()), r(doc(fwd="fail")), r(doc(probe=31)))
     return {"own_window": (got, "base=open own_expired=closed helper_expired=closed pong_31s=closed stale_4s=down "
-                                "unknown=gone missing=down")}
+                                "unknown=gone missing=down"),
+            "forward": (fw, "base=open forward_fail=closed probe_31s=closed")}
 
 
 def g_stop(prog):
@@ -1184,13 +1525,33 @@ GROUPS = {"consts": g_consts, "status": g_status, "contract": g_contract, "refus
           "bootstrap": g_bootstrap, "up": g_up, "b5": g_b5, "forward": g_forward, "drop": g_drop,
           "pdeath": g_pdeath, "closed": g_closed, "closebound": g_closebound, "wedge": g_wedge, "mode": g_mode,
           "stop": g_stop, "hostile": g_hostile, "own": g_own, "lcheck": g_lcheck, "rc": g_rc,
-          "dumpable": g_dumpable}
+          "dumpable": g_dumpable, "cap": g_cap, "parser": g_parser, "dataprobe": g_dataprobe}
+for _k in KIND_LINES:
+    GROUPS["k" + _k] = kind_group(_k)
 
 F_NONE = [('[self.a.ssh, "-F", "none", "-S", self.ctl, "-O", "forward", "-L",',
            '[self.a.ssh, "-S", self.ctl, "-O", "forward", "-L",', 1),
           ('[self.a.ssh, "-F", "none", "-S", self.ctl, "-O", "exit", self.a.jumpbox]',
            '[self.a.ssh, "-S", self.ctl, "-O", "exit", self.a.jumpbox]', 1)]
-LCHECK = [("            extra = extra_listeners(self.ssh.pid, self.ctl)\n", "            extra = []\n", 1)]
+LCHECK = [("        return listener_verdict(names, self.ctl, self.pinned)\n", "        return None\n", 1)]
+# G3's layers, one edit each. A go-red that re-admits a channel kind removes EVERY layer
+# that keeps that kind out, and its comment says how many that is.
+A_FNONE = ('    argv = [ssh, "-F", "none", "-M", "-S", ctl]\n', '    argv = [ssh, "-M", "-S", ctl]\n', 1)
+A_ENV = ("preexec_fn=pdeathsig, close_fds=True, env=ssh_env())", "preexec_fn=pdeathsig, close_fds=True)", 1)
+_X11TUN = '            "ForwardX11=no", "ForwardX11Trusted=no", "Tunnel=no",\n            "GSSAPIDelegateCredentials=no",\n'
+A_X11 = (_X11TUN, '            "Tunnel=no",\n            "GSSAPIDelegateCredentials=no",\n', 1)
+A_TUN = (_X11TUN, '            "ForwardX11=no", "ForwardX11Trusted=no",\n            "GSSAPIDelegateCredentials=no",\n', 1)
+A_GSS = ('\n            "GSSAPIDelegateCredentials=no",\n', "\n", 1)
+A_AGENT = ('"StreamLocalBindUnlink=yes", "ForwardAgent=no",', '"StreamLocalBindUnlink=yes",', 1)
+A_CLEAR = ('("ControlPersist=no", "ClearAllForwardings=yes", "ExitOnForwardFailure=yes",',
+           '("ControlPersist=no", "ExitOnForwardFailure=yes",', 1)
+_TAIL = '            "PermitLocalCommand=no", "RemoteCommand=none", "RequestTTY=no")\nHOP_OPTS'
+A_LOCAL = (_TAIL, '            "RemoteCommand=none", "RequestTTY=no")\nHOP_OPTS', 1)
+A_RCMD = (_TAIL, '            "PermitLocalCommand=no", "RequestTTY=no")\nHOP_OPTS', 1)
+A_TTY = (_TAIL, '            "PermitLocalCommand=no", "RemoteCommand=none")\nHOP_OPTS', 1)
+A_T = ('    return argv + ["-T", "--", alias, remote_cmd]\n', '    return argv + ["--", alias, remote_cmd]\n', 1)
+A_PIN = ("    if pinned is not None and sorted(names) != pinned:\n", "    if False:\n", 1)
+A_OURCTL = ('    argv = [ssh, "-F", "none", "-M", "-S", ctl]\n', '    argv = [ssh]\n', 1)
 
 MUTANTS = [
     # TCP-ONLY stays refused: the applied-mode gate removed
@@ -1248,7 +1609,10 @@ MUTANTS = [
     ("open_ignores_own_window", "contract.own_window",
      [('                   and own.get("expired") is False\n', "", 1)]),
     # FL-2: no PONG timeout (the W2 code)
-    ("no_pong_timeout", "wedge.pong", [("            if now - self.pong_mono > PONG_MAX_S:\n", "            if False:\n", 1)]),
+    # (TWO controls removed, labelled: the data-path probe fires first on a wedged helper)
+    ("no_pong_timeout_no_data_probe", "wedge.pong",
+     [("            if now - self.pong_mono > PONG_MAX_S:\n", "            if False:\n", 1),
+      ("                if not self.closing:\n", "                if False:\n", 1)]),
     # FL-2: CLOSE -> BYE unbounded
     ("no_bye_bound", "closebound.bye", [("            if self.closing and now >= self.close_dl:\n", "            if False:\n", 1)]),
     # FL-3: the mode checked at start only (the W2 code)
@@ -1258,10 +1622,73 @@ MUTANTS = [
     ("no_rc_newline", "rc.partial", [('os.write(1,b"\\\\n")\n', "", 1)]),
     # F-D: PR_SET_DUMPABLE 0 removed from the bootstrap
     ("no_dumpable0", "dumpable.fd0", [("    import ctypes;ctypes.CDLL(None).prctl(4,0,0,0,0)\n", "    pass\n", 1)]),
-    ("no_ssh_overrides", "hostile.config",
-     [('            "PermitLocalCommand=no", "RemoteCommand=none", "RequestTTY=no")',
-       '            )', 1),
-      ('    argv += ["-T", self.a.jumpbox,', '    argv += [self.a.jumpbox,', 1)]),
+    # ── G3: each channel kind re-admitted (every layer that keeps it out removed) ──
+    # the forwards: -F none, ClearAllForwardings and the listener check (3 layers)
+    ("readmit_forwards", "kfwd.only", [A_FNONE, A_CLEAR] + LCHECK),
+    # X11: -F none, ForwardX11=no and the scrubbed environment's missing DISPLAY (3 layers)
+    ("readmit_x11", "kx11.only", [A_FNONE, A_X11, A_ENV]),
+    # the agent: -F none and ForwardAgent=no (2 layers)
+    ("readmit_agent", "kagent.only", [A_FNONE, A_AGENT]),
+    # a tun device: -F none, Tunnel=no and ClearAllForwardings, which ssh applies to the tun
+    # request too (measured: with only the first two removed the reading did not move) (3 layers)
+    ("readmit_tunnel", "ktun.only", [A_FNONE, A_TUN, A_CLEAR]),
+    # GSSAPI delegation: -F none and GSSAPIDelegateCredentials=no (2 layers; config-level reading)
+    ("readmit_gss", "kgss.only", [A_FNONE, A_GSS]),
+    # a local command: -F none and PermitLocalCommand=no (2 layers)
+    ("readmit_localcmd", "klocal.only", [A_FNONE, A_LOCAL]),
+    # SetEnv: the deny-list build's one difference, -F none, is its ONLY layer
+    ("deny_list_setenv", "kenv.only", [A_FNONE]),
+    # SendEnv: -F none and the scrubbed environment (2 layers)
+    ("readmit_sendenv", "kenv.only", [A_FNONE, A_ENV]),
+    # a remote command: -F none and RemoteCommand=none (2 layers)
+    ("readmit_remotecmd", "krcmd.only", [A_FNONE, A_RCMD]),
+    # a pty: -F none, RequestTTY=no and -T (3 layers)
+    ("readmit_tty", "ktty.only", [A_FNONE, A_TTY, A_T]),
+    # a foreign ControlMaster/ControlPath: -F none and this program's own -M -S (2 layers, one edit)
+    ("readmit_ctl", "kctl.only", [A_OURCTL]),
+    # the environment alone: the master inherits the operator's desktop environment
+    ("no_env_scrub", "hostile.config", [A_ENV]),
+    # the capability control's jump hop reads the operator's config (-F none and its
+    # PermitLocalCommand=no removed from the hop: 2 layers)
+    ("hop_reads_config", "cap.jump",
+     [('            argv = [ssh, "-F", "none"]\n', '            argv = [ssh]\n', 1),
+      ('            "PermitLocalCommand=no", "RequestTTY=no")\n# the connection keys',
+       '            "RequestTTY=no")\n# the connection keys', 1)]),
+    # the agent socket not passed on: a key held only in the agent cannot authenticate
+    ("no_identity_agent", "cap.agent_key",
+     [('    opts.append("IdentityAgent=%s" % oq(ia))        # authentication only: ForwardAgent=no is fixed\n', "", 1)]),
+    # a missing needed key not refused
+    ("no_required_keys", "cap.missing_key",
+     [('    for k in CONN_REQUIRED:\n        if k not in out:\n            raise Fail("sshcfg:missing:%s" % k)\n', "", 1)]),
+    # FL-R1 = R-2: the unix path read as the line's next word (as first built)
+    ("parser_first_word", "parser.fool",
+     [("            p = line.split(None, 7)                 # Num RefCount Protocol Flags Type St Inode [Path]\n",
+       "            p = line.split()\n", 1)]),
+    # FL-R1 = R-2: any ctl.* name accepted, any number of them (as first built)
+    ("ctl_prefix_any", "parser.fool",
+     [("    for grp in (fwd, ctls):\n        if grp:\n            rest.remove(grp[0])\n",
+       "    rest = [n for n in rest if n not in fwd and not n.startswith(cp)]\n", 1)]),
+    # both of the above together (step 6b's reader as first built), on real ssh: the
+    # space-named forward passes. The pinned set is a further layer and is removed too
+    # (measured: with it in place neither of these two moved) (3 edits, labelled)
+    ("listeners_as_first_built", "lcheck.space",
+     [A_PIN, ("            p = line.split(None, 7)                 # Num RefCount Protocol Flags Type St Inode [Path]\n",
+       "            p = line.split()\n", 1),
+      ("    for grp in (fwd, ctls):\n        if grp:\n            rest.remove(grp[0])\n",
+       "    rest = [n for n in rest if n not in fwd and not n.startswith(cp)]\n", 1)]),
+    ("ctl_prefix_any_ssh", "lcheck.ctlprefix",          # and the pinned set (2 edits, labelled)
+     [A_PIN, ("    for grp in (fwd, ctls):\n        if grp:\n            rest.remove(grp[0])\n",
+       "    rest = [n for n in rest if n not in fwd and not n.startswith(cp)]\n", 1)]),
+    # R-5: the repeated data-path probe removed
+    ("no_data_probe", "dataprobe.lo_down", [("                if not self.closing:\n", "                if False:\n", 1)]),
+    # R-5 behind it: with the probe removed, the PONG timeout is what fires on a wedged helper
+    ("no_data_probe_wedge", "wedge.pong", [("                if not self.closing:\n", "                if False:\n", 1)]),
+    # R-5: helper_open no longer keyed on the data path's last probe
+    ("open_ignores_forward", "contract.forward",
+     [('                   and fw.get("state") == "ok" and ct is not None and now_t - ct <= PONG_MAX_S)\n', "                   )\n", 1)]),
+    # R-4 / F-D: HELLO's nondumpable not required
+    ("no_dumpable_refusal", "rc.preload",
+     [('        if h.get("nondumpable") is not True:           # R-4 / F-D: the helper\'s own reading\n', "        if False:\n", 1)]),
 ]
 # the go-reds that run on a fault-injected copy of the mutant
 MUTANT_BASE = {"no_bootstrap_digest": TAMPER, "no_forward_probe": DEADFWD}
@@ -1367,4 +1794,5 @@ if __name__ == "__main__":
         except Exception:
             pass
         stop(SSHD)
+        stop(AGENT)
     sys.exit(rc)

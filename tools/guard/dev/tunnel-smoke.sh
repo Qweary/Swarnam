@@ -21,7 +21,10 @@
 #
 # Usage: tunnel-smoke.sh [group,...]   (consts status contract refuse bootstrap
 #        up b5 forward drop pdeath closed closebound wedge mode stop hostile own
-#        lcheck rc dumpable; default all)
+#        lcheck rc dumpable cap parser dataprobe, and one per channel kind:
+#        kfwd kx11 kagent ktun kgss klocal kenv krcmd ktty kctl; default all)
+# Needs gcc as well (rc.preload builds a no-op prctl to preload): without it
+# that arm reads so=NOT-BUILT, a MISMATCH.
 # sw-tunnel's root-owned inputs sit under its code constant PREFIX; the driver
 # patches that one line in ITS copy (there is no option for it, FL-8).
 # Last line: TUNNEL-SMOKE verdict=PASS|FAIL arms=<n> mismatches=<n>
@@ -43,7 +46,7 @@ if [ ! -x /usr/sbin/sshd ] || ! command -v ssh >/dev/null; then
   echo "TUNNEL-SMOKE verdict=FAIL arms=0 mismatches=1 reason=no_openssh"
   exit 1
 fi
-timeout 1500 unshare --map-users=0:"$(id -u)":1 --map-users=1:"$SU":4 \
+timeout 2700 unshare --map-users=0:"$(id -u)":1 --map-users=1:"$SU":4 \
   --map-groups=0:"$(id -g)":1 --map-groups=1:"$SG":4 \
   --mount --net --pid --fork --kill-child --mount-proc \
   python3 -I "$W/dev/tunnel-smoke.py" "$W/src" "$W/dev" "${1:-}" 2>"$W/err" | tee "$W/out"
