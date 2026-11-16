@@ -201,6 +201,9 @@ G7CERTCFG = """Host jb
   LogLevel ERROR
 """
 G7CIPHERCFG = SSH_CONFIG + "  Port 2222\n  Ciphers +aes128-cbc\n"
+# Pentest W2 finding 4: a ${...} split across two variables (A=`/c/$`, B=`{HOME}`); neither
+# value holds a ${, the result does, and the master would expand it from its own environment
+ENVSPLITCFG = SSH_CONFIG + "  CertificateFile ${SWA}${SWB}\n"
 ALGO_OPTS = ("HostKeyAlgorithms", "KexAlgorithms", "PubkeyAcceptedAlgorithms", "Ciphers", "MACs")
 # the shim: the dev aid --ssh names. It records the master's argv (the one call with "--"
 # that is neither -G nor -W) so the driver can ask ssh itself what that argv resolves to.
@@ -292,7 +295,7 @@ def setup():
     os.chown(FX + "/client2", LOP, LOP)
     os.chmod(FX + "/client2", 0o600)
     for n, text in (("pcmd", PCMDCFG), ("pcmdhop", PCMDHOPCFG), ("envnl", ENVNLCFG), ("g7cert", G7CERTCFG),
-                    ("g7cipher", G7CIPHERCFG)):
+                    ("g7cipher", G7CIPHERCFG), ("envsplit", ENVSPLITCFG)):
         shim(n, text)
     shim("config", SSH_CONFIG)
     os.symlink(FX + "/ssh-config", FX + "/ssh")
@@ -1680,6 +1683,37 @@ def g_g7(prog):
     return out
 
 
+def master_values(opt):
+    """The values the master's argv gives option `opt`, as the shim recorded it."""
+    try:
+        with open(LOGS + "/master.argv", "rb") as f:
+            args = [a.decode(errors="replace") for a in f.read().split(b"\0")[:-1]]
+    except OSError:
+        return None
+    return [args[i + 1].split("=", 1)[1] for i, a in enumerate(args[:-1])
+            if a == "-o" and args[i + 1].split("=", 1)[0] == opt]
+
+
+def g_envsplit(prog):
+    """Pentest W2 finding 4: `CertificateFile ${SWA}${SWB}` with SWA=`/c/$`
+    and SWB=`{HOME}`. Neither value holds a ${; the expanded result is
+    `/c/${HOME}`, which the master would expand again from its scrubbed
+    environment. The RESULT is tested, so it is refused before any login,
+    naming the key. As first built (go-red env_value_per_variable, the
+    check on each variable's value) the tunnel came up and the master's
+    CertificateFile held `${`. The certificate is not needed to log in
+    (the alias's own key is authorized), which is what lets the go-red
+    come up and SHOW the value the master was given."""
+    s0 = sessions()
+    p = tunnel(prog, ssh=FX + "/ssh-envsplit", env_extra={"SWA": "/c/$", "SWB": "{HOME}"})
+    finish(p, 40)
+    cv = master_values("CertificateFile")
+    return {"split": ("%s sessions=+%d master_cert_ref=%s" % (
+        re.sub(r" scope=\S+ window=\S+", "", line_of(p)), sessions() - s0,
+        "none" if cv is None else ("yes" if any("${" in v for v in cv) else "no")),
+        "SW-TUNNEL tcp verdict=FAIL reason=sshcfg:env_value:certificatefile sessions=+0 master_cert_ref=none")}
+
+
 def g_probe(prog):
     """Shielding N-1, in process (sw-tunnel's own probe, against a peer this
     driver puts at FWD_SOCK): the probe has ONE deadline. drip: the peer
@@ -1877,7 +1911,8 @@ GROUPS = {"consts": g_consts, "status": g_status, "contract": g_contract, "refus
           "pdeath": g_pdeath, "closed": g_closed, "closebound": g_closebound, "wedge": g_wedge, "mode": g_mode,
           "stop": g_stop, "hostile": g_hostile, "own": g_own, "lcheck": g_lcheck, "rc": g_rc,
           "dumpable": g_dumpable, "cap": g_cap, "parser": g_parser, "dataprobe": g_dataprobe,
-          "pcmd": g_pcmd, "envnl": g_envnl, "swap": g_swap, "g7": g_g7, "probe": g_probe}
+          "pcmd": g_pcmd, "envnl": g_envnl, "swap": g_swap, "g7": g_g7, "probe": g_probe,
+          "envsplit": g_envsplit}
 for _k in KIND_LINES:
     GROUPS["k" + _k] = kind_group(_k)
 
@@ -2079,6 +2114,11 @@ MUTANTS = [
        '            raise Fail("sshcfg:value:%s" % k)\n', 1)]),
     # N-4: the cause not read from ssh's stderr (every connection failure reads hello:none)
     ("cause_unnamed", "cap.no_agent", [(' or self.no_hello_cause()\n', ' or "none"\n', 1)]),
+    # W2 finding 4: each variable's value checked for a ${, not the result (as first built)
+    ("env_value_per_variable", "envsplit.split",
+     [("        return x.replace(\"%\", \"%%\")\n    out = ENV_REF.sub(sub, v)\n    if \"${\" in out:\n",
+       "        if \"${\" in x:\n            raise Fail(\"sshcfg:env_value:%s\" % key)\n"
+       "        return x.replace(\"%\", \"%%\")\n    out = ENV_REF.sub(sub, v)\n    if False:\n", 1)]),
     # N-1: the probe's timeout applied to each read, not to the probe (as first built)
     ("probe_deadline_per_read", "probe.drip",
      [("        chal = recv_n(s, 4 + 2 * NONCE_LEN, end, abort)\n",

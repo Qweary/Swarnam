@@ -846,18 +846,22 @@ def env_expand(key, v):
     variable. A percent sign in the variable's value is doubled, since the
     master expands %-tokens in the option afterwards and ssh does not expand
     them in a variable's value. An unset variable (or one dropped for a
-    control character) is refused naming the KEY, as is a value that holds
-    another ${...} (ssh has no way to quote one)."""
+    control character) is refused naming the KEY, as is a RESULT that holds
+    a ${...} (ssh has no way to quote one, and the master would expand it
+    from its scrubbed environment). The result is tested, not each value:
+    `${A}${B}` with A=`/c/$` and B=`{HOME}` holds no ${ in either value and
+    makes one in the result (Pentest W2 finding 4)."""
     env = resolve_env()[0]
 
     def sub(m):
         x = env.get(m.group(1))
         if x is None:
             raise Fail("sshcfg:env_unset:%s" % key)
-        if "${" in x:
-            raise Fail("sshcfg:env_value:%s" % key)
         return x.replace("%", "%%")
-    return ENV_REF.sub(sub, v)
+    out = ENV_REF.sub(sub, v)
+    if "${" in out:
+        raise Fail("sshcfg:env_value:%s" % key)
+    return out
 
 
 def ssh_g(ssh, args, env):
