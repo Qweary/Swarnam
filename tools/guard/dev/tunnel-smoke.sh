@@ -35,6 +35,8 @@
 # at once instead of holding the start (Pentest W2 finding 1). stopstart: a stop
 # signal, or --stop, ends a start held in its HELLO wait or its forward probe
 # within 5 s (Pentest W2 finding 2).
+# envnl.unrelated: a dropped variable's name is not on stderr when the alias
+# resolves; no routine line shares the dumpable WARN's prefix (Shielding B-2).
 # Needs gcc as well (rc.preload builds a no-op prctl to preload): without it
 # that arm reads so=NOT-BUILT, a MISMATCH.
 # sw-tunnel's root-owned inputs sit under its code constant PREFIX; the driver

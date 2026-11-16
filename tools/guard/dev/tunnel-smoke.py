@@ -1578,7 +1578,11 @@ def g_envnl(prog):
     unrelated: an ordinary config, and a variable with a control character
     that the config does not use (an exported shell function looks like
     this): the tunnel is up, says env_dropped=1, and the status file
-    records the NAME only."""
+    records the NAME only. Shielding B-2: stderr says nothing about it
+    (no name, no line with the `sw-tunnel: WARN:` prefix the dumpable
+    warning uses); the names are printed only on a resolution failure,
+    as forged shows. As first built (go-red env_drop_warn_routine) every
+    such start wrote a WARN line naming the variable."""
     out = {}
     s0 = sessions()
     p = tunnel(prog, ssh=FX + "/ssh-envnl", env_extra={"SWNL": ENVNL_FORGED})
@@ -1603,10 +1607,12 @@ def g_envnl(prog):
             raw = f.read()
     except OSError:
         raw = ""
-    out["unrelated"] = ("%s status_names=%s stderr_name=%s value=%s" % (
+    out["unrelated"] = ("%s status_names=%s stderr_name=%s warn_lines=%d value=%s" % (
         re.sub(r" scope=\S+ window=\S+", "", line_of(p)), ",".join(st.get("env_dropped") or []) or "none",
-        "SWFN" if "SWFN" in err else "none", "LEAKED" if "secret-body" in err + raw else "absent"),
-        "SW-TUNNEL tcp up forward=ok helper=ok env_dropped=1 status_names=SWFN stderr_name=SWFN value=absent")
+        "SWFN" if "SWFN" in err else "none", err.count("sw-tunnel: WARN:"),
+        "LEAKED" if "secret-body" in err + raw else "absent"),
+        "SW-TUNNEL tcp up forward=ok helper=ok env_dropped=1 status_names=SWFN stderr_name=none warn_lines=0 "
+        "value=absent")
     return out
 
 
@@ -2281,6 +2287,12 @@ MUTANTS = [
      [("        return x.replace(\"%\", \"%%\")\n    out = ENV_REF.sub(sub, v)\n    if \"${\" in out:\n",
        "        if \"${\" in x:\n            raise Fail(\"sshcfg:env_value:%s\" % key)\n"
        "        return x.replace(\"%\", \"%%\")\n    out = ENV_REF.sub(sub, v)\n    if False:\n", 1)]),
+    # Shielding B-2: the dropped names written as a WARN on every start (as first built)
+    ("env_drop_warn_routine", "envnl.unrelated",
+     [("    t.digest, t.payload = digest, payload\n",
+       "    t.digest, t.payload = digest, payload\n    if env_dropped():\n"
+       "        sys.stderr.write(\"sw-tunnel: WARN: %d environment variable(s) hold a control character: %s\\n\"\n"
+       "                         % (len(env_dropped()), \", \".join(env_dropped())))\n", 1)]),
     # W2 finding 2: the start's waits no longer look for a stop signal (as first built: the
     # await, the flush and the check before -O forward; the probe's abort is a separate go-red)
     ("no_start_signal_check", "stopstart.hello",

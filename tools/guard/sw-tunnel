@@ -63,7 +63,15 @@ And these after them, before the master is started (only `ssh -G` runs):
                       (step 0), which a config that expands one would cause.
   sshcfg:env_unset:<key> / sshcfg:env_value:<key>
                       an IdentityFile or CertificateFile names a ${VAR}
-                      that is not set, or whose value holds another ${...}.
+                      that is not set, or the path once expanded still
+                      holds a ${...} (W2 finding 4).
+  sshcfg:not_regular:<key>
+                      a path in IdentityFile, CertificateFile,
+                      UserKnownHostsFile or GlobalKnownHostsFile exists
+                      and is not a regular file (a FIFO would hold ssh at
+                      its open; W2 finding 1). /dev/null is allowed.
+  signal_during_start a stop signal (or --stop) arrived before the tunnel
+                      was up; the start ended there (W2 finding 2).
   sshcfg:value:<key>  an algorithm list is not a plain comma list of names.
   sshcfg:defaults:*   `ssh -F none -G` (this ssh's own defaults) failed.
   sshcfg:alias_form / sshcfg:proxyjump_form / sshcfg:proxyjump_depth
@@ -94,9 +102,11 @@ THE SEQUENCE (start):
      ${VAR} in some keys and prints the value raw, so a value holding a
      newline would write a line of its own into the output read here.
      Every variable whose name or value holds a control character is
-     dropped before `ssh -G` runs; the NAMES are warned about on stderr and
-     recorded (env_dropped), never a value. A config that expands a
-     dropped variable does not resolve (sshcfg:resolve:*:env_dropped=<n>).
+     dropped before `ssh -G` runs; the NAMES are recorded (env_dropped),
+     never a value, and are printed as a note on stderr only when the
+     alias fails to resolve (Shielding B-2: on an ordinary desktop some
+     are dropped on every start). A config that expands a dropped
+     variable does not resolve (sshcfg:resolve:*:env_dropped=<n>).
      ${VAR} in IdentityFile and CertificateFile, which `ssh -G` prints
      unexpanded, is expanded here from that same environment (Pentest F-4).
   1. The master is `ssh -F none -M -S <ctl>` (no config file is read, the
@@ -485,9 +495,9 @@ HINTS = (
      "sw-tunnel then reaches each hop itself. A ProxyCommand that is not an ssh jump is refused too."),
     ("sshcfg:env_unset",
      "an IdentityFile or CertificateFile names a ${VARIABLE} that is not set (or was dropped for a "
-     "control character; see the WARN above). Export it, or write the path out."),
+     "control character; see the note above). Export it, or write the path out."),
     ("sshcfg:resolve",
-     "`ssh -G <alias>` failed. Run it yourself to see why. If a WARN above names dropped environment "
+     "`ssh -G <alias>` failed. Run it yourself to see why. If a note above names dropped environment "
      "variables, your config expands one of them."),
     ("hello:ssh_", "ssh did not reach the helper; its own words are in ssh.log beside the status file "
                    "($XDG_RUNTIME_DIR/swarnam-tunnel/ssh.log)."),
@@ -1661,13 +1671,6 @@ def cmd_tcp(a):
         raise Fail("already_running")
     t = Tunnel(a, paths, sdir)
     t.digest, t.payload = digest, payload
-    dropped = env_dropped()
-    if dropped:                               # F-2: the NAMES, never a value
-        sys.stderr.write("sw-tunnel: WARN: %d environment variable(s) hold a control character and are "
-                         "not given to `ssh -G`: %s%s. A config that expands one of them will not "
-                         "resolve.\n" % (len(dropped), ", ".join(dropped[:NAMES_MAX]),
-                                         ", ..." if len(dropped) > NAMES_MAX else ""))
-        sys.stderr.flush()
 
     def _sig(n, _f):
         t.stop_sig = n
@@ -1753,6 +1756,16 @@ def main(argv=None):
             raise Fail("usage:python")
         return cmd_tcp(a)
     except Fail as e:
+        dropped = env_dropped() if str(e).startswith("sshcfg:") else []
+        if dropped:
+            # F-2: the NAMES, never a value. Shielding B-2: only on a resolution failure, which
+            # they may explain, and never with the WARN prefix the dumpable warning (G6) uses;
+            # on this host's own environment some are dropped on every start
+            sys.stderr.write("sw-tunnel: note: %d environment variable(s) hold a control character and "
+                             "were not given to `ssh -G`: %s%s. A config that expands one of them does "
+                             "not resolve.\n" % (len(dropped), ", ".join(dropped[:NAMES_MAX]),
+                                                 ", ..." if len(dropped) > NAMES_MAX else ""))
+            sys.stderr.flush()
         for k, text in HINTS:
             if str(e).startswith(k):
                 sys.stderr.write("sw-tunnel: %s\n" % text)
