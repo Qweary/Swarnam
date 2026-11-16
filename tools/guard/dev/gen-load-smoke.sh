@@ -5,6 +5,10 @@
 # a temp dir with its synthetic ruleset replaced by the generated one, and
 # four c1.* arms are injected that load the generated ruleset and mutated
 # copies of it.
+# ns-smoke reaches the guard tree as "$HERE/.." (sw-guard, the modules beside
+# it, units/), so the copy runs from <temp>/dev and the files its arms read
+# there are staged at <temp>/ by name, each compared with its source. A file
+# an arm reads that is not staged is a MISMATCH in ns-smoke, never a skip.
 # The generated ruleset also carries the host-netns output drop (Shielding F1
 # cure a), keyed on dev/nsplan-accounts.json + dev/nsplan-subuid, which match
 # ns-smoke's harness uids, so ns-smoke's f1a.* arms run (they are NOT RUN on
@@ -16,11 +20,13 @@
 # to an unmodified copy.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
+B="$(mktemp -d)"; trap 'rm -rf "$B"' EXIT
+W="$B/dev"
 C1_WANT=4
 F1A_WANT=17
 F9_WANT=14
 die() { echo "GEN-LOAD-SMOKE verdict=FAIL c1_arms=0/$C1_WANT f1a_arms=0/$F1A_WANT f9_arms=0/$F9_WANT reason=$1"; exit 1; }
+mkdir "$W" "$B/units" || die no_stage_dir
 
 gen=$(python3 "$HERE/../sw-guard-gen.py" gen --profile "$HERE/nsplan-profile.yaml" --site "$HERE/nsplan-site.yaml" \
   --prior "$HERE/fixture-prior.json" --route-oracle "$HERE/nsplan-routes.json" --out "$W/gen" \
@@ -28,12 +34,15 @@ gen=$(python3 "$HERE/../sw-guard-gen.py" gen --profile "$HERE/nsplan-profile.yam
 echo "$gen"
 [[ "$gen" == "SW-GEN verdict=PASS"* ]] || die generator_failed
 cp "$HERE/ns-smoke.sh" "$HERE/abi-probe.py" "$HERE/dnsq.py" "$W/" || die copy_failed
+for f in sw-guard sw-ns.py swhost.py swcommon.py swwindow.py sw-guard-gen.py units/unbound-qtype-allow.py; do
+  cp "$HERE/../$f" "$B/$f" && cmp -s "$HERE/../$f" "$B/$f" || die "stage_failed_$f"
+done
 cp "$W/gen/ruleset.nft" "$W/synthetic-ruleset.nft" || die copy_failed
 sed 's/0x00005357/0x00005358/g' "$W/gen/ruleset.nft" > "$W/mut-mark.nft"
 grep -v 'meta mark set ct mark' "$W/gen/ruleset.nft" > "$W/mut-restore.nft"
 sed 's/ip saddr != 169.254.73.2 drop/ip saddr != 169.254.73.999 drop/' "$W/gen/ruleset.nft" > "$W/mut-syntax.nft"
 for f in mut-mark mut-restore mut-syntax; do cmp -s "$W/gen/ruleset.nft" "$W/$f.nft" && die "mutation_${f}_did_not_change_the_file"; done
-chmod 644 "$W"/*.nft; chmod 755 "$W" "$W"/*.sh "$W"/*.py
+chmod 644 "$W"/*.nft; chmod 755 "$B" "$B/units" "$W" "$W"/*.sh "$W"/*.py
 # inject the c1 arms right after C3's load.pass arm
 python3 - "$W/ns-smoke.sh" <<'PY' || die injector_failed
 import sys
