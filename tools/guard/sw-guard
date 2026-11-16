@@ -1831,14 +1831,35 @@ def _write_token(P, tok):
         return False
 
 
+STATE_LOCK_TRY_S = 2
+
+
+def _unlock_state(ns, run):
+    """Release sw-ns's state lock if this process holds it; never raises."""
+    try:
+        if ns is not None:
+            ns.unlock_state(run)
+    except Exception:  # noqa: BLE001 -- bookkeeping must never fail the caller
+        pass
+
+
 def _rerecord_digest(c, locked=False):
     """The flush is a sanctioned ruleset change: record the new live digest so
     the watchdog and verify do not read the close as tampering. Bookkeeping
     AFTER the actions; never waits on apply (a short non-blocking try).
-    locked: the caller (the watchdog tick) already holds apply.lock."""
+    locked: the caller (the watchdog tick) already holds apply.lock.
+    s4e8 (Shielding N5 = Pentest R11): the read, modify and write of sw-ns's
+    state is done under sw-ns's own state lock, taken BEFORE the read, so
+    this never saves a copy it read before another writer's change. The
+    close must never block, so the lock is tried for STATE_LOCK_TRY_S only;
+    without it nothing is written and 0 is returned (the digest is then not
+    re-recorded, exactly as when apply.lock cannot be had)."""
     if locked:
+        ns = None
         try:
             ns = H.ns_module()
+            if ns.lock_state(c.P.run, timeout=STATE_LOCK_TRY_S) is None:
+                return 0
             st = ns.load_state(c.P.run)
             if not st.get("ruleset_tables"):
                 return 0
@@ -1847,6 +1868,8 @@ def _rerecord_digest(c, locked=False):
             return 1
         except Exception:  # noqa: BLE001 -- bookkeeping must never fail the close
             return 0
+        finally:
+            _unlock_state(ns, c.P.run)
     try:
         fd = os.open(c.P.lock, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError:
@@ -1862,12 +1885,17 @@ def _rerecord_digest(c, locked=False):
         else:
             return 0
         ns = H.ns_module()
-        st = ns.load_state(c.P.run)
-        if not st.get("ruleset_tables"):
+        if ns.lock_state(c.P.run, timeout=STATE_LOCK_TRY_S) is None:
             return 0
-        st["ruleset_live_digest"] = ns.live_digest(st["ruleset_tables"])
-        ns.save_state(c.P.run, st)
-        return 1
+        try:
+            st = ns.load_state(c.P.run)
+            if not st.get("ruleset_tables"):
+                return 0
+            st["ruleset_live_digest"] = ns.live_digest(st["ruleset_tables"])
+            ns.save_state(c.P.run, st)
+            return 1
+        finally:
+            _unlock_state(ns, c.P.run)
     except Exception:  # noqa: BLE001 -- bookkeeping must never fail the close
         return 0
     finally:
@@ -2383,13 +2411,21 @@ def restart_holders(c, cfg):
     """Restart stale holders. Returns (restarted, failed, old, new)."""
     ns = H.ns_module()
     P = c.P
-    st = ns.load_state(P.run)
-    rec = read_holder_ident(P)
-    old = dict(st.get("pids") or {})
-    ours = {n: p for n, p in old.items() if holder_ours(p, n, rec)}
-    if ours != old:                    # never let `down` signal a process we did not start
-        st["pids"] = ours
-        ns.save_state(P.run, st)
+    # s4e8 (Shielding N5 = Pentest R11): the read, modify and write of the
+    # state under sw-ns's state lock, taken before the read. It is RELEASED
+    # before `down` and `up` are started below: they are state writers too
+    # and take the same lock themselves.
+    ns.lock_state(P.run)
+    try:
+        st = ns.load_state(P.run)
+        rec = read_holder_ident(P)
+        old = dict(st.get("pids") or {})
+        ours = {n: p for n, p in old.items() if holder_ours(p, n, rec)}
+        if ours != old:                    # never let `down` signal a process we did not start
+            st["pids"] = ours
+            ns.save_state(P.run, st)
+    finally:
+        ns.unlock_state(P.run)
     try:
         if c.dev:
             run(PY + [tool("sw-ns.py"), "down", "--run", P.run], check=False)
