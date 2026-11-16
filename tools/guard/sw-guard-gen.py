@@ -980,6 +980,23 @@ def render_ruleset(m):
             if p["infra"]:
                 t.append(r + " meta l4proto != { tcp, udp } drop")
                 r += " ip saddr . meta l4proto . th sport != @infra4_%s" % p["name"]
+            # s4e8 (operator ruling G9; Pentest PT-R1 = Shielding A-1): the
+            # drops here key on the OUTER source being in comp4, and conntrack
+            # relates an ICMP error to a flow by its INNER header alone. An
+            # error forged with an outer source outside comp4 about a flow
+            # exec holds missed every one of them and, once allow4 was
+            # flushed, the keyed accept above too, so `established,related`
+            # carried it to exec after the close. So: an ICMP packet conntrack
+            # calls related, from a source outside allow4, arriving on any
+            # interface but the internet one, is dropped (after the flush:
+            # from every source). It stands after the keyed accept, so the
+            # window-open errors that accept restores are untouched. Left
+            # open: the same error arriving ON the internet interface
+            # (PROTOCOL.md section 11). Placed after the `r +=` line so the
+            # dev smokes' mutant anchors still land.
+            if p["infra"]:
+                t.append('        oifname "%s" iifname != "%s" ip saddr != @allow4 meta l4proto icmp ct state related drop'
+                         % (L[p["name"]]["veth"], m["inet_if"]))
         t.append(r + " drop")
     t.append("        ct state established,related accept")
     # s4e8 W1 fix (Pentest W1-1): TCP-ONLY has no inbound path to exec (Q7

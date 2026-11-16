@@ -656,6 +656,39 @@ chk c12_fwd_return_order_direct ordered "$(ford "$W/out-direct/ruleset.nft")"
 cp "$W/out-pass/ruleset.nft" "$W/gr-c21.nft"
 chk c12_gored_order_swapped_landed yes "$(mutn "$W/gr-c21.nft" <<<"('$RIC$PDR', '$PDR$RIC', 1)")"
 chk c12_gored_order_swapped_reads_bad BAD "$(ford "$W/gr-c21.nft" | cut -d: -f1)"
+# s4e8 (operator ruling G9; Pentest PT-R1 = Shielding A-1): the related-ICMP
+# drop for a source outside allow4 arriving on any interface but the internet
+# one, rendered in every mode. Its place: AFTER the keyed accept (ahead of it,
+# it would eat the window-open errors the accept restores), after the protocol
+# drop, and AHEAD of `established,related` (after that, it is dead). Read
+# from the text here and from packets in tcp-reach-smoke (`l3i`, `g9`). FL-A
+# does not require it (a drop, not judged).
+G9R='        oifname \"sw-ex0\" iifname != \"fixinet0\" ip saddr != @allow4 meta l4proto icmp ct state related drop\n'
+AGE='        oifname \"sw-ag0\" ip saddr @comp4 drop\n        ct state established,related accept\n'
+chk g9_related_drop_rendered_in_every_mode "1 1 1 1" "$(for d in out-pass out-direct t23 t23t; do grep -c '^        oifname "sw-ex0" iifname != "fixinet0" ip saddr != @allow4 meta l4proto icmp ct state related drop$' "$W/$d/ruleset.nft"; done | tr '\n' ' ' | sed 's/ $//')"
+g9ord() { python3 -c '
+import sys
+t = open(sys.argv[1]).read().split("    chain fwd_return {\n", 1)[1].split("    }\n", 1)[0].split("\n")
+ix = lambda frag: [i for i, l in enumerate(t) if frag in l]
+a, p = ix("ct state related meta l4proto icmp ct original"), ix("meta l4proto != { tcp, udp } drop")
+g, e = ix("ip saddr != @allow4 meta l4proto icmp ct state related drop"), ix("ct state established,related accept")
+ok = len(g) == 1 and len(p) == 1 and len(e) == 1 and len(a) == int(sys.argv[2]) and p[0] < g[0] < e[0] and all(x < g[0] for x in a)
+print("ordered" if ok else "BAD:%s" % [a, p, g, e])' "$1" "$2"; }
+chk g9_fwd_return_order_l3 ordered "$(g9ord "$W/out-pass/ruleset.nft" 1)"
+chk g9_fwd_return_order_direct ordered "$(g9ord "$W/out-direct/ruleset.nft" 1)"
+chk g9_fwd_return_order_tcponly ordered "$(g9ord "$W/t23/ruleset.nft" 0)"
+chk g9_fwd_return_order_tcponly_transparent ordered "$(g9ord "$W/t23t/ruleset.nft" 0)"
+# go-reds, each LANDED: the drop ahead of the keyed accept, after
+# `established`, and not rendered
+cp "$W/out-pass/ruleset.nft" "$W/gr-g9a.nft"
+chk g9_gored_ahead_of_accept_landed yes "$(mutn "$W/gr-g9a.nft" <<<"('$RIC$PDR$G9R', '$G9R$RIC$PDR', 1)")"
+chk g9_gored_ahead_of_accept_reads_bad BAD "$(g9ord "$W/gr-g9a.nft" 1 | cut -d: -f1)"
+cp "$W/out-pass/ruleset.nft" "$W/gr-g9b.nft"
+chk g9_gored_after_established_landed yes "$(mutn "$W/gr-g9b.nft" <<<"('$G9R', '', 1), ('$AGE', '$AGE$G9R', 1)")"
+chk g9_gored_after_established_reads_bad BAD "$(g9ord "$W/gr-g9b.nft" 1 | cut -d: -f1)"
+cp "$W/out-pass/ruleset.nft" "$W/gr-g9c.nft"
+chk g9_gored_not_rendered_landed yes "$(mutn "$W/gr-g9c.nft" <<<"('$G9R', '', 1)")"
+chk g9_gored_not_rendered_reads_bad BAD "$(g9ord "$W/gr-g9c.nft" 1 | cut -d: -f1)"
 # the form's own go-reds, each LANDED: any other shape of that accept, and
 # `ct original` in any other rule, FAILS
 flo c2_related_without_original_key l3 unknown_form 1 <<<"('$RIC', '        oifname \"sw-ex0\" ct state related meta l4proto icmp accept\n', 1)"

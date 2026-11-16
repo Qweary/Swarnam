@@ -509,6 +509,10 @@ RX_PROTO = 253                  # RFC 3692 experimental protocol number
 RX_UDP = (40053, 5300)          # exec's source port, the target's sink port
 RX_UDPI = (40054, 5301)         # the same for the infra flow
 RX_NAMES = ("g0", "g1", "g8", "ir", "it", "ii", "ix", "ie")
+# s4e8 (operator ruling G9; Pentest PT-R1 = Shielding A-1): ICMP errors forged
+# with an OUTER source outside comp4, about the flow to the allowed target
+# (fxt) and about the infra flow (fxi). Read on their own line (`rcnt x`).
+RX_XNAMES = ("fxt", "fxi")
 
 
 def rhold(d, target, infra):
@@ -583,7 +587,7 @@ def _icmp_err(ty, code, isrc, isport, idst, idport):
     return _icmp(ty, code, 1400 if (ty, code) == (3, 4) else 0, inner)
 
 
-def rsend(d, target, router, exec_addr):
+def rsend(d, target, router, exec_addr, outside=None):
     pa, up, pai, upi, _par = open(os.path.join(d, "peer")).read().split()
     up, upi = int(up), int(upi)
     s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
@@ -595,6 +599,12 @@ def rsend(d, target, router, exec_addr):
            (_ip(router, pai, 1, _icmp_err(3, 3, pai, upi, router, RX_UDPI[1])), pai),
            (_ip(router, pa, 1, _icmp_err(3, 1, pa, 1, target, 9)), pa),
            (_ip(router, exec_addr, 1, _icmp(8, 0, 0x53570001, b"echo")), exec_addr)]
+    if outside:
+        # the same two flows, the error's outer source outside comp4: a
+        # time-exceeded about the flow to the allowed target, and a
+        # port-unreachable about the infra flow
+        pk += [(_ip(outside, pa, 1, _icmp_err(11, 0, pa, up, target, RX_UDP[1])), pa),
+               (_ip(outside, pai, 1, _icmp_err(3, 3, pai, upi, router, RX_UDPI[1])), pai)]
     sent = 0
     for _ in range(3):
         for p, dst in pk:
@@ -607,18 +617,19 @@ def rsend(d, target, router, exec_addr):
     print("RSEND sent=%d peer=%s:%d infra_peer=%s:%d" % (sent, pa, up, pai, upi))
 
 
-def rcnt():
+def rcnt(which=""):
     """Exec's own arrival counters (one JSON document on stdin). Every name
-    must be there: a missing table or counter is `unreadable`, never a 0."""
+    must be there: a missing table or counter is `unreadable`, never a 0.
+    `rcnt x` prints the forged-outer-source counters instead."""
     try:
         got = {x["counter"]["name"]: int(x["counter"]["packets"])
                for x in json.loads(sys.stdin.read())["nftables"] if "counter" in x}
     except (ValueError, KeyError, TypeError):
         got = {}
-    if any(k not in got for k in RX_NAMES):
+    if any(k not in got for k in RX_NAMES + RX_XNAMES):
         print("RCNT unreadable")
         return
-    print(" ".join("%s=%d" % (k, got[k]) for k in RX_NAMES))
+    print(" ".join("%s=%d" % (k, got[k]) for k in (RX_XNAMES if which == "x" else RX_NAMES)))
 
 
 def main():
@@ -644,7 +655,7 @@ def main():
     elif cmd == "rsend":
         rsend(*args)
     elif cmd == "rcnt":
-        rcnt()
+        rcnt(*args)
     elif cmd == "fence":
         fence(*args)
     elif cmd == "fill":

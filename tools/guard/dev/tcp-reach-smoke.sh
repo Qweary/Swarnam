@@ -77,6 +77,23 @@
 #              drops: ir lost in the window, the composition defect) and
 #              `crel` (the accept without its key: ir, it and ii arrive
 #              after the flush).
+#   s4e8 (operator ruling G9; Pentest PT-R1 = Shielding A-1), same runs:
+#              the drops above key on the error's OUTER source being in
+#              comp4, and conntrack relates an ICMP error by its INNER
+#              header alone. So the competition side also sends two errors
+#              forged from 192.0.2.77, an address OUTSIDE comp4 (it arrives
+#              on the competition link; the smoke sets rp_filter 0): a
+#              time-exceeded about the flow to the allowed target (fxt) and
+#              a port-unreachable about the infra flow (fxi), read on their
+#              own line (RXPREX, RXPOSTX). With the window open fxt arrives
+#              (the keyed accept; the PRE control of this instrument) and
+#              fxi does not (the G9 drop: a capability cost, section 11);
+#              after the flush both read 0. Go-red `g9` (the G9 drop not
+#              rendered, which is the chain as it stood at 2afc37a): fxt and
+#              fxi arrive with the window open AND after the flush, while
+#              every comp4-source reading stays as in `l3i`. Not sent here:
+#              the same error arriving on the INTERNET interface, which the
+#              G9 drop exempts (no arm, no positive control: unmeasured).
 #
 #   ARRIVALS   (s4e8) every B and D probe reads a ROUND TRIP, and fwd_return's
 #              source drop now cuts the competition's replies after the
@@ -195,6 +212,8 @@ table inet trs_rx {
     counter ii { }
     counter ix { }
     counter ie { }
+    counter fxt { }
+    counter fxi { }
     chain in {
         type filter hook input priority -300; policy accept;
         ip saddr 203.0.113.20 meta l4proto 253 ip length 20 counter name g0
@@ -206,6 +225,8 @@ table inet trs_rx {
         ip saddr 198.18.10.20 icmp type destination-unreachable icmp code 3 counter name ii
         ip saddr 198.18.10.20 icmp type destination-unreachable icmp code 1 counter name ix
         ip saddr 198.18.10.20 icmp type echo-request counter name ie
+        ip saddr 192.0.2.77 icmp type time-exceeded counter name fxt
+        ip saddr 192.0.2.77 icmp type destination-unreachable icmp code 3 counter name fxi
     }
 }
 EOF
@@ -218,9 +239,11 @@ EOF
     echo "RXHELD held=$([ -e /mnt/rx/held ] && echo 1 || echo 0) peer=$([ -e /mnt/rx/peer ] && echo 1 || echo 0)"
     rx() { # tag: send the return-path packets, then read exec's counters
       $X nft reset counters table inet trs_rx >/dev/null 2>&1
-      echo "$1 $(nsenter -t "$NC" -n $Q rsend /mnt/rx 203.0.113.20 198.18.10.20 169.254.73.2 2>&1 | tail -1)"
+      echo "$1 $(nsenter -t "$NC" -n $Q rsend /mnt/rx 203.0.113.20 198.18.10.20 169.254.73.2 192.0.2.77 2>&1 | tail -1)"
       sleep 0.4
-      echo "PROBE $LBL $1 $($X nft -j reset counters table inet trs_rx 2>/dev/null | $Q rcnt)"; }
+      local J; J=$($X nft -j reset counters table inet trs_rx 2>/dev/null)
+      echo "PROBE $LBL $1 $($Q rcnt <<<"$J")"
+      echo "PROBE $LBL ${1}X $($Q rcnt x <<<"$J")"; }
   fi
   pr() { "$@" 2>&1 | sed "s/^P /PROBE $LBL /"; }
   echo "== A/B"
@@ -471,6 +494,27 @@ arm gored.crel_landed yes "$(mutate "$M11/sw-guard-gen.py" <<'TUP'
 TUP
 )"
 arm gored.crel_generates PASS "$(vd "$(python3 -I "$M11/sw-guard-gen.py" gen "${base[@]}" --site "$W/l3i.yaml" --out "$W/g-crel" --sw-ns "$M11/sw-ns.py" --roe-lint "$ROE" 2>&1)")"
+# s4e8 (G9) go-red, on the l3i site. g9: the related-ICMP drop for a source
+# outside allow4 not rendered (fwd_return as it stood at 2afc37a).
+M12=$(mkmut g9)
+arm gored.g9_landed yes "$(mutate "$M12/sw-guard-gen.py" <<'TUP'
+('            if p["infra"]:\n                t.append(\'        oifname "%s" iifname != "%s" ip saddr != @allow4 meta l4proto icmp ct state related drop\'', '            if False:\n                t.append(\'        oifname "%s" iifname != "%s" ip saddr != @allow4 meta l4proto icmp ct state related drop\''),
+TUP
+)"
+arm gored.g9_generates PASS "$(vd "$(python3 -I "$M12/sw-guard-gen.py" gen "${base[@]}" --site "$W/l3i.yaml" --out "$W/g-g9" --sw-ns "$M12/sw-ns.py" --roe-lint "$ROE" 2>&1)")"
+# the G9 drop: rendered once in the clean render, between the protocol drop
+# and `established`; absent from the mutant's
+g9s() { python3 - "$1" <<'PYG'
+import sys
+t = open(sys.argv[1]).read().split("    chain fwd_return {\n", 1)[1].split("    }\n", 1)[0].split("\n")
+g = [i for i, l in enumerate(t) if l == '        oifname "sw-ex0" iifname != "fixinet0" ip saddr != @allow4 meta l4proto icmp ct state related drop']
+d = [i for i, l in enumerate(t) if " meta l4proto != { tcp, udp } drop" in l]
+e = [i for i, l in enumerate(t) if "ct state established,related accept" in l]
+print(len(g), "placed" if len(g) == 1 and len(d) == 1 and len(e) == 1 and d[0] < g[0] < e[0] else "-")
+PYG
+}
+arm gen.l3i_g9_drop "1 placed" "$(g9s "$W/g-l3i/ruleset.nft")"
+arm gored.g9_drop_absent "0 -" "$(g9s "$W/g-g9/ruleset.nft")"
 # what each render's fwd_return holds: "<related accepts> <protocol drops>
 # <ct original keys> <order>"
 frs() { python3 - "$1" <<'PYF'
@@ -650,13 +694,33 @@ arm $LB.d_exec_internet_still_open OPEN "$(w1 "$(P $LB D_exec_internet)")"
 RXW="RXLOAD rc=0 RXHELD held=1 peer=1"
 rxs() { echo "$(grep -o '^RXLOAD rc=[0-9]*' "$W/run-$1.out") $(grep '^RXHELD ' "$W/run-$1.out")"; }
 arm $LB.rx_loaded_and_held "$RXW" "$(rxs $LB)"
-arm $LB.rx_sent_both_times "27 27" "$(grep -o '^RXPRE RSEND sent=[0-9]*' "$W/run-$LB.out" | cut -d= -f2) $(grep -o '^RXPOST RSEND sent=[0-9]*' "$W/run-$LB.out" | cut -d= -f2)"
+arm $LB.rx_sent_both_times "33 33" "$(grep -o '^RXPRE RSEND sent=[0-9]*' "$W/run-$LB.out" | cut -d= -f2) $(grep -o '^RXPOST RSEND sent=[0-9]*' "$W/run-$LB.out" | cut -d= -f2)"
 arm $LB.rxpre_window_open "g0=3 g1=3 g8=3 ir=6 it=3 ii=0 ix=0 ie=0" "$(P $LB RXPRE)"
 arm $LB.rxpost_after_flush "g0=0 g1=0 g8=0 ir=0 it=0 ii=0 ix=0 ie=0" "$(P $LB RXPOST)"
 # the generic flow's conntrack entry is still there after the flush (the
 # close flushes none), so the 0s above are the rules', not an expired flow's
 # (read with the conntrack tool; the rootless /proc/net/nf_conntrack is not
 # readable. Without the tool this arm reads no-conntrack-tool, a MISMATCH)
+arm $LB.rx_generic_flow_still_tracked 1 "$(grep '^RXHOLD ' "$W/run-$LB.out" | cut -d' ' -f2)"
+# s4e8 (G9): ICMP errors forged from a source OUTSIDE comp4. Window open, the
+# one about the flow to the allowed target arrives (the keyed accept: the PRE
+# control, above 0) and the one about the infra flow does not (the G9 drop;
+# before it, that error arrived: a capability cost). After the flush both
+# read 0, with the flows still tracked (the arm above).
+arm $LB.rxpre_forged_outside_comp4 "fxt=3 fxi=0" "$(P $LB RXPREX)"
+arm $LB.rxpost_forged_outside_comp4_after_flush "fxt=0 fxi=0" "$(P $LB RXPOSTX)"
+
+echo "== go-red G9: the related-ICMP drop for a source outside allow4 not rendered (fwd_return at 2afc37a)"
+LB=g9; RUNOUT=$(runit $LB "$W/g-g9/ruleset.nft" "$W/g-g9/plan.json" "$M12" 0 2); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"
+arm $LB.rx_loaded_and_held "$RXW" "$(rxs $LB)"
+arm $LB.close_reads_clean "flush_failed=0 left=0 fl1_mismatch=0" "$(grep -o 'flush_failed=[0-9]* left=[0-9]* fl1_mismatch=[0-9]*' "$W/run-$LB.out")"
+# the forged errors arrive with the window open (fxi too: no rule takes it) ...
+arm $LB.gored_rxpre_forged_outside_comp4_arrives "fxt=3 fxi=3" "$(P $LB RXPREX)"
+# ... and AFTER the flush, through `established,related`: PT-R1
+arm $LB.gored_rxpost_forged_outside_comp4_arrives "fxt=3 fxi=3" "$(P $LB RXPOSTX)"
+# the comp4-source readings do not depend on the G9 drop
+arm $LB.rxpre_window_open "g0=3 g1=3 g8=3 ir=6 it=3 ii=0 ix=0 ie=0" "$(P $LB RXPRE)"
+arm $LB.rxpost_after_flush "g0=0 g1=0 g8=0 ir=0 it=0 ii=0 ix=0 ie=0" "$(P $LB RXPOST)"
 arm $LB.rx_generic_flow_still_tracked 1 "$(grep '^RXHOLD ' "$W/run-$LB.out" | cut -d' ' -f2)"
 
 echo "== go-red PT-C1 and PT-C2: neither rule rendered (fwd_return as it stood)"
