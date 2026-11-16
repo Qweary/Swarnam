@@ -14,10 +14,15 @@ pt-w1/bin: srv.py, cli.py, closeprobe.py) and Shielding's front-out probe
                                            or the process holding it exits (kill), right
                                            after queueing data past the flush (Pentest R2)
     echo <addr> <port> <dir>               exec-to-front: one echo before, one after the flush
+    ustream <addr> <port> <dir>            server-to-client UDP datagrams across a flush, on a
+                                           flow the client opened (s4e8, Pentest R10)
     fence <guard-dir> <plan.json>          load sw-ns's DNS fence for the plan
     fill <guard-dir>                       give every reach set the close finds an element
     flush <guard-dir> <dir>                the close's flush (sw-guard's own set discovery
                                            and flush commands), then touch <dir>/flushed
+    arr                                    stdin: `nft -j reset counters` output of the
+                                           competition-side hosts; prints the packets that
+                                           ARRIVED there: tcp=<n> udp=<n> icmp=<n>
 
 Stream protocol (Shielding's, shd-w1/p/fr): the client sends STREAM; the
 server sends exactly BLOCK bytes, then waits for <dir>/flushed and sends for
@@ -33,6 +38,13 @@ socket (close) or exits the forked process that alone holds it (kill), so
 what it queued is sent by the kernel with NO socket owner. The client counts
 every byte after the flag for ORPH_READ_S seconds (post) and whether it saw
 EOF.
+
+UDP stream protocol (s4e8, Pentest R10: what a competition host sends on an
+ESTABLISHED forwarded flow after the close): the client sends USTREAM
+<flag>; the server answers one datagram at once (pre), waits for the flag,
+then sends datagrams to the client's address for SEND_S seconds. The client
+counts the bytes of the first answer (pre), writes <dir>/ready, waits for
+<dir>/flushed and counts every byte for READ_S seconds (post).
 
 Every probe prints exactly one line, so a missing line is visible.
 """
@@ -129,8 +141,23 @@ def serve(specs):
     def udp(addr, port, tag):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.bind((addr, port))
+        def later(a, flag):
+            while not os.path.exists(flag):
+                time.sleep(0.02)
+            t0 = time.time()
+            while time.time() - t0 < SEND_S:
+                try:
+                    s.sendto(b"v" * 1000, a)
+                except OSError:
+                    pass
+                time.sleep(0.01)
         while True:
             d, a = s.recvfrom(2048)
+            if d.startswith(b"USTREAM "):
+                s.sendto(b"u" * 1000, a)
+                threading.Thread(target=later, args=(a, d.split(b" ", 1)[1].decode().strip()),
+                                 daemon=True).start()
+                continue
             s.sendto(("%s-%s" % (tag, a[0])).encode(), a)
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)     # reap the orphan protocol's kill children
     for sp in specs:
@@ -201,7 +228,14 @@ def wait_for(path, limit=30.0):
 
 
 def stream(addr, port, d):
-    s = socket.create_connection((addr, int(port)), timeout=5)
+    try:
+        s = socket.create_connection((addr, int(port)), timeout=5)
+    except OSError as e:
+        # one line and the ready file even when the path is closed (a
+        # go-red reads this; the smoke's wait loop does not stall on it)
+        open(os.path.join(d, "ready"), "w").close()
+        print("STREAM pre=0 post=ERR%s flush_seen=0" % (e.errno if e.errno else "TIMEOUT"))
+        return
     s.recv(200)                                            # banner
     s.sendall(b"STREAM " + os.path.join(d, "flushed").encode())
     pre = 0
@@ -226,6 +260,29 @@ def stream(addr, port, d):
         except OSError:
             break
     print("STREAM pre=%d post=%d flush_seen=%d" % (pre, post, int(ok)))
+
+
+def ustream(addr, port, d):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(3.0)
+    pre = post = 0
+    try:
+        s.sendto(b"USTREAM " + os.path.join(d, "flushed").encode(), (addr, int(port)))
+        pre = len(s.recv(2048))
+    except OSError:
+        pass
+    open(os.path.join(d, "ready"), "w").close()
+    ok = wait_for(os.path.join(d, "flushed"))
+    s.settimeout(0.3)
+    t0 = time.time()
+    while time.time() - t0 < READ_S:
+        try:
+            post += len(s.recv(2048))
+        except socket.timeout:
+            pass
+        except OSError:
+            break
+    print("USTREAM pre=%d post=%d flush_seen=%d" % (pre, post, int(ok)))
 
 
 def orph(addr, port, mode, d):
@@ -389,6 +446,32 @@ def flush(gd, d):
     print("CLOSE sets=%d flush_failed=%d left=%d fl1_mismatch=%d" % (len(found), bad, left, mism))
 
 
+def arr():
+    """Sum the arrival counters (named a_tcp, a_udp, a_icmp) over every JSON
+    document on stdin. A probe reads a ROUND TRIP; this reads DELIVERY, so a
+    one-way path (packets reach the competition, replies cut) is not read
+    as dropped."""
+    n = {"a_tcp": 0, "a_udp": 0, "a_icmp": 0}
+    docs = 0
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            items = json.loads(line)["nftables"]
+        except (ValueError, KeyError):
+            continue
+        docs += 1
+        for x in items:
+            c = x.get("counter")
+            if c and c.get("name") in n:
+                n[c["name"]] += int(c.get("packets", 0))
+    if not docs:
+        print("ARR unreadable")
+        return
+    print("tcp=%d udp=%d icmp=%d" % (n["a_tcp"], n["a_udp"], n["a_icmp"]))
+
+
 def main():
     cmd, args = sys.argv[1], sys.argv[2:]
     if cmd == "srv":
@@ -401,6 +484,10 @@ def main():
         echo(*args)
     elif cmd == "orph":
         orph(*args)
+    elif cmd == "ustream":
+        ustream(*args)
+    elif cmd == "arr":
+        arr()
     elif cmd == "fence":
         fence(*args)
     elif cmd == "fill":

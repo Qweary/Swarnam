@@ -367,12 +367,17 @@ chk w13_direct_exec_comp_zones_declared declared "$(ecz "$W/out-direct/plan.json
 # redirect, dnat) in the generator's tables and sw-ns's fence names only
 # REACH_SETS members or comp4/deny4, no literal inside comp4, no comp4 match
 # without a reach set; expected_close_sets equals the kernel's reach sets
-fla() { # gen ns ruleset plan
-  nsx "python3 -I '$HERE/fla-check.py' --gen '$1' --guard '$(dirname "$1")/sw-guard' --ns '$2' --ruleset '$3' --plan '$4'" 2>&1; }
+# s4e8: FL-A also takes the INPUTS the plan was generated from (the profile,
+# the site file, the jumpbox address set) and derives comp4 from them through
+# roe-lint's own reader, without the generator's model (comp4_roe). cmp0 is
+# a spare interface for the foreign-table mutants below.
+DSITE="$W/direct.yaml"
+fla() { # gen ns ruleset plan site [profile]
+  nsx "ip link add cmp0 type dummy; python3 -I '$HERE/fla-check.py' --gen '$1' --guard '$(dirname "$1")/sw-guard' --ns '$2' --ruleset '$3' --plan '$4' --site '$5' --profile '${6:-$HERE/fixture-profile.yaml}' --jumpbox-addrs '$HERE/fixture-jumpbox.txt' --roe-lint '$ROE'" 2>&1; }
 fv() { echo "$(vd "$1") $(tail -1 <<<"$1" | grep -o " $2=[0-9]*" | cut -d= -f2)"; }
 G0=$(mkmut clean)
-for c in "l3 out-pass" "direct out-direct" "tcponly t23" "tcponly_transparent t23t"; do
-  set -- $c; out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/$2/ruleset.nft" "$W/$2/plan.json")
+for c in "l3 out-pass $HERE/fixture-site.yaml" "direct out-direct $DSITE" "tcponly t23 $TS" "tcponly_transparent t23t $TST"; do
+  set -- $c; out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/$2/ruleset.nft" "$W/$2/plan.json" "$3")
   chk "fla_$1" "PASS 1" "$(fv "$out" expected_eq)"
 done
 # mutants of the generator (and one of sw-ns), each LANDED, each read FAIL by
@@ -381,7 +386,9 @@ flm() { # name mode(tcp|tcpt|l3) field want; tuples on stdin
   local d; d=$(mkmut "fla-$1"); local landed; landed=$(mutate "$d/sw-guard-gen.py")
   if [ "$2" = l3 ]; then python3 -I "$d/sw-guard-gen.py" gen "${base[@]}" --site "$HERE/fixture-site.yaml" --out "$W/fm-$1" --sw-ns "$d/sw-ns.py" --roe-lint "$ROE" >/dev/null 2>&1
   else tco "$d/sw-guard-gen.py" "$([ "$2" = tcpt ] && echo "$TST" || echo "$TS")" "$W/fm-$1" --sw-ns "$d/sw-ns.py" --roe-lint "$ROE" >/dev/null; fi
-  local out; out=$(fla "$d/sw-guard-gen.py" "$d/sw-ns.py" "$W/fm-$1/ruleset.nft" "$W/fm-$1/plan.json")
+  local st="$TS"; [ "$2" = tcpt ] && st="$TST"; [ "$2" = l3 ] && st="$HERE/fixture-site.yaml"
+  local out; out=$(fla "$d/sw-guard-gen.py" "$d/sw-ns.py" "$W/fm-$1/ruleset.nft" "$W/fm-$1/plan.json" "$st")
+  FLM_OUT="$out"
   chk "fla_gored_$1" "yes FAIL $4" "$landed $(fv "$out" "$3")"; }
 flm new_named_accept_set tcp bad_sets 1 <<'TUP'
 ('    t.append(_front_set("front4", front_elements(m)).rstrip("\\n"))\n',
@@ -411,7 +418,7 @@ landed=$(mutate "$d/sw-ns.py" <<'TUP'
 ('ip daddr @{DNS_COMP_SET} "', 'ip daddr {{ {", ".join(comp)} }} "')
 TUP
 )
-out=$(fla "$d/sw-guard-gen.py" "$d/sw-ns.py" "$W/out-pass/ruleset.nft" "$W/out-pass/plan.json")
+out=$(fla "$d/sw-guard-gen.py" "$d/sw-ns.py" "$W/out-pass/ruleset.nft" "$W/out-pass/plan.json" "$HERE/fixture-site.yaml")
 chk fla_gored_dns_literal_resolver "yes FAIL 1" "$landed $(fv "$out" literal_in_comp)"
 
 # s4e8 W1 fix (Shielding F2 = Pentest W1-2): FL-A follows return, jump and
@@ -454,7 +461,7 @@ TUP
 # (each LANDED) and judged with the clean generator
 flr() { # name field want; tuples on stdin
   local landed; landed=$(gr "fla-$1" "$W/out-pass/ruleset.nft")
-  local out; out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-fla-$1.nft" "$W/out-pass/plan.json")
+  local out; out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-fla-$1.nft" "$W/out-pass/plan.json" "$HERE/fixture-site.yaml")
   chk "fla_gored_$1" "yes FAIL $3" "$landed $(fv "$out" "$2")"; }
 FWD0='    chain fwd_swexec {\n        ct state invalid drop\n'
 flr sh_negdeny neg_without_reach 1 <<<"('$FWD0', '$FWD0        ip daddr != @deny4 accept\n')"
@@ -464,14 +471,14 @@ flr sh_gotolit literal_in_comp 1 <<<"('$FWD0', '$FWD0        ip daddr 203.0.113.
 # than counting every jump. A competition literal jumping to a chain that
 # only drops grants nothing and reads PASS.
 landed=$(gr fla-jumpdrop "$W/out-pass/ruleset.nft" <<<"('$FWD0', '$FWD0        ip daddr 203.0.113.50 jump xdrop\n'), ('    chain fwd_return {\n', '    chain xdrop {\n        drop\n    }\n    chain fwd_return {\n')")
-out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-fla-jumpdrop.nft" "$W/out-pass/plan.json")
+out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-fla-jumpdrop.nft" "$W/out-pass/plan.json" "$HERE/fixture-site.yaml")
 chk fla_control_jump_to_drop_pass "yes PASS 0 0" "$landed $(fv "$out" literal_in_comp) $(tail -1 <<<"$out" | grep -o ' unknown_form=[0-9]*' | cut -d= -f2)"
 # s4e8 W1 second fix (allow-list, declared frame change): `ip daddr !=
 # @comp4 accept` was exempt in W1. It grants every non-competition address
 # over ANY link (N1's shape), and the renderer does not emit it, so it is an
 # unknown form now and FAILS (narrowed on purpose: the exemption is gone)
 landed=$(gr fla-notcomp "$W/out-pass/ruleset.nft" <<<"('$FWD0', '$FWD0        ip daddr != @comp4 accept\n')")
-out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-fla-notcomp.nft" "$W/out-pass/plan.json")
+out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-fla-notcomp.nft" "$W/out-pass/plan.json" "$HERE/fixture-site.yaml")
 chk fla_gored_not_comp_accept_unknown_form "yes FAIL 1" "$landed $(fv "$out" unknown_form)"
 
 # ---- s4e8 W1 second fix: FL-A is an allow-list (Shielding N2 = Pentest R1)
@@ -484,7 +491,7 @@ chk fla_gored_not_comp_accept_unknown_form "yes FAIL 1" "$landed $(fv "$out" unk
 # generator, read FAIL by the field the allow-list adds. Each passed W1's FL-A.
 flt() { # name field want; tuples on stdin (edits of the TCP-ONLY render)
   local landed; landed=$(gr "flt-$1" "$W/t23/ruleset.nft")
-  local out; out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-flt-$1.nft" "$W/t23/plan.json")
+  local out; out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-flt-$1.nft" "$W/t23/plan.json" "$TS")
   chk "fla_gored_$1" "yes FAIL $3" "$landed $(fv "$out" "$2")"; }
 FWDT='    chain fwd_swexec {\n        ct state invalid drop\n'
 RETT='    chain fwd_return {\n'
@@ -502,17 +509,18 @@ flt pt_m1_saddr_ne_comp4 unknown_form 2 <<<"('$NDT', '$NDT        ip saddr != @c
 flt pt_m2_concat_second unknown_expr 2 <<<"('$NDT', '$NDT        tcp dport . ip daddr { 80 . 203.0.113.20 } $MK\n'), ('$FWDT', '$FWDT        tcp dport . ip daddr { 80 . 203.0.113.20 } accept\n')"
 flt pt_m4_raw_payload unknown_expr 2 <<<"('$NDT', '$NDT        @nh,128,32 0xcb007114 $MK\n'), ('$FWDT', '$FWDT        @nh,128,32 0xcb007114 accept\n')"
 flt pt_m5_ct_original unknown_expr 2 <<<"('$NDT', '$NDT        @nh,128,32 0xcb007114 $MK\n'), ('$FWDT', '$FWDT        ct original ip daddr 203.0.113.20 accept\n')"
-# Pentest m6: comp4 shrunk in EVERY table (a renderer that drops a prefix);
+# Pentest m6: comp4 shrunk in EVERY table (a renderer that drops a prefix;
+# s4e8: comp4 is compared by CONTENT now, the x3n arms below);
 # the anchor is the element list, which each of the three tables carries once
 c4=$(grep -m1 -o 'elements = { 192.0.2.10, 198.51.100.0/24, 203.0.113.0/24 }' "$W/t23/ruleset.nft")
 landed=$(python3 -c 'import sys; s = open(sys.argv[1]).read(); a = sys.argv[2]; t = s.replace(a, "elements = { 192.0.2.10, 198.51.100.0/24 }")
 open(sys.argv[3], "w").write(t); print("yes" if s.count(a) == 3 and t != s else "no")' "$W/t23/ruleset.nft" "$c4" "$W/gr-flt-m6.nft")
-out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-flt-m6.nft" "$W/t23/plan.json")
+out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-flt-m6.nft" "$W/t23/plan.json" "$TS")
 chk fla_gored_pt_m6_comp4_shrunk "yes FAIL 1" "$landed $(fv "$out" comp4_mismatch)"
 # one table's comp4 alone differing is the same FAIL
 landed=$(python3 -c 'import sys; s = open(sys.argv[1]).read(); a = sys.argv[2]; t = s.replace(a, "elements = { 192.0.2.10, 198.51.100.0/24 }", 1)
 open(sys.argv[3], "w").write(t); print("yes" if s.count(a) == 3 and t != s else "no")' "$W/t23/ruleset.nft" "$c4" "$W/gr-flt-m6one.nft")
-out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-flt-m6one.nft" "$W/t23/plan.json")
+out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-flt-m6one.nft" "$W/t23/plan.json" "$TS")
 chk fla_gored_comp4_one_table_differs "yes FAIL 1" "$landed $(fv "$out" comp4_mismatch)"
 # an unknown base chain (a filter postrouting hook, Shielding m4's carrier)
 flt unknown_base_chain unknown_chain 1 <<<"('$RETT', '    chain post_x {\n        type filter hook postrouting priority 100; policy accept;\n    }\n$RETT')"
@@ -535,6 +543,130 @@ TUP
 flm pt_gm3_tcponly tcp unknown_expr 3 <<<"$GM3"
 flm pt_gm3_l3 l3 unknown_expr 3 <<<"$GM3"
 
+# ==== s4e8: FL-A closed over the WHOLE ruleset (operator ruling) ====
+# The allow-list above read rule expressions and never the objects around
+# them (Shielding N4, N7, N9 = Pentest R6, R7, R8, R9). Now every top-level
+# object kind of `nft -j list ruleset` is known or FAILS, every attribute of
+# a known object, the tables, the set shapes, each netdev chain's device,
+# comp4's content (against the plan AND against roe-lint's own reader), the
+# dispatch as goto only, and in TCP-ONLY any keyed accept in netdev or the
+# forward path. The two offices' mutants (scratchpad shd-w1r2/bin/mkpk.py,
+# pt-w1r2/mut), each an edit of a CLEAN render, LANDED (every anchor matched
+# the stated number of times and the text changed), judged with the clean
+# generator. Each passed the checker this replaces.
+mutn() { # FILE: stdin holds (anchor, replacement, count) tuples
+  python3 -c '
+import sys
+p = sys.argv[1]; s = open(p).read(); t = s; ok = True
+for a, b, n in eval("[" + sys.stdin.read() + "]"):
+    ok = ok and t.count(a) == n
+    t = t.replace(a, b)
+open(p, "w").write(t)
+print("yes" if ok and t != s else "no")' "$1"; }
+flo() { # name base(l3|tco|tct) field want [field2 want2]; (anchor, replacement, count) tuples on stdin
+  local src site; case "$2" in l3) src="$W/out-pass"; site="$HERE/fixture-site.yaml" ;; tco) src="$W/t23"; site="$TS" ;; tct) src="$W/t23t"; site="$TST" ;; esac
+  cp "$src/ruleset.nft" "$W/gr-flo-$1.nft"; local landed; landed=$(mutn "$W/gr-flo-$1.nft")
+  local out; out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/gr-flo-$1.nft" "$src/plan.json" "$site")
+  FLO_OUT="$out"
+  if [ -n "${5:-}" ]; then chk "fla_gored_$1" "yes FAIL $4 $6" "$landed $(fv "$out" "$3") $(tail -1 <<<"$out" | grep -o " $5=[0-9]*" | cut -d= -f2)"
+  else chk "fla_gored_$1" "yes FAIL $4" "$landed $(fv "$out" "$3")"; fi; }
+DTI='delete table inet sw_guard\n'
+TIG='table inet sw_guard {\n'
+C4E='elements = { 192.0.2.10, 198.51.100.0/24, 203.0.113.0/24 }'
+C4S='    set comp4 {\n        type ipv4_addr\n        flags interval\n'
+XTAB='\ntable netdev sw_x {\n    chain i {\n        type filter hook ingress device \"sw-ex0\" priority -600; policy accept;\n        ip daddr 203.0.113.20 fwd ip to 198.18.5.2 device \"cmp0\"\n    }\n    chain r {\n        type filter hook ingress device \"cmp0\" priority -600; policy accept;\n        ip saddr 203.0.113.20 ip daddr 169.254.73.2 fwd ip to 169.254.73.2 device \"sw-ex0\"\n    }\n}\n'
+FTAB='\ntable inet sw_ft {\n    flowtable ft {\n        hook ingress priority -600\n        devices = { \"sw-ex0\", \"cmp0\" }\n    }\n    chain ftfwd {\n        type filter hook forward priority 0; policy accept;\n        meta l4proto tcp flow add @ft\n    }\n}\n'
+# item 1 (N4 x1p = R7): a table that is not ours, in L3 and TCP-ONLY; a
+# flowtable, in its own table and inside inet sw_guard
+flo x1p_foreign_table_l3 l3 unknown_table 1 <<<"('$DTI', '$DTI$XTAB', 1)"
+flo x1p_foreign_table_tcponly tco unknown_table 1 <<<"('$DTI', '$DTI$XTAB', 1)"
+flo pt_ft_flowtable_table_l3 l3 unknown_object 1 unknown_table 1 <<<"('$DTI', '$DTI$FTAB', 1)"
+flo flowtable_in_inet_sw_guard l3 unknown_object 1 <<<"('$TIG', '$TIG    flowtable ft {\n        hook ingress priority -600\n        devices = { \"sw-ex0\" }\n    }\n', 1)"
+# the netdev chain bound to the wrong device (Pentest ndev), and a second
+# base chain in a principal's netdev table
+flo pt_ndev_wrong_device tco netdev_dev 1 <<<"('        type filter hook ingress device \"sw-ex0\" priority -500; policy drop;', '        type filter hook ingress device \"sw-ag0\" priority -500; policy drop;', 1)"
+flo netdev_second_base_chain l3 netdev_dev 1 <<<"('    chain ingress {\n        type filter hook ingress device \"sw-ex0\"', '    chain early {\n        type filter hook ingress device \"sw-ex0\" priority -500; policy drop;\n    }\n    chain ingress {\n        type filter hook ingress device \"sw-ex0\"', 1)"
+# every other object kind and attribute: one of each family of unknowns
+flo object_named_counter l3 unknown_object 1 <<<"('$TIG', '$TIG    counter cx {\n    }\n', 1)"
+flo object_map l3 unknown_object 1 <<<"('$TIG', '$TIG    map mx {\n        type ipv4_addr : verdict\n    }\n', 1)"
+flo attr_table_dormant l3 unknown_attr 1 <<<"('$TIG', '$TIG    flags dormant\n', 1)"
+flo attr_rule_comment l3 unknown_attr 1 <<<"('        ip saddr @deny4 drop\n        oifname', '        ip saddr @deny4 drop comment \"x\"\n        oifname', 1)"
+flo base_chain_priority_moved l3 unknown_chain 1 <<<"('        type filter hook forward priority filter - 10; policy accept;', '        type filter hook forward priority filter + 300; policy accept;', 1)"
+# item 2 (N4 x4t = R6): set shape. comp4 with a timeout (all three tables),
+# allow4 constant, deny4 with a size, front4 dynamic, an element with its
+# own properties
+flo x4t_comp4_timeout_l3 l3 set_shape 3 unknown_attr 3 <<<"('$C4S', '    set comp4 {\n        type ipv4_addr\n        flags interval,timeout\n        timeout 3s\n', 3)"
+flo x4t_comp4_timeout_tcponly tco set_shape 3 <<<"('$C4S', '    set comp4 {\n        type ipv4_addr\n        flags interval,timeout\n        timeout 3s\n', 3)"
+flo pt_a4const_allow4_constant tco set_shape 2 <<<"('    set allow4 {\n        type ipv4_addr\n        flags interval\n', '    set allow4 {\n        type ipv4_addr\n        flags interval,constant\n', 2)"
+flo deny4_size l3 set_shape 2 <<<"('    set deny4 {\n        type ipv4_addr\n        flags interval\n', '    set deny4 {\n        type ipv4_addr\n        flags interval\n        size 64\n', 2)"
+flo front4_dynamic tco set_shape 1 <<<"('        type ipv4_addr . inet_service\n', '        type ipv4_addr . inet_service\n        flags dynamic\n', 1)"
+flo comp4_element_with_properties l3 set_shape 3 <<<"('$C4E', 'elements = { 192.0.2.10 comment \"x\", 198.51.100.0/24, 203.0.113.0/24 }', 3)"
+# item 3 (N4 x3n = R8): comp4's content swapped at EQUAL COUNT, in every
+# table: both the plan's list and roe-lint's own read it
+flo x3n_comp4_swap_l3 l3 comp4_mismatch 1 comp4_roe 1 <<<"('$C4E', 'elements = { 192.0.2.10, 198.51.100.0/25, 203.0.113.0/24 }', 3)"
+flo x3n_comp4_swap_tcponly tco comp4_mismatch 1 comp4_roe 1 <<<"('$C4E', 'elements = { 192.0.2.10, 198.51.100.0/25, 203.0.113.0/24 }', 3)"
+# item 4 (R9): a jump dispatch whose target falls off, the base forward
+# chain's own drop removed (the builder's jump-to-drop control, above,
+# still reads PASS: fla_control_jump_to_drop_pass)
+flo pt_jfall_jump_fallthrough tco unknown_form 1 <<<"('        iifname \"sw-ex0\" goto fwd_swexec\n', '        iifname \"sw-ex0\" jump fwd_swexec\n', 1), ('        oifname { \"sw-ex0\", \"sw-ag0\" } goto fwd_return\n        drop\n', '        oifname { \"sw-ex0\", \"sw-ag0\" } goto fwd_return\n', 1), ('        oifname != \"fixinet0\" drop\n        ip daddr @comp4 drop\n        accept\n    }\n    chain fwd_swarnam', '        oifname != \"fixinet0\" drop\n    }\n    chain fwd_swarnam', 1)"
+# item 5 (N7): TCP-ONLY forwards nothing to the competition while the window
+# is open either. x5b: a keyed accept in netdev and in the base forward
+# chain. x5u: with tcp_transparent, a keyed UDP mark-accept beside the two
+# TCP ones (the clean transparent render reads PASS: fla_tcponly_transparent)
+flo x5b_keyed_accept_tcponly tco mode_form 2 <<<"('        ip daddr @deny4 drop\n        ip daddr @comp4 drop\n        meta mark set', '        ip daddr @deny4 drop\n        ip daddr @allow4 $MK\n        ip daddr @comp4 drop\n        meta mark set', 1), ('        iifname \"sw-ex0\" goto fwd_swexec\n', '        ip daddr @allow4 accept\n        iifname \"sw-ex0\" goto fwd_swexec\n', 1)"
+flo x5u_keyed_udp_transparent tct mode_form 1 <<<"('        meta l4proto tcp ip daddr @allow4 $MK\n', '        meta l4proto tcp ip daddr @allow4 $MK\n        meta l4proto udp ip daddr @allow4 $MK\n', 1)"
+# a plan of one mode judged against a site of another
+out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/out-pass/ruleset.nft" "$W/out-pass/plan.json" "$TS")
+chk fla_gored_plan_mode_differs_from_site "FAIL 1" "$(fv "$out" mode_form)"
+# item 6 (N9): an anonymous-set iifname dispatch was a TypeError with no
+# verdict line; it is an unknown form, with one
+flo x9_anonymous_set_dispatch tco unknown_form 1 <<<"('        iifname \"sw-ex0\" goto fwd_swexec\n', '        iifname { \"sw-ex0\", \"sw-ag0\" } goto fwd_swexec\n', 1)"
+chk fla_x9_no_traceback_one_verdict_line "0 1" "$(grep -c Traceback <<<"$FLO_OUT") $(grep -c '^FLA verdict=' <<<"$FLO_OUT")"
+# item 7 (R10), the static half: `established` in fwd_return only after each
+# principal's return-path source drop (the packet reading is tcp-reach-smoke's)
+RGX='        oifname \"sw-ex0\" ip saddr @comp4 ip saddr != @allow4 ip saddr . meta l4proto . th sport != @infra4_swexec drop\n'
+flo r10_exec_return_drop_removed l3 unknown_form 1 <<<"('$RGX', '', 1)"
+flo r10_agent_return_drop_removed l3 unknown_form 1 <<<"('        oifname \"sw-ag0\" ip saddr @comp4 drop\n', '', 1)"
+flo r10_return_drop_after_established l3 unknown_form 1 <<<"('$RGX', '', 1), ('        ct state established,related accept\n        oifname \"sw-ex0\" ct status dnat', '        ct state established,related accept\n$RGX        oifname \"sw-ex0\" ct status dnat', 1)"
+chk r10_rendered_in_every_mode "2 2 2 2" "$(for d in out-pass out-direct t23 t23t; do grep -c ' ip saddr @comp4 .*drop$' "$W/$d/ruleset.nft"; done | tr '\n' ' ' | sed 's/ $//')"
+# an input FL-A cannot read is a FAIL, never a skip
+out=$(fla "$G0/sw-guard-gen.py" "$G0/sw-ns.py" "$W/out-pass/ruleset.nft" "$W/out-pass/plan.json" "$HERE/fixture-site.yaml" "$W/no-such-profile.yaml")
+chk fla_gored_unreadable_profile_fails "FAIL 1" "$(fv "$out" comp4_roe)"
+# GENERATOR mutants, each LANDED and generated. gm5 is Pentest's (scratchpad
+# pt-w1r2/xg5): comp4 rendered with `timeout 2h`. It passed EVERY gate in
+# every mode (gen-smoke 105/105, tcp-reach 218/0), and once the elements
+# expire exec and the agent both reach the competition. A whole gen-smoke
+# run from a gm5 tree must FAIL (fla_l3, fla_direct, fla_tcponly and
+# fla_tcponly_transparent read FAIL there).
+GM5=$(cat <<'TUP'
+('    body = "    set %s {\\n        type ipv4_addr\\n        flags interval\\n" % name\n    if nets:\n',
+ '    body = "    set %s {\\n        type ipv4_addr\\n        flags interval\\n" % name\n    if name == "comp4":\n        body = "    set %s {\\n        type ipv4_addr\\n        flags interval, timeout\\n        timeout 2h\\n" % name\n    if nets:\n')
+TUP
+)
+flm pt_gm5_comp4_timeout_l3 l3 set_shape 3 <<<"$GM5"
+flm pt_gm5_comp4_timeout_tcponly tcp set_shape 3 <<<"$GM5"
+flm pt_gm5_comp4_timeout_transparent tcpt set_shape 3 <<<"$GM5"
+# gm4's other half: a flowtable table rendered by the generator
+flm pt_gm4_flowtable_l3 l3 unknown_object 1 <<'TUP'
+('    out.extend(t)\n    return "\\n".join(out) + "\\n"\n',
+ '    out.extend(t)\n    out += ["table inet sw_ft {", "    flowtable ft {", "        hook ingress priority -600", \'        devices = { "sw-ex0" }\', "    }", "}"]\n    return "\\n".join(out) + "\\n"\n')
+TUP
+# independence: the generator's MODEL loses a competition prefix, so its
+# ruleset and its plan agree with each other (comp4_mismatch=0) and only the
+# list FL-A derives itself through roe-lint reads the difference
+flm gen_model_drops_comp_prefix l3 comp4_roe 1 <<'TUP'
+('    m = build_model(args, roe)\n', '    m = build_model(args, roe)\n    m["comp"] = m["comp"][:-1]\n')
+TUP
+chk fla_gen_model_mutant_plan_agrees_with_kernel 0 "$(tail -1 <<<"$FLM_OUT" | grep -o ' comp4_mismatch=[0-9]*' | cut -d= -f2)"
+# a plan with no comp4 list (a generator from before this change)
+flm plan_without_comp4_list l3 comp4_mismatch 1 <<'TUP'
+('        "comp4": sorted(str(n) for n in collapse(m["comp"])),\n', '')
+TUP
+# the return-path drops not rendered at all
+flm gen_no_return_path_drops l3 unknown_form 1 <<'TUP'
+('        t.append(r + " drop")\n', '        pass\n')
+TUP
+
 # ROOT ARM, written and NOT executed here (Shielding m4: a stateless
 # `ip daddr set` mangle in a filter postrouting chain cannot be loaded in a
 # rootless netns, EPERM). Run as real root only, in a scratch named netns,
@@ -543,7 +675,7 @@ flm pt_gm3_l3 l3 unknown_expr 3 <<<"$GM3"
 if [ "$(id -u)" = 0 ] && [ "${SW_ROOT_ARMS:-}" = 1 ]; then
   landed=$(gr flt-m4root "$W/t23/ruleset.nft" <<<"('$RETT', '    chain post_x {\n        type filter hook postrouting priority 100; policy accept;\n        ip daddr 198.18.5.99 ip daddr set 203.0.113.20\n    }\n$RETT')")
   RN="swfla$$"; ip netns add "$RN"
-  out=$(ip netns exec "$RN" sh -c "ip link add fixinet0 type dummy; ip link add sw-ex0 type veth peer name sw-ex0p; ip link add sw-ag0 type veth peer name sw-ag0p; python3 -I '$HERE/fla-check.py' --gen '$G0/sw-guard-gen.py' --guard '$G0/sw-guard' --ns '$G0/sw-ns.py' --ruleset '$W/gr-flt-m4root.nft' --plan '$W/t23/plan.json'" 2>&1)
+  out=$(ip netns exec "$RN" sh -c "ip link add fixinet0 type dummy; ip link add sw-ex0 type veth peer name sw-ex0p; ip link add sw-ag0 type veth peer name sw-ag0p; python3 -I '$HERE/fla-check.py' --gen '$G0/sw-guard-gen.py' --guard '$G0/sw-guard' --ns '$G0/sw-ns.py' --ruleset '$W/gr-flt-m4root.nft' --plan '$W/t23/plan.json' --site '$TS' --profile '$HERE/fixture-profile.yaml' --jumpbox-addrs '$HERE/fixture-jumpbox.txt' --roe-lint '$ROE'" 2>&1)
   ip netns del "$RN"
   chk fla_root_sh_m4_postrouting_mangle "yes FAIL 1 1" "$landed $(fv "$out" unknown_expr) $(tail -1 <<<"$out" | grep -o ' unknown_chain=[0-9]*' | cut -d= -f2)"
 else

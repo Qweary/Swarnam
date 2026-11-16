@@ -71,6 +71,18 @@ Structure, not lists:
     `--exec-comp-zones declared` to sw-ns explicitly; sw-ns's default is
     none (fail closed, Pentest R5).
 
+  * Return path (s4e8, Pentest R10; every mode): fwd_return drops what a
+    competition SOURCE sends back before `ct state established` is reached,
+    one rule per principal, keyed on its veth: for a competition:allow
+    principal, a comp4 source that is not in allow4 and (with infra reach)
+    whose address, protocol and source port are not an infra4_<principal>
+    element; for any other principal, every comp4 source. allow4 and the
+    infra sets are reach sets, so after the close's flush an established
+    forwarded flow carries nothing from the competition to exec (conntrack
+    is not flushed by the close, and a precise close keeps exec's link up).
+  * plan.json carries `comp4`, the competition set as a canonical sorted
+    list, so dev/fla-check.py compares the kernel's comp4 by content.
+
 Capability first: internet stays open for both principals; only the
 competition set is filtered; the operator's own traffic is never touched (a
 host-netns uid set that would contain uid 0 or the operator uid is a FAIL).
@@ -904,6 +916,21 @@ def render_ruleset(m):
     t.append("        ct state invalid drop")
     t.append("        iifname %s drop" % vset)
     t.append("        ip saddr @deny4 drop")
+    # s4e8 (Pentest R10): the close flushes the reach sets, not conntrack,
+    # and a precise close keeps exec's link up, so `established` below would
+    # go on carrying what a competition host sends on a flow opened before
+    # the close. Ahead of it, per principal (P4-2): a competition source is
+    # dropped unless it is still an allow4 element, or (infra principals) its
+    # address, protocol and source port are an infra4_<principal> element.
+    # Both are reach sets: once flushed, every comp4 source is dropped. A
+    # principal with no competition reach gets nothing back from comp4 at all.
+    for p in PRINCIPALS:
+        r = '        oifname "%s" ip saddr @comp4' % L[p["name"]]["veth"]
+        if p["competition"] == "allow":
+            r += " ip saddr != @allow4"
+            if p["infra"]:
+                r += " ip saddr . meta l4proto . th sport != @infra4_%s" % p["name"]
+        t.append(r + " drop")
     t.append("        ct state established,related accept")
     # s4e8 W1 fix (Pentest W1-1): TCP-ONLY has no inbound path to exec (Q7
     # inbound=none callback=none), so neither this DNAT accept nor pre_nat's
@@ -1065,6 +1092,9 @@ def render_plan(m, ruleset_sha, roe_sha):
         "prior": m["prior"],
         "identity": {"necromancer_id": m["necromancer_id"], "machine_label": m["machine_label"],
                      "feed_argv": m["feed_argv"]},
+        # s4e8 (Pentest R8): the competition set as a canonical list, so
+        # FL-A compares comp4 by content, not by count
+        "comp4": sorted(str(n) for n in collapse(m["comp"])),
         "counts": {"allow": len(m["allow"]), "deny": len(m["deny"]), "comp": len(m["comp"]),
                    "infra": len(m["infra"]), "jumpbox_addrs": len(m["jump"]),
                    "rev_zones": len(m["rev_zones"]), "host_uid_ranges": len(m["host_ranges"]),

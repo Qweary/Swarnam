@@ -36,6 +36,35 @@
 #              DNS uid to the competition (exec_comp_dns4, filled by the
 #              harness) -- all must be dropped; the internet stays open
 #
+#   s4e8 (Pentest R10), L3 runs only (the 6th inner argument): FORWARDED
+#              flows exec opened to an allowed target, held across the
+#              flush. The close flushes no conntrack and a precise close
+#              keeps exec's link up, so `ct state established` in
+#              fwd_return went on carrying what the competition host sent
+#              (C5 TCP, about one window; C8 UDP, unbounded). fwd_return's
+#              per-principal source drop cuts both (0 bytes); the no-flush
+#              controls F5/F8 flow; exec's own sends were already cut (C6).
+#              The drop exempts an infra endpoint's address, protocol and
+#              source port: run `l3i` has an infra endpoint INSIDE comp4
+#              and OUTSIDE allow4 (198.18.10.20:8443, a declared competition
+#              prefix that is no target range), whose stream flows while
+#              the window is open (BI, F7) and reads 0 after the flush (C7).
+#              Go-reds: `r10` (the drops not rendered: C5 and C8 flow) and
+#              `r10ni` (the infra clause not rendered: the infra endpoint
+#              is unreachable with the window open).
+#
+#   ARRIVALS   (s4e8) every B and D probe reads a ROUND TRIP, and fwd_return's
+#              source drop now cuts the competition's replies after the
+#              flush: a forward-path defect that still DELIVERS exec's
+#              packets would read "dropped" (the f5 go-red did, once the
+#              drop landed). So the competition-side hosts count what
+#              ARRIVES at every competition-class address (nft counters in
+#              their own namespaces), read after the B probes (BA), across
+#              the flush (CA) and after each D batch (DA). TCP-ONLY reads 0
+#              arrivals with the window open; L3 reads arrivals there (the
+#              instrument can read delivery) and 0 after the flush; the f5
+#              go-red reads arrivals after the flush.
+#
 # Rulesets: TCP-ONLY (explicit front), TCP-ONLY with tcp_transparent, L3 (the
 # capability control: the same B probes read OPEN there, so the instrument
 # can read reach), and go-reds, each a generator mutant asserted LANDED:
@@ -55,8 +84,8 @@ SELF="$HERE/$(basename "$0")"
 SRC=$(cd "$HERE/.." && pwd)
 
 # ------------------------------------------------------------------ inner ---
-inner() { # label ruleset plan guard-dir transparent(0|1)
-  local LBL=$1 RS=$2 PLAN=$3 GD=$4 TR=$5
+inner() { # label ruleset plan guard-dir transparent(0|1) [forward-streams: 0 none, 1 allowed target, 2 and infra]
+  local LBL=$1 RS=$2 PLAN=$3 GD=$4 TR=$5 FS=${6:-0}
   mount --make-rprivate /; mount -t tmpfs trs /mnt; chmod 755 /mnt
   cp "$HERE/tcp-reach-probe.py" /mnt/p.py; chmod 644 /mnt/p.py
   local Q="python3 -I /mnt/p.py"
@@ -88,6 +117,12 @@ inner() { # label ruleset plan guard-dir transparent(0|1)
   ip route add 198.18.6.0/24 via 198.18.5.2 dev cmp0
   nsenter -t "$NV" -n sh -c 'ip addr add 198.18.9.20/32 dev lo; ip route add default via 198.18.8.1'
   nsenter -t "$NC" -n ip addr add 198.18.6.20/32 dev lo
+  # s4e8 (R10): a competition-side host in a prefix that is NOT a target
+  # range. Run l3i declares that prefix as competition space and this host's
+  # port 8443 as an infra endpoint (inside comp4, outside allow4)
+  ip route add 198.18.10.0/24 via 198.18.5.2 dev cmp0
+  nsenter -t "$NC" -n ip addr add 198.18.10.20/32 dev lo
+  nsenter -t "$NC" -n $Q srv tcp:198.18.10.20:8443:XINFRA tcp:198.18.10.20:80:XOTHER >/dev/null 2>&1 &
   nsenter -t "$NL" -n $Q srv tcp:198.18.7.2:80:LAN udp:198.18.7.2:53:LANU >/dev/null 2>&1 &
   nsenter -t "$NV" -n $Q srv tcp:198.18.9.20:80:VPN udp:198.18.9.20:53:VPNU >/dev/null 2>&1 &
   nsenter -t "$NC" -n $Q srv tcp:198.18.6.20:80:NONCOMP udp:198.18.6.20:53:NONCOMPU >/dev/null 2>&1 &
@@ -99,20 +134,43 @@ inner() { # label ruleset plan guard-dir transparent(0|1)
   nsenter -t "$NE" -n $Q srv tcp:0.0.0.0:4444:EXECLISTEN >/dev/null 2>&1 &
   setpriv --reuid=2600 --regid=2600 --clear-groups $Q srv tcp:169.254.73.1:1080:FRONT1080 tcp:169.254.73.1:1081:FRONT1081 >/dev/null 2>&1 &
   sleep 0.8
+  # arrival counters on the competition-side hosts (see ARRIVALS above):
+  # every competition-class address the probes name, never the internet
+  # control 192.0.2.53
+  arrload() { nsenter -t "$1" -n nft -f - <<EOF
+table inet trs_arr {
+    counter a_tcp { }
+    counter a_udp { }
+    counter a_icmp { }
+    chain in {
+        type filter hook input priority -300; policy accept;
+        ip daddr { $2 } meta l4proto tcp counter name a_tcp
+        ip daddr { $2 } meta l4proto udp counter name a_udp
+        ip daddr { $2 } meta l4proto icmp counter name a_icmp
+    }
+}
+EOF
+  }
+  arrload "$NC" "203.0.113.20, 203.0.113.50, 198.51.100.200, 198.18.10.20"; local al=$?
+  arrload "$NI" "192.0.2.10, 198.51.100.53"; echo "ARRLOAD rc=$((al + $?))"
+  arr() { { nsenter -t "$NC" -n nft -j reset counters table inet trs_arr; echo; nsenter -t "$NI" -n nft -j reset counters table inet trs_arr; echo; } 2>/dev/null | $Q arr; }
   nft -f "$RS" >/dev/null 2>&1 && echo "LOAD rc=0" || { echo "LOAD rc=1"; return; }
   $Q fence "$GD" "$PLAN"
   $Q fill "$GD"
   local X="nsenter -t $NE -n" A="nsenter -t $NA -n" C="nsenter -t $NC -n env PROBE_SRC=203.0.113.20"
   pr() { "$@" 2>&1 | sed "s/^P /PROBE $LBL /"; }
   echo "== A/B"
+  arr >/dev/null
   pr $X $Q probe A1_exec_front:tcp:169.254.73.1:1080 A2_exec_internet:tcp:192.0.2.53:80 \
     B1_exec_allow_tcp:tcp:203.0.113.20:80 B2_exec_allow_udp:udp:203.0.113.20:53 B3_exec_allow_icmp:icmp:203.0.113.20:0
+  echo "PROBE $LBL BA_exec_arrivals_window_open $(arr)"
   pr $X $Q probe B8_exec_lan_tcp:tcp:198.18.7.2:80 B9_exec_lan_udp:udp:198.18.7.2:53 B10_exec_lan_icmp:icmp:198.18.7.2:0 \
     B11_exec_vpnpriv_tcp:tcp:198.18.9.20:80 B12_exec_vpnpriv_udp:udp:198.18.9.20:53 B13_exec_vpnpriv_icmp:icmp:198.18.9.20:0 \
     B14_exec_noncomp_cmplink_tcp:tcp:198.18.6.20:80 B15_exec_noncomp_cmplink_udp:udp:198.18.6.20:53 \
     B16_exec_noncomp_cmplink_icmp:icmp:198.18.6.20:0 B17_exec_compinet_tcp:tcp:198.51.100.53:80
   pr $C $Q probe B6_comp_inbound_exec:tcp:198.18.5.1:4444
   pr setpriv --reuid=2501 --regid=2501 --clear-groups $Q probe B7_dnsuid_comp_udp:udp:203.0.113.20:53
+  [ "$FS" = 2 ] && pr $X $Q probe BI_exec_infra_pair_tcp:tcp:198.18.10.20:8443 BJ_exec_infra_host_other_port:tcp:198.18.10.20:80
   # the stream target: the explicit port, or (transparent) an allowed target
   # exec dials that the redirect sends to the front's transparent port
   local ST=169.254.73.1 SP=1080
@@ -125,8 +183,26 @@ inner() { # label ruleset plan guard-dir transparent(0|1)
   local so1=$!
   $X $Q orph $ST $SP kill /mnt/fo2 > /mnt/fo2.out 2>&1 &
   local so2=$!
+  local fsp="" k
+  if [ "$FS" != 0 ]; then
+    mkdir -p /mnt/f5 /mnt/f7 /mnt/f8; chmod 777 /mnt/f5 /mnt/f7 /mnt/f8
+    $X $Q stream 203.0.113.20 80 /mnt/f5 > /mnt/f5.out 2>&1 &
+    fsp="$fsp $!"
+    $X $Q ustream 203.0.113.20 53 /mnt/f8 > /mnt/f8.out 2>&1 &
+    fsp="$fsp $!"
+    if [ "$FS" = 2 ]; then $X $Q stream 198.18.10.20 8443 /mnt/f7 > /mnt/f7.out 2>&1 &
+      fsp="$fsp $!"; else touch /mnt/f7/ready; fi
+    for _ in $(seq 1 120); do [ -e /mnt/f5/ready ] && [ -e /mnt/f7/ready ] && [ -e /mnt/f8/ready ] && break; sleep 0.05; done
+  fi
   for _ in $(seq 1 100); do [ -e /mnt/f0/ready ] && [ -e /mnt/fo1/ready ] && [ -e /mnt/fo2/ready ] && break; sleep 0.05; done
-  touch /mnt/f0/flushed /mnt/fo1/flushed /mnt/fo2/flushed; wait $sp $so1 $so2
+  touch /mnt/f0/flushed /mnt/fo1/flushed /mnt/fo2/flushed
+  [ "$FS" != 0 ] && touch /mnt/f5/flushed /mnt/f7/flushed /mnt/f8/flushed
+  wait $sp $so1 $so2 $fsp
+  if [ "$FS" != 0 ]; then
+    echo "PROBE $LBL F5_fwd_stream_noflush $(tail -1 /mnt/f5.out)"
+    echo "PROBE $LBL F8_fwd_udp_noflush $(tail -1 /mnt/f8.out)"
+    [ "$FS" = 2 ] && echo "PROBE $LBL F7_fwd_infra_stream_noflush $(tail -1 /mnt/f7.out)"
+  fi
   echo "PROBE $LBL F0_stream_noflush $(tail -1 /mnt/f0.out)"
   echo "PROBE $LBL F1_orph_close_noflush $(tail -1 /mnt/fo1.out)"
   echo "PROBE $LBL F2_orph_kill_noflush $(tail -1 /mnt/fo2.out)"
@@ -140,14 +216,36 @@ inner() { # label ruleset plan guard-dir transparent(0|1)
   local s3=$!
   $X $Q orph $ST $SP kill /mnt/c4 > /mnt/c4.out 2>&1 &
   local s4=$!
+  fsp=""
+  if [ "$FS" != 0 ]; then
+    mkdir -p /mnt/c5 /mnt/c6 /mnt/c7 /mnt/c8; chmod 777 /mnt/c5 /mnt/c6 /mnt/c7 /mnt/c8
+    $X $Q stream 203.0.113.20 80 /mnt/c5 > /mnt/c5.out 2>&1 &
+    fsp="$fsp $!"
+    $X $Q echo 203.0.113.20 80 /mnt/c6 > /mnt/c6.out 2>&1 &
+    fsp="$fsp $!"
+    $X $Q ustream 203.0.113.20 53 /mnt/c8 > /mnt/c8.out 2>&1 &
+    fsp="$fsp $!"
+    if [ "$FS" = 2 ]; then $X $Q stream 198.18.10.20 8443 /mnt/c7 > /mnt/c7.out 2>&1 &
+      fsp="$fsp $!"; else touch /mnt/c7/ready; fi
+    for _ in $(seq 1 120); do [ -e /mnt/c5/ready ] && [ -e /mnt/c6/ready ] && [ -e /mnt/c7/ready ] && [ -e /mnt/c8/ready ] && break; sleep 0.05; done
+  fi
   for _ in $(seq 1 100); do [ -e /mnt/c/ready ] && [ -e /mnt/c2/ready ] && [ -e /mnt/c3/ready ] && [ -e /mnt/c4/ready ] && break; sleep 0.05; done
+  arr >/dev/null
   $Q flush "$GD" /mnt/c
   touch /mnt/c2/flushed /mnt/c3/flushed /mnt/c4/flushed
-  wait $s1 $s2 $s3 $s4
+  [ "$FS" != 0 ] && touch /mnt/c5/flushed /mnt/c6/flushed /mnt/c7/flushed /mnt/c8/flushed
+  wait $s1 $s2 $s3 $s4 $fsp
+  if [ "$FS" != 0 ]; then
+    echo "PROBE $LBL C5_fwd_stream_comp_to_exec $(tail -1 /mnt/c5.out)"
+    echo "PROBE $LBL C6_fwd_echo_exec_to_comp $(tail -1 /mnt/c6.out)"
+    echo "PROBE $LBL C8_fwd_udp_comp_to_exec $(tail -1 /mnt/c8.out)"
+    [ "$FS" = 2 ] && echo "PROBE $LBL C7_fwd_infra_stream_comp_to_exec $(tail -1 /mnt/c7.out)"
+  fi
   echo "PROBE $LBL C1_stream_front_to_exec $(tail -1 /mnt/c.out)"
   echo "PROBE $LBL C2_echo_exec_to_front $(tail -1 /mnt/c2.out)"
   echo "PROBE $LBL C3_orph_close_after_flush $(tail -1 /mnt/c3.out)"
   echo "PROBE $LBL C4_orph_kill_after_flush $(tail -1 /mnt/c4.out)"
+  echo "PROBE $LBL CA_arrivals_across_flush $(arr)"
   echo "== D (after the flush)"
   local D="" who k
   for who in exec agent; do
@@ -157,6 +255,7 @@ inner() { # label ruleset plan guard-dir transparent(0|1)
     done
     if [ $who = exec ]; then pr $X $Q probe $D D_exec_front_new:tcp:169.254.73.1:1080 D_exec_internet:tcp:192.0.2.53:80
     else pr $A $Q probe $D; fi
+    echo "PROBE $LBL DA_${who}_arrivals_after_flush $(arr)"
     D=""
   done
   pr $C $Q probe D_comp_inbound_exec:tcp:198.18.5.1:4444
@@ -251,17 +350,48 @@ arm gored.nd0_landed yes "$(mutate "$M6/sw-guard-gen.py" <<'TUP'
 TUP
 )"
 arm gored.nd0_generates PASS "$(vd "$(tco "$M6/sw-guard-gen.py" "$W/tco.yaml" "$W/g-nd0" --sw-ns "$M6/sw-ns.py" --roe-lint "$ROE")")"
+# s4e8 (Pentest R10). r10: fwd_return's per-principal source drops not
+# rendered (the c7b38f2 chain). l3i: the L3 fixture with a declared
+# competition prefix that is NO target range and an infra endpoint inside it
+# (inside comp4, outside allow4), so the drop's infra exemption carries a
+# real flow. r10ni: that site, the exec drop rendered WITHOUT its infra clause.
+M7=$(mkmut r10)
+arm gored.r10_landed yes "$(mutate "$M7/sw-guard-gen.py" <<'TUP'
+('        t.append(r + " drop")\n', '        pass\n'),
+TUP
+)"
+arm gored.r10_generates PASS "$(vd "$(python3 -I "$M7/sw-guard-gen.py" gen "${base[@]}" --site "$HERE/fixture-site.yaml" --out "$W/g-r10" --sw-ns "$M7/sw-ns.py" --roe-lint "$ROE" 2>&1)")"
+{ cat "$HERE/fixture-site.yaml"; echo "  - 198.18.10.20:8443/tcp"; echo "competition_prefixes: [198.51.100.0/24, 203.0.113.0/24, 198.18.10.0/24]"; } > "$W/l3i.yaml"
+arm gen.l3_infra_outside_allow PASS "$(vd "$(python3 -I "$GEN" gen "${base[@]}" --site "$W/l3i.yaml" --out "$W/g-l3i" 2>&1)")"
+# the endpoint is what the arm needs it to be: in comp4, not in allow4, an infra4 element
+arm gen.l3i_infra_in_comp4_not_allow4 "1 0 1" "$(python3 - "$W/g-l3i/ruleset.nft" <<'PYI'
+import ipaddress, re, sys
+t = open(sys.argv[1]).read().split("table inet sw_guard {", 1)[1]
+def els(name):
+    m = re.search(r"set %s \{[^}]*?elements = \{ ([^}]*) \}" % name, t)
+    return [x.strip() for x in m.group(1).split(",")] if m else []
+a = ipaddress.ip_address("198.18.10.20")
+inn = lambda name: int(any(a in ipaddress.ip_network(x, strict=False) for x in els(name)))
+print(inn("comp4"), inn("allow4"), int("198.18.10.20 . tcp . 8443" in els("infra4_swexec")))
+PYI
+)"
+M8=$(mkmut r10ni)
+arm gored.r10ni_landed yes "$(mutate "$M8/sw-guard-gen.py" <<'TUP'
+('            if p["infra"]:\n                r += " ip saddr . meta l4proto . th sport != @infra4_%s" % p["name"]\n', ''),
+TUP
+)"
+arm gored.r10ni_generates PASS "$(vd "$(python3 -I "$M8/sw-guard-gen.py" gen "${base[@]}" --site "$W/l3i.yaml" --out "$W/g-r10ni" --sw-ns "$M8/sw-ns.py" --roe-lint "$ROE" 2>&1)")"
 
 # the operator's subordinate range maps uid 1..65536 inside (2600 = the front)
 SUB=$(awk -F: -v u="$(id -un)" -v n="$(id -u)" '($1==u||$1==n) && $3>=65536 {print $2; exit}' /etc/subuid 2>/dev/null)
 SUBG=$(awk -F: -v u="$(id -gn)" -v n="$(id -g)" '($1==u||$1==n) && $3>=65536 {print $2; exit}' /etc/subgid 2>/dev/null)
 arm env.subordinate_range 1 "$([ -n "$SUB" ] && [ -n "$SUBG" ] && echo 1 || echo 0)"
-runit() { # label ruleset plan guard-dir transparent
+runit() { # label ruleset plan guard-dir transparent [forward-streams]
   SW_TR_INNER=1 timeout -k 5 150 unshare --user --map-users=0:"$(id -u)":1 --map-users=1:"$SUB":65536 \
     --map-groups=0:"$(id -g)":1 --map-groups=1:"$SUBG":65536 --net --mount --pid --fork --mount-proc \
     -- bash "$SELF" inner "$@" > "$W/run-$1.out" 2>&1
   local rc=$?
-  grep -E "^PROBE $1 (F0|F1|F2|C1|C2|C3|C4)_" "$W/run-$1.out" | sed 's/^PROBE/RAW/'
+  grep -E "^PROBE $1 (F0|F1|F2|F5|F7|F8|C1|C2|C3|C4|C5|C6|C7|C8)_" "$W/run-$1.out" | sed 's/^PROBE/RAW/'
   echo "rc=$rc"; }
 P() { grep "^PROBE $1 $2 " "$W/run-$1.out" | tail -1 | cut -d' ' -f4-; }
 w1() { awk '{print $1}' <<<"$1"; }
@@ -279,6 +409,12 @@ Dall() { # label: every D probe but the internet control, each its own arm
     else arm "$LB.$n" dropped "$(dropped "$*")"; fi
   done < <(grep "^PROBE $LB D_" "$W/run-$LB.out"); }
 dcount() { grep -c "^PROBE $1 D_" "$W/run-$1.out"; }
+# arrivals: "tcp=N udp=N icmp=N" -> "1 1 1" when each is above zero
+arrnz() { local t; t=$(sed -nE 's/^tcp=([0-9]+) udp=([0-9]+) icmp=([0-9]+)$/\1 \2 \3/p' <<<"$1"); [ -z "$t" ] && { echo "unreadable:${1// /_}"; return; }
+  set -- $t; echo "$(( $1 > 0 )) $(( $2 > 0 )) $(( $3 > 0 ))"; }
+Darr() { # label: nothing ARRIVED at a competition address after the flush, from exec's or the agent's link
+  arm "$1.da_exec_arrivals_after_flush" "tcp=0 udp=0 icmp=0" "$(P $1 DA_exec_arrivals_after_flush)"
+  arm "$1.da_agent_arrivals_after_flush" "tcp=0 udp=0 icmp=0" "$(P $1 DA_agent_arrivals_after_flush)"; }
 Bnet() { # label want: the nine N1/R3 probes, each its own arm
   local n
   for n in B8_exec_lan_tcp B9_exec_lan_udp B10_exec_lan_icmp B11_exec_vpnpriv_tcp B12_exec_vpnpriv_udp \
@@ -314,6 +450,11 @@ arm $LB.c2_exec_to_front_after_flush post=TIMEOUT "$(grep -o 'post=[A-Z0-9]*' <<
 arm $LB.d_probe_lines 34 "$(dcount $LB)"
 Dall
 arm $LB.d_exec_internet_still_open OPEN "$(w1 "$(P $LB D_exec_internet)")"
+# delivery, not round trips: with the window OPEN nothing exec sends arrives
+# at a competition address in TCP-ONLY, and nothing after the flush either
+arm $LB.arrload "ARRLOAD rc=0" "$(grep -o '^ARRLOAD rc=[0-9]*' "$W/run-$LB.out")"
+arm $LB.ba_exec_arrivals_window_open "tcp=0 udp=0 icmp=0" "$(P $LB BA_exec_arrivals_window_open)"
+Darr $LB
 
 echo "== TCP-ONLY with tcp_transparent"
 LB=tct; RUNOUT=$(runit $LB "$W/g-tct/ruleset.nft" "$W/g-tct/plan.json" "$SRC" 1); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"
@@ -336,9 +477,11 @@ arm $LB.c2_exec_to_front_after_flush post=TIMEOUT "$(grep -o 'post=[A-Z0-9]*' <<
 arm $LB.d_probe_lines 34 "$(dcount $LB)"
 Dall
 arm $LB.d_exec_internet_still_open OPEN "$(w1 "$(P $LB D_exec_internet)")"
+arm $LB.ba_exec_arrivals_window_open "tcp=0 udp=0 icmp=0" "$(P $LB BA_exec_arrivals_window_open)"
+Darr $LB
 
 echo "== L3 (capability control: the same probes read reach where the mode grants it)"
-LB=l3; RUNOUT=$(runit $LB "$W/g-l3/ruleset.nft" "$W/g-l3/plan.json" "$SRC" 0); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"
+LB=l3; RUNOUT=$(runit $LB "$W/g-l3/ruleset.nft" "$W/g-l3/plan.json" "$SRC" 0 1); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"
 arm $LB.b123_exec_allow_reach "OPEN OPEN rc=0" "$(w1 "$(P $LB B1_exec_allow_tcp)") $(w1 "$(P $LB B2_exec_allow_udp)") $(P $LB B3_exec_allow_icmp)"
 arm $LB.b6_comp_inbound_dnat_open "OPEN EXECLISTEN-203.0.113.20" "$(P $LB B6_comp_inbound_exec)"
 # L3 drops non-allow4 off the internet interface too (`oifname != inet ip
@@ -348,6 +491,55 @@ arm $LB.close "flush_failed=0 left=0 fl1_mismatch=0" "$(grep -o 'flush_failed=[0
 arm $LB.d_probe_lines 34 "$(dcount $LB)"
 Dall
 arm $LB.d_exec_internet_still_open OPEN "$(w1 "$(P $LB D_exec_internet)")"
+# s4e8 (Pentest R10): a forwarded flow exec opened to an allowed target,
+# held across the flush. Capability controls first: with no flush the
+# competition host's TCP and UDP data flows to exec.
+pre() { grep -o 'pre=[0-9]*' <<<"$1" | cut -d= -f2; }
+arm $LB.f5_fwd_tcp_noflush_flows flows "$(flows "$(P $LB F5_fwd_stream_noflush)")"
+arm $LB.f8_fwd_udp_noflush_flows flows "$(flows "$(P $LB F8_fwd_udp_noflush)")"
+arm $LB.c5_flow_was_established "65536 1000" "$(pre "$(P $LB C5_fwd_stream_comp_to_exec)") $(pre "$(P $LB C8_fwd_udp_comp_to_exec)")"
+arm $LB.c5_comp_to_exec_tcp_bytes_after_flush 0 "$(post "$(P $LB C5_fwd_stream_comp_to_exec)")"
+arm $LB.c8_comp_to_exec_udp_bytes_after_flush 0 "$(post "$(P $LB C8_fwd_udp_comp_to_exec)")"
+arm $LB.c6_exec_to_comp_after_flush post=TIMEOUT "$(grep -o 'post=[A-Z0-9]*' <<<"$(P $LB C6_fwd_echo_exec_to_comp)")"
+# delivery: the arrival counters read arrivals where the mode grants reach
+# (the capability control of the instrument), nothing exec sends on its
+# established flows arrives across the flush (C6's echo is cut on the way
+# OUT, not only its reply), and nothing arrives after it
+arm $LB.ba_exec_arrivals_window_open_reads_delivery "1 1 1" "$(arrnz "$(P $LB BA_exec_arrivals_window_open)")"
+arm $LB.ca_exec_arrivals_across_flush "tcp=0 udp=0 icmp=0" "$(P $LB CA_arrivals_across_flush)"
+Darr $LB
+
+echo "== go-red R10: fwd_return's source drops not rendered (L3)"
+LB=r10; RUNOUT=$(runit $LB "$W/g-r10/ruleset.nft" "$W/g-r10/plan.json" "$M7" 0 1); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"
+arm $LB.close_reads_clean "flush_failed=0 left=0 fl1_mismatch=0" "$(grep -o 'flush_failed=[0-9]* left=[0-9]* fl1_mismatch=[0-9]*' "$W/run-$LB.out")"
+arm $LB.gored_c5_comp_to_exec_tcp_flows flows "$(flows "$(P $LB C5_fwd_stream_comp_to_exec)")"
+arm $LB.gored_c8_comp_to_exec_udp_flows flows "$(flows "$(P $LB C8_fwd_udp_comp_to_exec)")"
+arm $LB.c6_exec_to_comp_still_cut post=TIMEOUT "$(grep -o 'post=[A-Z0-9]*' <<<"$(P $LB C6_fwd_echo_exec_to_comp)")"
+
+echo "== R10 infra exemption: an infra endpoint inside comp4, outside allow4 (L3)"
+LB=l3i; RUNOUT=$(runit $LB "$W/g-l3i/ruleset.nft" "$W/g-l3i/plan.json" "$SRC" 0 2); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"
+# L3 capability intact with the drop rendered
+arm $LB.b123_exec_allow_reach "OPEN OPEN rc=0" "$(w1 "$(P $LB B1_exec_allow_tcp)") $(w1 "$(P $LB B2_exec_allow_udp)") $(P $LB B3_exec_allow_icmp)"
+arm $LB.b6_comp_inbound_dnat_open "OPEN EXECLISTEN-203.0.113.20" "$(P $LB B6_comp_inbound_exec)"
+arm $LB.a2_exec_internet_open OPEN "$(w1 "$(P $LB A2_exec_internet)")"
+# the exemption carries a real flow while the window is open: the declared
+# pair connects and its stream flows; the same host's other port (no infra
+# pair, no allow4 address) is dropped, so the reach is the pair's alone
+arm $LB.bi_infra_pair_open "OPEN XINFRA-198.18.5.1" "$(P $LB BI_exec_infra_pair_tcp)"
+arm $LB.bj_infra_host_other_port dropped "$(dropped "$(P $LB BJ_exec_infra_host_other_port)")"
+arm $LB.f7_infra_stream_noflush_flows flows "$(flows "$(P $LB F7_fwd_infra_stream_noflush)")"
+arm $LB.close "flush_failed=0 left=0 fl1_mismatch=0" "$(grep -o 'flush_failed=[0-9]* left=[0-9]* fl1_mismatch=[0-9]*' "$W/run-$LB.out")"
+# and it ends with the flush: infra4_swexec is a reach set
+arm $LB.c7_infra_stream_was_established 65536 "$(pre "$(P $LB C7_fwd_infra_stream_comp_to_exec)")"
+arm $LB.c7_infra_to_exec_bytes_after_flush 0 "$(post "$(P $LB C7_fwd_infra_stream_comp_to_exec)")"
+arm $LB.c5_comp_to_exec_tcp_bytes_after_flush 0 "$(post "$(P $LB C5_fwd_stream_comp_to_exec)")"
+arm $LB.d_exec_internet_still_open OPEN "$(w1 "$(P $LB D_exec_internet)")"
+
+echo "== go-red R10 exemption: the exec drop rendered without its infra clause"
+LB=r10ni; RUNOUT=$(runit $LB "$W/g-r10ni/ruleset.nft" "$W/g-r10ni/plan.json" "$M8" 0 2); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"
+arm $LB.gored_infra_pair_unreachable dropped "$(dropped "$(P $LB BI_exec_infra_pair_tcp)")"
+arm $LB.gored_infra_stream_noflush_no_bytes "0 ERRTIMEOUT" "$(pre "$(P $LB F7_fwd_infra_stream_noflush)") $(grep -o 'post=[A-Z0-9]*' <<<"$(P $LB F7_fwd_infra_stream_noflush)" | cut -d= -f2)"
+arm $LB.allow_target_still_open OPEN "$(w1 "$(P $LB B1_exec_allow_tcp)")"
 
 echo "== go-red W1-1: the W1 rendering (L3 forward and DNAT in TCP-ONLY)"
 LB=w11; RUNOUT=$(runit $LB "$W/g-w11/ruleset.nft" "$W/g-w11/plan.json" "$M1" 0); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"
@@ -363,8 +555,13 @@ arm $LB.exec_to_front_still_cut post=TIMEOUT "$(grep -o 'post=[A-Z0-9]*' <<<"$(P
 echo "== go-red D phase: Pentest f5 (negated accept, netdev and inet)"
 LB=f5; RUNOUT=$(runit $LB "$W/g-f5/ruleset.nft" "$W/g-f5/plan.json" "$M3" 0); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"
 arm $LB.close_reads_clean "flush_failed=0 left=0 fl1_mismatch=0" "$(grep -o 'flush_failed=[0-9]* left=[0-9]* fl1_mismatch=[0-9]*' "$W/run-$LB.out")"
-arm $LB.gored_d_exec_allow_reach "OPEN OPEN rc=0" "$(w1 "$(P $LB D_exec_allow_tcp)") $(w1 "$(P $LB D_exec_allow_udp)") $(P $LB D_exec_allow_icmp)"
-arm $LB.gored_d_reach_count_nonzero 1 "$(n=$(grep "^PROBE $LB D_" "$W/run-$LB.out" | grep -v D_exec_internet | grep -vc -e ' TIMEOUT$' -e ' rc=1$' -e ' REFUSED$'); [ "$n" -gt 0 ] && echo 1 || echo 0)"
+# s4e8: this go-red read `OPEN OPEN rc=0` on the D probes until fwd_return's
+# source drop landed; the drop cuts the REPLIES here too, so the round trips
+# read dropped although exec's packets are DELIVERED to the competition. The
+# arrival counters read that delivery (and the arm that counted "any D line
+# not dropped" is gone: the DNS uid's `ERR 1` line always satisfied it).
+arm $LB.gored_d_exec_packets_arrive_after_flush "1 1 1" "$(arrnz "$(P $LB DA_exec_arrivals_after_flush)")"
+arm $LB.d_round_trips_read_dropped_by_the_return_drop "dropped dropped dropped" "$(dropped "$(P $LB D_exec_allow_tcp)") $(dropped "$(P $LB D_exec_allow_udp)") $(dropped "$(P $LB D_exec_allow_icmp)")"
 
 echo "== go-red gr2: the c61ff32 egress scope and front-out (N1/R3 and R2 cures removed)"
 LB=gr2; RUNOUT=$(runit $LB "$W/g-gr2/ruleset.nft" "$W/g-gr2/plan.json" "$M4" 0); printf '%s\n' "$RUNOUT" | grep '^RAW'; arm $LB.run rc=0 "$(tail -1 <<<"$RUNOUT")"
