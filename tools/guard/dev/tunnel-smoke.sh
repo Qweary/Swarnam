@@ -21,7 +21,7 @@
 #
 # Usage: tunnel-smoke.sh [group,...]   (consts status contract refuse bootstrap
 #        up b5 forward drop pdeath closed closebound wedge mode stop hostile own
-#        lcheck rc dumpable cap parser dataprobe pcmd envnl swap g7 probe envsplit nonreg, and
+#        lcheck rc dumpable cap parser dataprobe pcmd envnl swap g7 probe envsplit nonreg stopstart, and
 #        one per channel kind: kfwd kx11 kagent ktun kgss klocal kenv krcmd ktty
 #        kctl; default all)
 # pcmd: a configured ProxyCommand is refused (Pentest F-1). envnl: a variable
@@ -32,7 +32,9 @@
 # (Shielding N-1). rc.preload asserts a WARNING now, not a refusal (G6).
 # envsplit: a ${...} split across two variables is refused (Pentest W2 finding 4).
 # nonreg: a FIFO in any of the four file keys, a %-token path included, is refused
-# at once instead of holding the start (Pentest W2 finding 1).
+# at once instead of holding the start (Pentest W2 finding 1). stopstart: a stop
+# signal, or --stop, ends a start held in its HELLO wait or its forward probe
+# within 5 s (Pentest W2 finding 2).
 # Needs gcc as well (rc.preload builds a no-op prctl to preload): without it
 # that arm reads so=NOT-BUILT, a MISMATCH.
 # sw-tunnel's root-owned inputs sit under its code constant PREFIX; the driver

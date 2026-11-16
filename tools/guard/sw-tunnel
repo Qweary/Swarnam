@@ -386,6 +386,7 @@ REFRESH_S = 10.0
 STATUS_S = 1.0
 HELLO_S = 30.0
 PROBE_S = 8.0
+START_SLICE_S = 0.25                # W2 finding 2: the start's waits look for a stop signal this often
 PONG_MAX_S = 3 * REFRESH_S          # FL-2: no PONG this long -> helper unknown, torn down
 BYE_S = 5.0                         # FL-2: CLOSE -> BYE, then ssh -O exit
 STATUS_MAX = 1 << 16                # FL-2: a larger status document is never written
@@ -1282,6 +1283,12 @@ class Tunnel:
         self.obuf += (json.dumps(d, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
         self.flush()
 
+    def starting_stopped(self):
+        """A stop signal arrived while the tunnel is still starting (W2
+        finding 2). Only while STARTING: teardown sets state "down" first,
+        and its own CLOSE/BYE waits must still run after a signal."""
+        return self.stop_sig is not None and self.state == "starting"
+
     def flush(self, block_s=0.0):
         end = time.monotonic() + block_s
         while self.obuf and self.ssh is not None:
@@ -1289,9 +1296,10 @@ class Tunnel:
                 n = os.write(self.ssh.stdin.fileno(), self.obuf)
                 del self.obuf[:n]
             except BlockingIOError:
-                if time.monotonic() >= end:
+                if time.monotonic() >= end or self.starting_stopped():
                     return
-                select.select([], [self.ssh.stdin.fileno()], [], max(0.0, end - time.monotonic()))
+                select.select([], [self.ssh.stdin.fileno()], [],
+                              min(START_SLICE_S, max(0.0, end - time.monotonic())))
             except OSError:
                 self.obuf = bytearray()
                 return
@@ -1332,7 +1340,9 @@ class Tunnel:
     def await_frame(self, pred, timeout):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
-            fs = self.frames(max(0.0, end - time.monotonic()))
+            if self.starting_stopped():
+                raise Fail("signal_during_start")
+            fs = self.frames(min(START_SLICE_S, max(0.0, end - time.monotonic())))
             if fs is None:
                 return None
             for f in fs:
@@ -1439,14 +1449,18 @@ class Tunnel:
             raise Fail("key_refused")
         self.push_scope(force=True)
         self.push_window(force=True)
+        if self.starting_stopped():
+            raise Fail("signal_during_start")
         r = subprocess.run([self.a.ssh, "-F", "none", "-S", self.ctl, "-O", "forward", "-L",
                             "%s:127.0.0.1:%d" % (FWD_SOCK, port), self.a.jumpbox],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=15, env=ssh_env())
         if r.returncode != 0:
             raise Fail("forward:rc_%d" % r.returncode)
-        res = probe(self.key, self.ssh.pid, nb)
+        res = probe(self.key, self.ssh.pid, nb, abort=self.starting_stopped)
         self.forward.update(state="ok" if res == "ok" else "fail", checked_t=round(time.time(), 3))
+        if res == "aborted":
+            raise Fail("signal_during_start")
         if res != "ok":
             raise Fail("forward_probe:%s" % res)
         why = self.listener_check()

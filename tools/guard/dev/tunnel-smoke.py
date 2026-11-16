@@ -216,6 +216,15 @@ NONREG = {
     "pct": SSH_CONFIG + "  IdentityFile %d/nr-fifo\n",
     "gkhlit": SSH_CONFIG + "  GlobalKnownHostsFile %s/g%%d\n" % NR,
 }
+# Pentest W2 finding 2: two starts that hold. slowpy: the jumpbox "python" never runs the
+# helper, so no HELLO comes (the 30 s HELLO wait). slowfwd: the shim moves `-O forward` onto
+# a J port where a listener never answers, so the start's forward probe waits its 8 s, and
+# marks the moment the forward was asked for.
+SLOWPY = "#!/bin/sh\nexec sleep 45\n"
+SILENT_PORT = 7999
+SLOWFWD_PRE = ('case " $* " in *" -O forward "*) : > /run/logs/fwd-called; '
+               'set -- $(printf \'%%s\\n\' "$@" | sed \'s/:127\\.0\\.0\\.1:[0-9]*$/:127.0.0.1:%d/\');; esac\n'
+               % SILENT_PORT)
 # the control: the same keys naming REGULAR files, a %-token path among them
 NONREG_CTL = SSH_CONFIG + "  IdentityFile %d/nr-reg\n  CertificateFile %d/nr-reg\n" + \
     "  GlobalKnownHostsFile %s/greg\n" % NR
@@ -329,6 +338,8 @@ def setup():
     for k, text in NONREG.items():
         shim("nr" + k, text)
     shim("nrctl", NONREG_CTL)
+    put(FX + "/slowpy", SLOWPY, 0o755)
+    shim("slowfwd", SSH_CONFIG, SLOWFWD_PRE)
     shim("agentkey", AGENTCFG)
     # `ssh -G` whose answer lacks the user (a missing needed key must fail loudly, naming it)
     shim("nouser", SSH_CONFIG, 'if [ "$1" = -G ]; then /usr/bin/ssh -F /run/fx/ssh_nouser "$@" | grep -v "^user "; exit 0; fi\n')
@@ -1762,6 +1773,89 @@ def g_nonreg(prog):
     return out
 
 
+def signal_reading(prog, p, cap=8.0):
+    """SIGTERM to a sw-tunnel that is starting: its next line and whether it
+    exited within 5 s of the signal (a process still there at `cap` is killed)."""
+    t0 = time.monotonic()
+    p.send_signal(signal.SIGTERM)
+    line = readline(p, cap)
+    if line:
+        record(prog, line)
+    try:
+        p.wait(max(0.1, cap - (time.monotonic() - t0)))
+    except subprocess.TimeoutExpired:
+        p.kill()
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
+    dt = time.monotonic() - t0 if p.returncode is not None else 99.0
+    return "%s exit_within_5s=%s" % (re.sub(r" (build|pid)=\S+", "", line) or "noline",
+                                     "yes" if dt < 5.0 and p.returncode != -signal.SIGKILL else "no")
+
+
+def g_stopstart(prog):
+    """Pentest W2 finding 2: a stop signal while the tunnel is STARTING was
+    ignored until the start's own wait ran out (61 s on a FIFO key path,
+    measured by the pentest), and `--stop` gives up after 8 s. Every wait
+    of the start now looks for the signal at least every 0.25 s and ends
+    the start: verdict=FAIL reason=signal_during_start, within 5 s (the
+    teardown's own CLOSE/BYE wait included).
+    hello: the jumpbox's python never starts the helper; SIGTERM 2 s in,
+    inside the 30 s HELLO wait (go-red no_start_signal_check: held).
+    probe: `-O forward` is moved onto a J port whose listener never
+    answers; SIGTERM 1 s after the forward was asked for, inside the
+    start's 8 s forward probe (go-red start_probe_no_abort, the probe
+    called without abort as the pentest's cure left it: held).
+    stop_verb: the operator's own path, `sw-tunnel tcp --stop` 2 s into
+    the same held HELLO wait: done=yes (it gives up after 8 s, so the
+    pre-cure start read done=no).
+    after_up: a tunnel that is UP, then SIGTERM: down reason=signal, rc 0.
+    The check is keyed on state "starting" (go-red signal_check_not_up,
+    the pentest's first try `!= "up"`: it fired inside teardown and the
+    line read signal_during_start)."""
+    out = {}
+    p = tunnel(prog, extra=("--python", FX + "/slowpy"), wait_line=False)
+    time.sleep(2.0)
+    out["hello"] = (signal_reading(prog, p),
+                    "SW-TUNNEL tcp verdict=FAIL reason=signal_during_start exit_within_5s=yes")
+    stop_all()
+    p = tunnel(prog, extra=("--python", FX + "/slowpy"), wait_line=False)
+    time.sleep(2.0)
+    sl = re.sub(r" build=\S+", "", verb(prog, "stop"))
+    out["stop_verb"] = ("%s tunnel_gone=%s" % (sl, "yes" if wait_for(lambda: p.poll() is not None, 1.0) else "no"),
+                        "SW-TUNNEL tcp stop done=yes tunnel_gone=yes")
+    stop_all()
+    try:
+        os.unlink(LOGS + "/fwd-called")
+    except OSError:
+        pass
+
+    def mk():
+        ls = socket.socket()
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.bind(("127.0.0.1", SILENT_PORT))
+        ls.listen(16)
+        return ls
+    ls = in_ns(NS_J, mk)
+    try:
+        p = tunnel(prog, ssh=FX + "/ssh-slowfwd", wait_line=False)
+        asked = wait_for(lambda: os.path.exists(LOGS + "/fwd-called"), 20.0)
+        time.sleep(1.0)
+        out["probe"] = ("%s asked=%s" % (signal_reading(prog, p), "yes" if asked else "no"),
+                        "SW-TUNNEL tcp verdict=FAIL reason=signal_during_start exit_within_5s=yes asked=yes")
+    finally:
+        ls.close()
+    stop_all()
+    p = tunnel(prog)
+    first = re.sub(r" scope=\S+ window=\S+", "", line_of(p))
+    nxt = signal_reading(prog, p)
+    out["after_up"] = ("%s then %s rc=%s" % (first, nxt, p.returncode),
+                       "SW-TUNNEL tcp up forward=ok helper=ok then SW-TUNNEL tcp down reason=signal "
+                       "exit_within_5s=yes rc=0")
+    return out
+
+
 def g_envsplit(prog):
     """Pentest W2 finding 4: `CertificateFile ${SWA}${SWB}` with SWA=`/c/$`
     and SWB=`{HOME}`. Neither value holds a ${; the expanded result is
@@ -1980,7 +2074,7 @@ GROUPS = {"consts": g_consts, "status": g_status, "contract": g_contract, "refus
           "stop": g_stop, "hostile": g_hostile, "own": g_own, "lcheck": g_lcheck, "rc": g_rc,
           "dumpable": g_dumpable, "cap": g_cap, "parser": g_parser, "dataprobe": g_dataprobe,
           "pcmd": g_pcmd, "envnl": g_envnl, "swap": g_swap, "g7": g_g7, "probe": g_probe,
-          "envsplit": g_envsplit, "nonreg": g_nonreg}
+          "envsplit": g_envsplit, "nonreg": g_nonreg, "stopstart": g_stopstart}
 for _k in KIND_LINES:
     GROUPS["k" + _k] = kind_group(_k)
 
@@ -2031,7 +2125,7 @@ MUTANTS = [
      [('if hashlib.sha256(p).hexdigest()!="@D@":', 'if False:', 1)]),
     # Q6: the measured forward probe removed (start trusts ssh -O forward's rc)
     ("no_forward_probe", "forward.measured",
-     [('        res = probe(self.key, self.ssh.pid, nb)\n', '        res = "ok"\n', 1)]),
+     [('        res = probe(self.key, self.ssh.pid, nb, abort=self.starting_stopped)\n', '        res = "ok"\n', 1)]),
     # B5: an untrusted token read as ABSENT (not expired) instead of MISSING
     ("token_fail_absent", "b5.token_untrusted",
      [("    if not stat.S_ISREG(st.st_mode) or st.st_uid != ROOT_UID or st.st_mode & 0o022:\n        return None\n"
@@ -2187,6 +2281,20 @@ MUTANTS = [
      [("        return x.replace(\"%\", \"%%\")\n    out = ENV_REF.sub(sub, v)\n    if \"${\" in out:\n",
        "        if \"${\" in x:\n            raise Fail(\"sshcfg:env_value:%s\" % key)\n"
        "        return x.replace(\"%\", \"%%\")\n    out = ENV_REF.sub(sub, v)\n    if False:\n", 1)]),
+    # W2 finding 2: the start's waits no longer look for a stop signal (as first built: the
+    # await, the flush and the check before -O forward; the probe's abort is a separate go-red)
+    ("no_start_signal_check", "stopstart.hello",
+     [("        return self.stop_sig is not None and self.state == \"starting\"\n", "        return False\n", 1),
+      ("        res = probe(self.key, self.ssh.pid, nb, abort=self.starting_stopped)\n",
+       "        res = probe(self.key, self.ssh.pid, nb, abort=lambda: self.stop_sig is not None)\n", 1)]),
+    # ... the start probe called without abort, as the pentest's cure left it
+    ("start_probe_no_abort", "stopstart.probe",
+     [("        res = probe(self.key, self.ssh.pid, nb, abort=self.starting_stopped)\n",
+       "        res = probe(self.key, self.ssh.pid, nb)\n", 1)]),
+    # ... keyed on `!= "up"` (the pentest's first try): it fires inside teardown
+    ("signal_check_not_up", "stopstart.after_up",
+     [("        return self.stop_sig is not None and self.state == \"starting\"\n",
+       "        return self.stop_sig is not None and self.state != \"up\"\n", 1)]),
     # W2 finding 1: the not-regular refusal removed (a FIFO key path holds the start)
     ("no_nonregular_check", "nonreg.id",
      [('            if any(q is not None and not_regular(q) for q in paths):\n', '            if False:\n', 1)]),
