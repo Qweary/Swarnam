@@ -19,7 +19,8 @@ WHO RUNS IT. Its own dedicated account, created as
   useradd --system --shell /usr/sbin/nologin swfwd
 and never root, never a guard account (swarnam, swexec, swrun, swrelay,
 swsink, swtcp, swdns-*), never an account with a login shell (pw_shell not
-ending in nologin or false) and never a member of sudo, wheel or admin: each
+ending in nologin or false) and never a member of root, sudo, wheel or admin
+(primary or supplementary): each
 is refused at start (guard_account, run_as_root, login_shell, admin_group).
 The test is account_refusal(), the one predicate install.sh also applies
 (through `grant-check`) before it grants read of the chain; the grant adds
@@ -196,7 +197,9 @@ def read_conf(path):
     return conf
 
 
-ADMIN_GROUPS = ("sudo", "wheel", "admin")
+# root: a primary or supplementary root group can read and write what root
+# owns group-wise, so it is refused like the sudo groups (s4e11 LOW 2).
+ADMIN_GROUPS = ("root", "sudo", "wheel", "admin")
 NOLOGIN_SHELLS = ("nologin", "false")
 
 

@@ -4,8 +4,11 @@
   python3 -I necro-fwd-smoke.py --necro DIR [--work DIR]
 
 DIR is an EXPORT of the NECROMANCER tree (git archive <commit> | tar -x),
-never a clone. Its server runs on 127.0.0.1 only, from a temp store. The
-chain is written by the sink's own Chain class (sw-sinkd.py, imported, no
+never a clone, extracted under umask 022: a client/ dir or necro_hook.py that
+is group- or other-writable is refused by the forwarder, so the suite checks
+that first and fails (ARM name=harness) rather than run every arm against
+that refusal. Any other crash also ends in a FAIL verdict line. Its server
+runs on 127.0.0.1 only, from a temp store. The chain is written by the sink's own Chain class (sw-sinkd.py, imported, no
 socket, no admission), so every line carries the identity the sink stamps.
 Rootless: no namespace, no network beyond loopback.
 
@@ -601,6 +604,8 @@ def scenario(necro, root, fwd=FWD, which=None, env_token=None):
                 ("bash", "swfwd:/bin/bash:swfwd", "reason=login_shell"),
                 ("sudo", "swfwd:/usr/sbin/nologin:swfwd,sudo", "reason=admin_group"),
                 ("wheel", "swfwd:/usr/sbin/nologin:wheel", "reason=admin_group"),
+                ("root_primary", "swfwd:/usr/sbin/nologin:root", "reason=admin_group"),
+                ("root_supp", "swfwd:/usr/sbin/nologin:swfwd,root", "reason=admin_group"),
                 ("guard", "swsink:/usr/sbin/nologin:swsink", "reason=guard_account"),
                 ("false", "swfwd:/bin/false:swfwd", "SW-NECRO-FWD once ")):
             fx, _, _ = fwd_on("acct-" + tag, a_bytes, facts=facts)
@@ -683,6 +688,13 @@ MUTANTS = {
     "no_group_check": ("account_refusals",
                        "    if set(groups) & set(ADMIN_GROUPS):\n",
                        "    if False:\n"),
+    # s4e11 LOW 2: the root group no longer an admin group (start and grant)
+    "no_root_group": ("account_refusals",
+                      "ADMIN_GROUPS = (\"root\", \"sudo\", \"wheel\", \"admin\")\n",
+                      "ADMIN_GROUPS = (\"sudo\", \"wheel\", \"admin\")\n"),
+    "grant_no_root_group": ("install_grant_account",
+                            "ADMIN_GROUPS = (\"root\", \"sudo\", \"wheel\", \"admin\")\n",
+                            "ADMIN_GROUPS = (\"sudo\", \"wheel\", \"admin\")\n"),
     # PT F5 (s4e11): grant-check's own additions taken out, each read by
     # running install.sh's swfwd_grant against the mutant forwarder
     "grant_no_system_uid": ("install_grant_account",
@@ -765,6 +777,8 @@ GRANT_CASES = (
     ("sudo", ["swfwd:x:990:990::/nonexistent:" + NOL], "swfwd:%s:swfwd,sudo" % NOL, 1,
      (1, "refused", "admin_group")),
     ("admin", ["swfwd:x:990:990::/nonexistent:" + NOL], "swfwd:%s:admin" % NOL, 1,
+     (1, "refused", "admin_group")),
+    ("root_group", ["swfwd:x:990:0::/nonexistent:" + NOL], "swfwd:%s:root" % NOL, 1,
      (1, "refused", "admin_group")),
     ("uid0", ["swfwd:x:0:990::/nonexistent:" + NOL], "swfwd:%s:swfwd" % NOL, 1,
      (1, "refused", "run_as_root")),
@@ -872,6 +886,42 @@ def install_arm():
     return mism, 1 + len(INSTALL_GORED)
 
 
+def export_unsafe(necro):
+    """The forwarder refuses a client whose directory or file is writable by
+    group or others (read_client). An export made under umask 002 is such a
+    client, so every arm would read that refusal instead of what it tests.
+    -> a reason, or None. Same predicate as the forwarder's _safe_owner_mode."""
+    cd = os.path.join(necro, "client")
+    for p in (cd, os.path.join(cd, "necro_hook.py")):
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return "missing:%s" % os.path.relpath(p, necro)
+        if st.st_uid not in (0, os.geteuid()) or st.st_mode & 0o022:
+            return "group_or_other_writable:%s" % os.path.relpath(p, necro)
+    return None
+
+
+def export_preflight_arm(root):
+    """The preflight itself goes red: a client dir made group-writable must
+    be flagged, the same dir at 0755 must not be."""
+    d = tempfile.mkdtemp(prefix="nfs-pre-", dir=root)
+    os.makedirs(os.path.join(d, "client"))
+    with open(os.path.join(d, "client", "necro_hook.py"), "w") as f:
+        f.write("# stand-in\n")
+    os.chmod(os.path.join(d, "client", "necro_hook.py"), 0o644)
+    os.chmod(os.path.join(d, "client"), 0o755)
+    clean = export_unsafe(d)
+    os.chmod(os.path.join(d, "client"), 0o775)
+    gw_dir = export_unsafe(d)
+    os.chmod(os.path.join(d, "client"), 0o755)
+    os.chmod(os.path.join(d, "client", "necro_hook.py"), 0o664)
+    gw_file = export_unsafe(d)
+    shutil.rmtree(d, ignore_errors=True)
+    arm("export_preflight", clean is None and bool(gw_dir) and bool(gw_file),
+        "clean=%s gw_dir=%s gw_file=%s" % (clean, gw_dir, gw_file))
+
+
 def mutant_copy(root, name, old, new):
     d = os.path.join(root, "mut-" + name)
     os.makedirs(d)
@@ -894,7 +944,13 @@ def main():
     WORKROOT[0] = root
     necro = os.path.realpath(a.necro)
     mism = 0
+    gored = 0
     try:
+        why = export_unsafe(necro)
+        if why:
+            raise HarnessError("necro_export_unsafe %s (extract the export under umask 022, "
+                               "or chmod -R go-w it)" % why)
+        export_preflight_arm(root)
         scenario(necro, root, env_token=True)
         m, gored = install_arm()
         mism += m
@@ -919,6 +975,10 @@ def main():
                 sys.stdout.flush()
     except HarnessError as e:
         print("ARM name=harness verdict=FAIL %s" % str(e)[:200])
+        RESULTS.append(("harness", False))
+        gored = 0
+    except Exception as e:      # any crash still ends in a FAIL verdict line
+        print("ARM name=harness verdict=FAIL crash=%s %s" % (type(e).__name__, str(e)[:200]))
         RESULTS.append(("harness", False))
         gored = 0
     finally:
