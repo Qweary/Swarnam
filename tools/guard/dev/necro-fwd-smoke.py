@@ -681,8 +681,23 @@ MUTANTS = {
                        "    if os.path.basename(shell or \"\") not in NOLOGIN_SHELLS:\n",
                        "    if False:\n"),
     "no_group_check": ("account_refusals",
-                       "    if groups & set(ADMIN_GROUPS):\n",
+                       "    if set(groups) & set(ADMIN_GROUPS):\n",
                        "    if False:\n"),
+    # PT F5 (s4e11): grant-check's own additions taken out, each read by
+    # running install.sh's swfwd_grant against the mutant forwarder
+    "grant_no_system_uid": ("install_grant_account",
+                            "    if not 0 < uid <= sys_uid_max(login_defs):\n",
+                            "    if False:\n"),
+    "grant_no_local_agree": ("install_grant_account",
+                             "    if db_name != name or db_shell != shell:\n",
+                             "    if False:\n"),
+    "grant_no_shared_uid": ("install_grant_account",
+                            "    if any(r[1] == uid and r[0] != name for r in rows):\n",
+                            "    if False:\n"),
+    "grant_no_shared_predicate": ("install_grant_account",
+                                  "    why = account_refusal(uid, name, shell, groups)\n"
+                                  "    if why:\n        return why, uid\n",
+                                  "    pass\n"),
     # the torn-tail rule taken out: every bad line is a break
     "no_torn_rule": ("torn_is_not_break",
                      "self.brk(boff, blen, bsha, \"torn\" if torn else \"unverifiable_line\")",
@@ -694,22 +709,138 @@ INSTALL = os.path.join(G, "install.sh")
 
 
 def install_grant_ok(text):
-    """F1, read from install.sh's text (its root steps have no rootless
-    harness): the swfwd grant exists, is conditional on the account, sits
-    after the log directory is made and BEFORE the chain's chattr +a, and
-    swfwd is never put in swlog."""
+    """F1, read from install.sh's text: the swfwd grant is a function that
+    runs grant-check before either setfacl, both ACLs name the uid it read,
+    and it is defined and called after the log directory is made and BEFORE
+    the chain's chattr +a; swfwd is never put in swlog."""
     ls = text.splitlines()
 
     def at(pred):
         return next((i for i, l in enumerate(ls) if pred(l.strip())), -1)
     i_dir = at(lambda l: l.startswith("d 700 swsink swlog /var/log/swarnam"))
-    i_if = at(lambda l: l.startswith("if getent passwd swfwd"))
-    i_x = at(lambda l: l.startswith("setfacl -m u:swfwd:x /var/log/swarnam"))
-    i_r = at(lambda l: l.startswith("setfacl -m u:swfwd:r /var/log/swarnam/chain.jsonl"))
+    i_fn = at(lambda l: l.startswith("swfwd_grant() {"))
+    i_gc = at(lambda l: l.startswith('gc=$(python3 -I -B "$G/sw-necro-fwd" grant-check --account swfwd'))
+    i_x = at(lambda l: l.startswith('setfacl -m "u:$fuid:x" /var/log/swarnam'))
+    i_r = at(lambda l: l.startswith('setfacl -m "u:$fuid:r" /var/log/swarnam/chain.jsonl'))
+    i_call = at(lambda l: l == "swfwd_grant || true")
     i_ch = at(lambda l: l.startswith("if chattr +a /var/log/swarnam/chain.jsonl"))
     no_swlog = not any(re.search(r"usermod\b.*swlog.*swfwd|usermod\b.*swfwd.*swlog", l) for l in ls)
-    return (-1 not in (i_dir, i_if, i_x, i_r, i_ch) and i_dir < i_if < i_x < i_r < i_ch
-            and no_swlog), (i_dir, i_if, i_x, i_r, i_ch)
+    no_name_acl = not any(re.search(r"setfacl\b.*u:swfwd:", l) for l in ls)
+    idx = (i_dir, i_fn, i_gc, i_x, i_r, i_call, i_ch)
+    return (-1 not in idx and i_dir < i_fn < i_gc < i_x < i_r < i_call < i_ch
+            and no_swlog and no_name_acl), idx
+
+
+def grant_fn(text):
+    """swfwd_grant() as install.sh defines it: from its opening line to the
+    first line that is exactly `}`."""
+    ls = text.splitlines(True)
+    a = next(i for i, l in enumerate(ls) if l.startswith("swfwd_grant() {"))
+    b = next(i for i in range(a, len(ls)) if ls[i].rstrip("\n") == "}")
+    return "".join(ls[a:b + 1])
+
+
+GRANT_STUB = r"""import importlib.util, sys
+from importlib.machinery import SourceFileLoader
+sys.dont_write_bytecode = True
+FWD, FACTS, PASSWD, DEFS = %r, %r, %r, %r
+loader = SourceFileLoader("sw_necro_fwd", FWD)
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("sw_necro_fwd", loader))
+loader.exec_module(mod)
+name, shell, groups = FACTS.split(":")
+mod.account_facts = lambda uid: (name, shell, set(g for g in groups.split(",") if g))
+sys.exit(mod.main(sys.argv[1:] + ["--passwd", PASSWD, "--login-defs", DEFS]))
+"""
+NOL = "/usr/sbin/nologin"
+# tag, local passwd lines, account-database stand-in (name:shell:groups),
+# swfwd known to getent, want (rc, FWD_GRANT, reason or None)
+GRANT_CASES = (
+    ("ok", ["swfwd:x:990:990::/nonexistent:" + NOL], "swfwd:%s:swfwd" % NOL, 1,
+     (0, "made", None)),
+    ("false_ok", ["swfwd:x:990:990::/nonexistent:/bin/false"], "swfwd:/bin/false:swfwd", 1,
+     (0, "made", None)),
+    ("no_account", [], "swfwd:%s:swfwd" % NOL, 0, (0, "none", None)),
+    ("login_shell", ["swfwd:x:990:990::/nonexistent:/bin/sh"], "swfwd:/bin/sh:swfwd", 1,
+     (1, "refused", "login_shell")),
+    ("sudo", ["swfwd:x:990:990::/nonexistent:" + NOL], "swfwd:%s:swfwd,sudo" % NOL, 1,
+     (1, "refused", "admin_group")),
+    ("admin", ["swfwd:x:990:990::/nonexistent:" + NOL], "swfwd:%s:admin" % NOL, 1,
+     (1, "refused", "admin_group")),
+    ("uid0", ["swfwd:x:0:990::/nonexistent:" + NOL], "swfwd:%s:swfwd" % NOL, 1,
+     (1, "refused", "run_as_root")),
+    ("user_uid", ["swfwd:x:1001:1001::/home/swfwd:" + NOL], "swfwd:%s:swfwd" % NOL, 1,
+     (1, "refused", "not_system_uid")),
+    ("directory_only", ["other:x:991:991::/nonexistent:" + NOL], "swfwd:%s:swfwd" % NOL, 1,
+     (1, "refused", "not_local_account")),
+    ("db_disagrees", ["swfwd:x:990:990::/nonexistent:" + NOL], "swfwd:/bin/bash:swfwd", 1,
+     (1, "refused", "local_mismatch")),
+    ("shared_uid", ["swfwd:x:990:990::/nonexistent:" + NOL, "twin:x:990:990::/nonexistent:" + NOL],
+     "swfwd:%s:swfwd" % NOL, 1, (1, "refused", "shared_uid")),
+)
+
+
+def grant_account_ok(fwd, text):
+    """PT F5 (s4e11), RUN rather than read: install.sh's own swfwd_grant,
+    extracted from its text, under bash with getent/setfacl/getfacl stubbed
+    and $G holding a stand-in that runs `fwd`'s grant-check with a fake local
+    passwd and account database. A grant (any setfacl call) is made only for
+    a dedicated nologin system account; every refusal is a WARN naming the
+    reason, FWD_GRANT=refused and a non-zero return. -> (ok, detail)."""
+    fn = grant_fn(text)
+    d = tempfile.mkdtemp(prefix="nfs-grant-", dir=WORKROOT[0])
+    bin_ = os.path.join(d, "bin")
+    os.makedirs(bin_)
+    for n, body in (("getent", '[ "$STUB_GETENT" = 1 ]'),
+                    ("setfacl", 'echo "$*" >> "$CALLS"'),
+                    ("getfacl", "exit 0")):
+        with open(os.path.join(bin_, n), "w") as f:
+            f.write("#!/bin/sh\n%s\n" % body)
+        os.chmod(os.path.join(bin_, n), 0o755)
+    defs = os.path.join(d, "login.defs")
+    with open(defs, "w") as f:
+        f.write("UID_MIN 1000\nSYS_UID_MAX 999\n")
+    got, ok = [], True
+    for tag, rows, facts, known, (wrc, wgrant, wreason) in GRANT_CASES:
+        cd = os.path.join(d, tag)
+        os.makedirs(cd)
+        pw = os.path.join(cd, "passwd")
+        with open(pw, "w") as f:
+            f.write("root:x:0:0:root:/root:/bin/bash\n" + "".join(r + "\n" for r in rows))
+        with open(os.path.join(cd, "sw-necro-fwd"), "w") as f:
+            f.write(GRANT_STUB % (fwd, facts, pw, defs))
+        calls = os.path.join(cd, "calls")
+        script = os.path.join(cd, "run.sh")
+        with open(script, "w") as f:
+            f.write("set -u\nG=%s\n%s\nswfwd_grant; echo \"RC=$? FWD_GRANT=$FWD_GRANT\"\n"
+                    % (cd, fn))
+        env = dict(os.environ, PATH=bin_ + ":" + os.environ.get("PATH", ""),
+                   STUB_GETENT=str(known), CALLS=calls)
+        r = subprocess.run(["bash", script], capture_output=True, text=True, timeout=30, env=env)
+        lines = r.stdout.strip().splitlines()
+        last = lines[-1] if lines else "none"
+        made = open(calls).read().split("\n")[:-1] if os.path.exists(calls) else []
+        if wgrant == "made":
+            good = (last == "RC=0 FWD_GRANT=made"
+                    and made == ["-m u:990:x /var/log/swarnam", "-m u:990:r /var/log/swarnam/chain.jsonl"])
+        elif wgrant == "none":
+            good = last == "RC=0 FWD_GRANT=none" and not made
+        else:
+            good = (last == "RC=%d FWD_GRANT=%s" % (wrc, wgrant) and not made
+                    and any(l.startswith("SW-INSTALL WARN swfwd is not a dedicated")
+                            and ("reason=%s)" % wreason) in l for l in lines))
+        got.append("%s=%s" % (tag, "ok" if good else "BAD[%s|%d calls]" % (last, len(made))))
+        ok = ok and good
+    shutil.rmtree(d, ignore_errors=True)
+    return ok, " ".join(got)
+
+
+INSTALL_GORED = {
+    # the account gate taken out of install.sh: setfacl runs whatever grant-check said
+    "install_no_account_check": ('    *) fuid="" ;;\n', '    *) fuid=990 ;;\n'),
+    # grant-check's verdict ignored, the uid taken from the account database
+    "install_uid_from_name": ('"SW-NECRO-FWD grant-check verdict=PASS uid="*) fuid=${gc##*uid=} ;;',
+                              '*) fuid=$(id -u swfwd 2>/dev/null || echo 990) ;;'),
+}
 
 
 def install_arm():
@@ -717,10 +848,11 @@ def install_arm():
     ok, idx = install_grant_ok(text)
     syn = subprocess.run(["bash", "-n", INSTALL], capture_output=True).returncode
     arm("install_grant_before_chattr", ok and syn == 0, "lines=%s bash_n=%d" % (idx, syn))
-    # go-red: the same block moved after the chattr (where the kernel refuses it)
+    mism = 0
+    # go-red: the function and its call moved after the chattr (where the kernel refuses it)
     ls = text.splitlines(True)
-    a = next(i for i, l in enumerate(ls) if l.startswith("if getent passwd swfwd"))
-    b = next(i for i in range(a, len(ls)) if ls[i].rstrip("\n") == "fi")
+    a = next(i for i, l in enumerate(ls) if l.startswith("swfwd_grant() {"))
+    b = next(i for i, l in enumerate(ls) if l.rstrip("\n") == "swfwd_grant || true")
     moved = ls[:a] + ls[b + 1:]
     c = next(i for i, l in enumerate(moved) if l.startswith("if chattr +a /var/log/swarnam/chain.jsonl"))
     e = next(i for i in range(c, len(moved)) if moved[i].rstrip("\n") == "fi")
@@ -728,7 +860,16 @@ def install_arm():
     bites = not install_grant_ok("".join(moved))[0]
     print("GORED mutant=grant_after_chattr arm=install_grant_before_chattr landed=%s bites=%s" % (
         "yes" if moved != ls else "no", "yes" if bites else "no"))
-    return 0 if bites else 1
+    mism += 0 if bites else 1
+    gok, detail = grant_account_ok(FWD, text)
+    arm("install_grant_account", gok, detail)
+    for name, (old, new) in INSTALL_GORED.items():
+        landed = text.count(old) == 1
+        bites = landed and not grant_account_ok(FWD, text.replace(old, new))[0]
+        print("GORED mutant=%s arm=install_grant_account landed=%s bites=%s" % (
+            name, "yes" if landed else "no", "yes" if bites else "no"))
+        mism += 0 if bites else 1
+    return mism, 1 + len(INSTALL_GORED)
 
 
 def mutant_copy(root, name, old, new):
@@ -755,13 +896,15 @@ def main():
     mism = 0
     try:
         scenario(necro, root, env_token=True)
-        gored = 1
-        mism += install_arm()
+        m, gored = install_arm()
+        mism += m
         if not a.skip_gored:
             for name, (target, old, new) in MUTANTS.items():
                 path, landed = mutant_copy(root, name, old, new)
                 res = {}
-                if landed:
+                if landed and target == "install_grant_account":
+                    res = {target: grant_account_ok(path, open(INSTALL).read())[0]}
+                elif landed:
                     try:
                         res = scenario(necro, root, fwd=path, which={target}, env_token=True)
                     except Exception as e:      # the arm never read: not a bite

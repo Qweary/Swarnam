@@ -10,6 +10,8 @@ any namespace, and adds nothing to what Swarnam can do. Stdlib only.
   sw-necro-fwd once   [--config F] [--state D]   one pass: read, spool, send
   sw-necro-fwd status [--config F] [--state D]   what is pending; read-only
   sw-necro-fwd check  [--config F] [--state D]   config, client, chain, route
+  sw-necro-fwd grant-check --account NAME        may install.sh grant NAME read
+                                                 of the chain? (run by root)
 Last line of each: SW-NECRO-FWD <verb> ... or SW-NECRO-FWD verdict=FAIL
 reason=<why>. Value-free: no address, token or command text is printed.
 
@@ -17,8 +19,15 @@ WHO RUNS IT. Its own dedicated account, created as
   useradd --system --shell /usr/sbin/nologin swfwd
 and never root, never a guard account (swarnam, swexec, swrun, swrelay,
 swsink, swtcp, swdns-*), never an account with a login shell (pw_shell not
-ending in nologin or false) and never a member of sudo or wheel: each is
-refused at start (guard_account, run_as_root, login_shell, admin_group).
+ending in nologin or false) and never a member of sudo, wheel or admin: each
+is refused at start (guard_account, run_as_root, login_shell, admin_group).
+The test is account_refusal(), the one predicate install.sh also applies
+(through `grant-check`) before it grants read of the chain; the grant adds
+three more: the account must be in the local /etc/passwd with the same uid
+and shell the account database reports (not_local_account, local_mismatch,
+shared_uid: never only a directory-service entry), and its uid must be a
+system uid, 1..SYS_UID_MAX of /etc/login.defs, 999 if unset
+(not_system_uid).
 A system account's home is /nonexistent, so pass --config and --state
 explicitly, e.g. --config /etc/sw-necro-fwd/fwd.conf (owned by swfwd, 0600)
 --state /var/lib/sw-necro-fwd (owned by swfwd, 0700). A guard agent-side or exec account is also in the fence's
@@ -104,6 +113,7 @@ spooling and retries. The spool and receipts are necro_hook's, under
 Read access (operator, root, once). The log directory is 0700 swsink and
 the chain is append-only (chattr +a). The kernel refuses an ACL write on an
 append-only inode (EPERM, root included), so the grant is, in this order:
+  sw-necro-fwd grant-check --account swfwd   # want verdict=PASS; else fix the account first
   setfacl -m u:swfwd:x /var/log/swarnam
   chattr -a /var/log/swarnam/chain.jsonl && setfacl -m u:swfwd:r /var/log/swarnam/chain.jsonl
   sw-guard apply ...            # puts +a back AND records a fresh append_only measurement
@@ -112,7 +122,8 @@ append-only inode (EPERM, root included), so the grant is, in this order:
 Never stop after `chattr -a`: verify reads append_only from the last apply's
 measurement, so a chain left without +a still grades `enabled`. install.sh
 makes the same grant itself, before its chattr, when a swfwd account exists
-at install time. swfwd is never added to swlog (the sink-socket group).
+at install time and `grant-check` passes; the ACL names the uid grant-check
+read, so the name is not resolved twice. Any refusal is a WARN, no grant. swfwd is never added to swlog (the sink-socket group).
 The grant adds no write bit, so sw-verify's record_perms grade is unchanged;
 it does widen who can READ the record (all of `rest` included), which is why
 the account must be dedicated and nologin.
@@ -185,7 +196,7 @@ def read_conf(path):
     return conf
 
 
-ADMIN_GROUPS = ("sudo", "wheel")
+ADMIN_GROUPS = ("sudo", "wheel", "admin")
 NOLOGIN_SHELLS = ("nologin", "false")
 
 
@@ -200,6 +211,21 @@ def account_facts(uid):
     return pw.pw_name, pw.pw_shell, groups
 
 
+def account_refusal(uid, name, shell, groups):
+    """The account rule, as a reason or None. The forwarder applies it to
+    itself at start and install.sh applies it (grant-check) before granting
+    read of the chain, so the two cannot drift."""
+    if uid == 0:
+        return "run_as_root"
+    if name in GUARD_ACCOUNTS or name.startswith("swdns-"):
+        return "guard_account"
+    if os.path.basename(shell or "") not in NOLOGIN_SHELLS:
+        return "login_shell"
+    if set(groups) & set(ADMIN_GROUPS):
+        return "admin_group"
+    return None
+
+
 def refuse_account():
     uid = os.geteuid()
     if uid == 0:
@@ -208,12 +234,70 @@ def refuse_account():
         name, shell, groups = account_facts(uid)
     except KeyError:
         raise Fail("account_unknown")
-    if name in GUARD_ACCOUNTS or name.startswith("swdns-"):
-        raise Fail("guard_account")
-    if os.path.basename(shell or "") not in NOLOGIN_SHELLS:
-        raise Fail("login_shell")
-    if groups & set(ADMIN_GROUPS):
-        raise Fail("admin_group")
+    why = account_refusal(uid, name, shell, groups)
+    if why:
+        raise Fail(why)
+
+
+def local_entries(path):
+    """-> [(name, uid, shell)] from a passwd-format FILE (never the account
+    database, so a directory-service entry is not in it). NIS compat lines
+    (+/-) and malformed lines are skipped."""
+    rows = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            p = line.rstrip("\n").split(":")
+            if len(p) != 7 or not p[0] or p[0][0] in "+-" or not p[2].isdigit():
+                continue
+            rows.append((p[0], int(p[2]), p[6]))
+    return rows
+
+
+def sys_uid_max(path):
+    """SYS_UID_MAX from login.defs; else UID_MIN - 1; else 999."""
+    vals = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 2 and p[0] in ("SYS_UID_MAX", "UID_MIN") and p[1].isdigit():
+                    vals[p[0]] = int(p[1])
+    except OSError:
+        pass
+    if "SYS_UID_MAX" in vals:
+        return vals["SYS_UID_MAX"]
+    if vals.get("UID_MIN", 0) > 1:
+        return vals["UID_MIN"] - 1
+    return 999
+
+
+def grant_refusal(name, passwd="/etc/passwd", login_defs="/etc/login.defs"):
+    """May install.sh grant `name` read of the chain? -> (reason or None,
+    uid). account_refusal() plus: one entry in the LOCAL passwd file, the
+    account database agreeing with it on uid and shell, no other local
+    entry on that uid, and a system uid."""
+    try:
+        rows = local_entries(passwd)
+    except OSError:
+        return "passwd_unreadable", None
+    mine = [r for r in rows if r[0] == name]
+    if len(mine) != 1:
+        return "not_local_account", None
+    _, uid, shell = mine[0]
+    try:
+        db_name, db_shell, groups = account_facts(uid)
+    except KeyError:
+        return "local_mismatch", uid
+    if db_name != name or db_shell != shell:
+        return "local_mismatch", uid
+    why = account_refusal(uid, name, shell, groups)
+    if why:
+        return why, uid
+    if any(r[1] == uid and r[0] != name for r in rows):
+        return "shared_uid", uid
+    if not 0 < uid <= sys_uid_max(login_defs):
+        return "not_system_uid", uid
+    return None, uid
 
 
 CLIENT_MAX = 4 << 20
@@ -703,17 +787,34 @@ def cmd_check(a):
     return 0 if verdict == "PASS" else 1
 
 
+def cmd_grant_check(a):
+    """install.sh, as root, before its setfacl. Reads no config and no
+    chain; prints the uid to grant, so the name is not resolved again."""
+    if not a.account:
+        raise Fail("usage_account")
+    why, uid = grant_refusal(a.account, a.passwd or "/etc/passwd",
+                             a.login_defs or "/etc/login.defs")
+    if why:
+        out("SW-NECRO-FWD grant-check verdict=FAIL reason=%s" % why)
+        return 1
+    out("SW-NECRO-FWD grant-check verdict=PASS uid=%d" % uid)
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="sw-necro-fwd")
-    p.add_argument("verb", choices=("run", "once", "status", "check"))
+    p.add_argument("verb", choices=("run", "once", "status", "check", "grant-check"))
     p.add_argument("--config")
     p.add_argument("--state")
     p.add_argument("--poll-s", type=float, default=POLL_S)
     p.add_argument("--drain-s", type=float, default=DRAIN_S)
+    p.add_argument("--account")
+    p.add_argument("--passwd", help=argparse.SUPPRESS)       # tests: a passwd-format file
+    p.add_argument("--login-defs", help=argparse.SUPPRESS)   # tests: a login.defs file
     a = p.parse_args(argv)
     try:
         return {"run": cmd_run, "once": cmd_once, "status": cmd_status,
-                "check": cmd_check}[a.verb](a)
+                "check": cmd_check, "grant-check": cmd_grant_check}[a.verb](a)
     except Fail as e:
         out("SW-NECRO-FWD verdict=FAIL reason=%s" % e)
         return 1
