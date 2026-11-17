@@ -207,6 +207,27 @@ d 755 root root /var/lib/swarnam/swexec; d 700 swexec swexec /var/lib/swarnam/sw
 d 700 swarnam swarnam /var/lib/swarnam/agent
 d 700 swsink swlog /var/log/swarnam
 [ -e /var/log/swarnam/chain.jsonl ] || install -m 640 -o swsink -g swlog /dev/null /var/log/swarnam/chain.jsonl
+# sw-necro-fwd read grant (Shielding F1), only when a dedicated swfwd account
+# already exists. It must come BEFORE the chattr +a below: the kernel refuses
+# an ACL write on an append-only inode (EPERM, root included). It adds no
+# write bit (record_perms is unchanged) and swfwd is never added to swlog,
+# the sink-socket group. The directory grant is re-made on every run because
+# the `install -d -m 700` above resets the ACL mask. On a re-run the chain may
+# already carry +a: a grant already present is left as it is, a missing one
+# is a WARN with the manual sequence (sw-necro-fwd, "Read access"), never a
+# refusal.
+if getent passwd swfwd >/dev/null 2>&1; then
+  if ! command -v setfacl >/dev/null 2>&1; then
+    echo "SW-INSTALL WARN swfwd exists but setfacl is missing (package acl): no read grant made"
+  else
+    setfacl -m u:swfwd:x /var/log/swarnam \
+      || echo "SW-INSTALL WARN swfwd read grant on /var/log/swarnam failed"
+    if ! getfacl -cp /var/log/swarnam/chain.jsonl 2>/dev/null | grep -qx 'user:swfwd:r--'; then
+      setfacl -m u:swfwd:r /var/log/swarnam/chain.jsonl \
+        || echo "SW-INSTALL WARN swfwd read grant on chain.jsonl failed (already append-only?): run the sw-necro-fwd Read access sequence"
+    fi
+  fi
+fi
 # Append-only chain (GEIGER GF-2). The attempt stays exactly as it was, and is
 # then VERIFIED with lsattr: a chattr that exits 0 without setting the
 # attribute must not be recorded as enabled. Measured: on tmpfs lsattr

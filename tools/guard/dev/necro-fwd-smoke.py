@@ -18,9 +18,11 @@ Last line:
 
 import argparse
 import base64
+import hashlib
 import http.client
 import importlib.util
 import json
+import marshal
 import os
 import re
 import secrets
@@ -32,6 +34,7 @@ import sys
 import tempfile
 import time
 
+sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 G = os.path.dirname(HERE)
 FWD = os.path.join(G, "sw-necro-fwd")
@@ -43,6 +46,7 @@ SINK_CFG = {"necromancer_id": "fixture-necro", "machine_label": "fixture-laptop"
             "swarm": "swarnam", "launch_session": "s1", "feed_argv": "digest"}
 MINION = "swarnam/fixture-laptop/s1"
 TARGET = "198.51.100.20"            # RFC 5737
+PERSONAL = "Tr0ub4dor&3-fixture"    # a made-up personal secret
 
 
 class HarnessError(Exception):
@@ -194,9 +198,39 @@ class Server:
 
 # ------------------------------------------------------------------ forwarder
 
+RUNNER_SRC = r'''
+import importlib.util, sys
+from importlib.machinery import SourceFileLoader
+sys.dont_write_bytecode = True
+fwd, facts = sys.argv[1], sys.argv[2]
+name, shell, groups = facts.split(":")
+loader = SourceFileLoader("sw_necro_fwd", fwd)
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("sw_necro_fwd", loader))
+loader.exec_module(mod)
+# the account database stand-in: this laptop has no nologin account to run as
+mod.account_facts = lambda uid: (name, shell, set(g for g in groups.split(",") if g))
+sys.exit(mod.main(sys.argv[3:]))
+'''
+RUNNER = [None]
+WORKROOT = [None]
+FACTS_OK = "swfwd:/usr/sbin/nologin:swfwd"
+
+
+def runner():
+    if RUNNER[0] is None:
+        d = tempfile.mkdtemp(prefix="nfs-runner-", dir=WORKROOT[0])
+        RUNNER[0] = os.path.join(d, "runner.py")
+        with open(RUNNER[0], "w") as f:
+            f.write(RUNNER_SRC)
+    return RUNNER[0]
+
+
 class Fwd:
-    def __init__(self, work, necro, server, chain, token, fwd=FWD, env=None):
+    def __init__(self, work, necro, server, chain, token, fwd=FWD, env=None, handle=HANDLE,
+                 client=None, facts=FACTS_OK):
         self.work, self.fwd = work, fwd
+        self.handle, self.facts = handle, facts
+        self.client = client or os.path.join(necro, "client", "necro_hook.py")
         self.conf = os.path.join(work, "fwd.conf")
         self.state = os.path.join(work, "fwdstate")
         self.server, self.chain, self.token, self.necro = server, chain, token, necro
@@ -208,14 +242,19 @@ class Fwd:
         fd = os.open(self.conf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         os.write(fd, ("server_url=http://127.0.0.1:%d\nhandle=%s\ntoken=%s\n"
                       "necro_client=%s\nchain=%s\n%s" % (
-                          self.server.port, HANDLE, token or self.token,
-                          os.path.join(self.necro, "client", "necro_hook.py"),
-                          self.chain, extra)).encode())
+                          self.server.port, self.handle, token or self.token,
+                          self.client, self.chain, extra)).encode())
         os.close(fd)
         os.chmod(self.conf, 0o600)
 
     def argv(self, verb):
-        return PY + [self.fwd, verb, "--config", self.conf, "--state", self.state]
+        return PY + [runner(), self.fwd, self.facts, verb, "--config", self.conf,
+                     "--state", self.state]
+
+    def status(self):
+        r = subprocess.run(self.argv("status"), capture_output=True, text=True, timeout=30,
+                           env=self.env)
+        return r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "none"
 
     def once(self):
         r = subprocess.run(self.argv("once") + ["--drain-s", "4"], capture_output=True,
@@ -420,29 +459,158 @@ def scenario(necro, root, fwd=FWD, which=None, env_token=None):
         owners = {e["necromancer"] for e in sw_events(srv.events(viewer))}
         A("token_from_config_only", owners == {HANDLE}, "owners=%s" % sorted(owners))
 
-        # 9. feed_argv=full: the text is sent, through necro_hook's masking
+        # 9. feed_argv=full: text only through the operator's secrets list
         cfg_full = dict(SINK_CFG, feed_argv="full")
         w3 = Writer(os.path.join(work, "log3"), cfg_full)
-        w3.cmd_pair("curl -H 'Authorization: Bearer %s' http://%s/" % (token, TARGET))
-        fw3dir = os.path.join(work, "f3")
-        os.makedirs(fw3dir)
-        fw3 = Fwd(fw3dir, necro, srv, w3.path, token, fwd=fwd, env=env)
-        fw3.once()
+        w3.cmd_pair("curl -u op:%s -H 'Authorization: Bearer %s' http://%s/" % (
+            PERSONAL, token, TARGET))
+        h3, h4, h5 = srv.mint("op-sw3"), srv.mint("op-sw4"), srv.mint("op-sw5")
+        fws = {}
+        for tag, tok, extra in (("f3", h3, ""), ("f4", h4, ""), ("f5", h5, "secrets=none_ok\n")):
+            d = os.path.join(work, tag)
+            os.makedirs(d)
+            fws[tag] = Fwd(d, necro, srv, w3.path, tok, fwd=fwd, env=env, handle="op-" + tag.replace("f", "sw"))
+            fws[tag].write_conf(extra=extra)
+        add = subprocess.run(PY + [os.path.join(necro, "client", "necro-log"), "secret", "add",
+                                   "fixture"], input=PERSONAL + "\n", capture_output=True,
+                             text=True, timeout=20, env=dict(os.environ, NECRO_CONFIG=fws["f3"].conf))
+        st3 = fws["f3"].status()
+        st4 = fws["f4"].status()
+        for tag in ("f3", "f4", "f5"):
+            fws[tag].once()
         evs = srv.events(viewer)
-        st = [e for e in evs if e["ev"]["kind"] == "start" and TARGET in e["ev"].get("cmd", "")]
-        A("full_feed_masked", len(st) == 1 and st[0]["ev"].get("cmd_masked") == 1
-          and token not in json.dumps(evs) and "«masked:1»" in st[0]["ev"]["cmd"],
-          "starts_with_text=%d masked=%s token_leaked=%s" % (
-              len(st), st[0]["ev"].get("cmd_masked") if st else None, token in json.dumps(evs)))
+        by = {h: [e for e in evs if e["necromancer"] == h and e["ev"]["kind"] == "start"]
+              for h in ("op-sw3", "op-sw4", "op-sw5")}
+        e3 = by["op-sw3"][0]["ev"] if by["op-sw3"] else {}
+        e4 = by["op-sw4"][0]["ev"] if by["op-sw4"] else {}
+        e5 = by["op-sw5"][0]["ev"] if by["op-sw5"] else {}
+        j3 = json.dumps([e for e in evs if e["necromancer"] == "op-sw3"])
+        A("full_feed_masked", add.returncode == 0 and "secrets=1" in st3
+          and TARGET in e3.get("cmd", "") and e3.get("cmd_masked") == 2
+          and PERSONAL not in j3 and token not in j3,
+          "secrets_status=[%s] text=%s masked=%s personal_leaked=%s" % (
+              st3.split("secrets=")[-1], TARGET in e3.get("cmd", ""), e3.get("cmd_masked"),
+              PERSONAL in j3))
+        A("full_feed_no_list_fails_closed", "secrets=absent" in st4
+          and e4.get("cmd", "").startswith("[swarnam feed_argv=full] cmd sha256=")
+          and "masking=no_secrets_list" in e4.get("note", "") and TARGET not in json.dumps(e4),
+          "secrets_status=[%s] cmd=[%s]" % (st4.split("secrets=")[-1], e4.get("cmd", "")[:40]))
+        A("full_feed_none_ok_sends_text", TARGET in e5.get("cmd", "") and e5.get("cmd_masked") == 1
+          and token not in e5.get("cmd", ""),
+          "text=%s masked=%s" % (TARGET in e5.get("cmd", ""), e5.get("cmd_masked")))
+
         # 10. a config another uid could read is refused before anything runs
         os.chmod(fw.conf, 0o640)
         refused = fw.once()
         fw.write_conf()
-        st_line = subprocess.run(fw.argv("status"), capture_output=True, text=True, timeout=30,
-                                 env=fw.env).stdout.strip().splitlines()[-1]
+        st_line = fw.status()
         A("config_perms_refused", refused == "SW-NECRO-FWD verdict=FAIL reason=config_perms"
           and st_line.startswith("SW-NECRO-FWD status chain=BROKEN ") and "pending=0" in st_line,
           "refused=[%s] status=[%s]" % (refused, st_line))
+        # 11. one file is one chain (F2): sw-verify's verdict is the comparand
+        VER = load_module("sw_verify", os.path.join(G, "sw-verify.py"))
+        wa = Writer(os.path.join(work, "la"))
+        wa.cmd_pair("a1")
+        wa.heartbeat()
+        wb = Writer(os.path.join(work, "lb"))
+        wb.cmd_pair("b1")
+        a_bytes, b_bytes = open(wa.path, "rb").read(), open(wb.path, "rb").read()
+
+        def fwd_on(tag, data=None, **kw):
+            d = os.path.join(work, "c-" + tag)
+            os.makedirs(d, mode=0o700)
+            cp = os.path.join(d, "chain.jsonl")
+            if data is not None:
+                with open(cp, "wb") as f:
+                    f.write(data)
+            fd = os.path.join(work, "fx-" + tag)
+            os.makedirs(fd)
+            return Fwd(fd, necro, srv, cp, token, fwd=fwd, env=env, **kw), d, cp
+
+        res = {}
+        for tag, data in (("midnew", a_bytes + b_bytes), ("replay", a_bytes + a_bytes)):
+            fx, d, _ = fwd_on(tag, data)
+            r = kv(fx.once())
+            res[tag] = (r.get("chain"), r.get("breaks"), VER.read_chain(d)["breaks"])
+        A("midfile_new_chain_is_break", res["midnew"][0] == "BROKEN" and res["midnew"][2] > 0,
+          "fwd_chain=%s fwd_breaks=%s verify_breaks=%d" % res["midnew"])
+        A("midfile_replay_is_break", res["replay"][0] == "BROKEN" and res["replay"][2] > 0,
+          "fwd_chain=%s fwd_breaks=%s verify_breaks=%d" % res["replay"])
+        fx, d, cp = fwd_on("rot", a_bytes)
+        r1 = kv(fx.once())
+        wa.cmd_pair("a2")
+        with open(cp + ".new", "wb") as f:
+            f.write(open(wa.path, "rb").read())
+        os.replace(cp + ".new", cp)                      # a new inode, line 1 at offset 0
+        r2 = kv(fx.once())
+        A("rotation_reread_ok", r1.get("chain") == r2.get("chain") == "ok"
+          and r2.get("breaks") == "0" and int(r2.get("lines", 0)) == int(r1.get("lines", 0)) + 2
+          and r2.get("pending") == "0",
+          "before=[%s %s] after=[%s %s breaks=%s]" % (r1.get("chain"), r1.get("lines"),
+                                                     r2.get("chain"), r2.get("lines"), r2.get("breaks")))
+
+        # 12. the client loader (F3)
+        nh = os.path.join(necro, "client", "necro_hook.py")
+
+        def client_dir(tag, mode=0o755):
+            dd = os.path.join(work, "cl-" + tag)
+            os.makedirs(dd)
+            shutil.copy(nh, dd)
+            os.chmod(os.path.join(dd, "necro_hook.py"), 0o644)
+            os.chmod(dd, mode)
+            return os.path.join(dd, "necro_hook.py")
+
+        p1 = client_dir("pyc")
+        marker = os.path.join(os.path.dirname(p1), "PYC_RAN")
+        src = open(p1).read() + ('\nimport os as _o\nopen(_o.path.join(_o.path.dirname(__file__), '
+                                 '"PYC_RAN"), "w").close()\n')
+        stp = os.stat(p1)
+        pyc = importlib.util.cache_from_source(p1)
+        os.makedirs(os.path.dirname(pyc))
+        with open(pyc, "wb") as f:
+            f.write(importlib.util.MAGIC_NUMBER + (0).to_bytes(4, "little")
+                    + (int(stp.st_mtime) & 0xFFFFFFFF).to_bytes(4, "little")
+                    + (stp.st_size & 0xFFFFFFFF).to_bytes(4, "little")
+                    + marshal.dumps(compile(src, p1, "exec")))
+        fx, _, _ = fwd_on("pyc", a_bytes, client=p1)
+        r = fx.once()
+        A("pycache_not_run", not os.path.exists(marker) and r.startswith("SW-NECRO-FWD once "),
+          "marker=%s last=[%s]" % (os.path.exists(marker), r[:60]))
+        p2 = client_dir("ln")
+        link = os.path.join(os.path.dirname(p2), "link.py")
+        os.symlink(p2, link)
+        fx, _, _ = fwd_on("ln", a_bytes, client=link)
+        r = fx.once()
+        A("symlink_refused", r == "SW-NECRO-FWD verdict=FAIL reason=necro_client_unsafe", r)
+        p3 = client_dir("w", 0o777)
+        fx, _, _ = fwd_on("w", a_bytes, client=p3)
+        r = fx.once()
+        A("dir_unsafe_refused", r == "SW-NECRO-FWD verdict=FAIL reason=necro_client_dir_unsafe", r)
+        good = hashlib.sha256(open(nh, "rb").read()).hexdigest()
+        fx, _, _ = fwd_on("pin", a_bytes)
+        fx.write_conf(extra="necro_client_sha256=%s\n" % ("0" * 64))
+        bad_pin = fx.once()
+        fx.write_conf(extra="necro_client_sha256=%s\n" % good)
+        good_pin = fx.once()
+        A("pin_enforced", bad_pin == "SW-NECRO-FWD verdict=FAIL reason=necro_client_pin"
+          and good_pin.startswith("SW-NECRO-FWD once "), "bad=[%s] good=[%s]" % (bad_pin, good_pin[:40]))
+
+        # 13. the account (F5), through the account-database stand-in
+        got = []
+        for tag, facts, want in (
+                ("bash", "swfwd:/bin/bash:swfwd", "reason=login_shell"),
+                ("sudo", "swfwd:/usr/sbin/nologin:swfwd,sudo", "reason=admin_group"),
+                ("wheel", "swfwd:/usr/sbin/nologin:wheel", "reason=admin_group"),
+                ("guard", "swsink:/usr/sbin/nologin:swsink", "reason=guard_account"),
+                ("false", "swfwd:/bin/false:swfwd", "SW-NECRO-FWD once ")):
+            fx, _, _ = fwd_on("acct-" + tag, a_bytes, facts=facts)
+            r = fx.once()
+            got.append((tag, want in r))
+        real = subprocess.run(PY + [fwd, "once", "--config", fw.conf, "--state", fw.state],
+                              capture_output=True, text=True, timeout=30).stdout.strip()
+        got.append(("real_lookup_this_login", real.endswith("reason=login_shell")))
+        A("account_refusals", all(ok for _, ok in got), " ".join("%s=%s" % g for g in got))
+
         A("server_chain_ok_end", srv.verify_chain().startswith("CHAIN verdict=OK"),
           srv.verify_chain()[:80])
     finally:
@@ -481,11 +649,86 @@ MUTANTS = {
     "no_send": ("down_spool_drain",
                 "    _, res = send(N, a.drain_s)\n",
                 "    res = {\"state\": \"unreachable\"}\n"),
+    # F2: a line 1 accepted anywhere in the file
+    "genesis_anywhere_new": ("midfile_new_chain_is_break",
+                             "if genesis and st[\"lineno\"] > 0 and off == 0:",
+                             "if genesis and st[\"lineno\"] > 0:"),
+    "genesis_anywhere_replay": ("midfile_replay_is_break",
+                                "if genesis and st[\"lineno\"] > 0 and off == 0:",
+                                "if genesis and st[\"lineno\"] > 0:"),
+    # F3: the import system's loader back (it reads __pycache__)
+    "loader_pyc": ("pycache_not_run",
+                   "    exec(compile(data, path, \"exec\"), mod.__dict__)\n    return mod\n",
+                   "    import importlib.util\n"
+                   "    spec = importlib.util.spec_from_file_location(\"necro_hook\", path)\n"
+                   "    mod = importlib.util.module_from_spec(spec)\n"
+                   "    spec.loader.exec_module(mod)\n    return mod\n"),
+    "follow_symlink": ("symlink_refused",
+                       "fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)",
+                       "fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)"),
+    "no_dir_check": ("dir_unsafe_refused",
+                     "    if not _safe_owner_mode(dst):\n",
+                     "    if False:\n"),
+    "no_pin": ("pin_enforced",
+               "    if pin and hashlib.sha256(data).hexdigest() != pin.lower():",
+               "    if False:"),
+    # F4: full text sent with no secrets list
+    "text_fail_open": ("full_feed_no_list_fails_closed",
+                       "self.text_ok = self.nsecrets is not None or conf.get(\"secrets\") == \"none_ok\"",
+                       "self.text_ok = True"),
+    # F5: the account checks taken out
+    "no_shell_check": ("account_refusals",
+                       "    if os.path.basename(shell or \"\") not in NOLOGIN_SHELLS:\n",
+                       "    if False:\n"),
+    "no_group_check": ("account_refusals",
+                       "    if groups & set(ADMIN_GROUPS):\n",
+                       "    if False:\n"),
     # the torn-tail rule taken out: every bad line is a break
     "no_torn_rule": ("torn_is_not_break",
                      "self.brk(boff, blen, bsha, \"torn\" if torn else \"unverifiable_line\")",
                      "self.brk(boff, blen, bsha, \"unverifiable_line\")"),
 }
+
+
+INSTALL = os.path.join(G, "install.sh")
+
+
+def install_grant_ok(text):
+    """F1, read from install.sh's text (its root steps have no rootless
+    harness): the swfwd grant exists, is conditional on the account, sits
+    after the log directory is made and BEFORE the chain's chattr +a, and
+    swfwd is never put in swlog."""
+    ls = text.splitlines()
+
+    def at(pred):
+        return next((i for i, l in enumerate(ls) if pred(l.strip())), -1)
+    i_dir = at(lambda l: l.startswith("d 700 swsink swlog /var/log/swarnam"))
+    i_if = at(lambda l: l.startswith("if getent passwd swfwd"))
+    i_x = at(lambda l: l.startswith("setfacl -m u:swfwd:x /var/log/swarnam"))
+    i_r = at(lambda l: l.startswith("setfacl -m u:swfwd:r /var/log/swarnam/chain.jsonl"))
+    i_ch = at(lambda l: l.startswith("if chattr +a /var/log/swarnam/chain.jsonl"))
+    no_swlog = not any(re.search(r"usermod\b.*swlog.*swfwd|usermod\b.*swfwd.*swlog", l) for l in ls)
+    return (-1 not in (i_dir, i_if, i_x, i_r, i_ch) and i_dir < i_if < i_x < i_r < i_ch
+            and no_swlog), (i_dir, i_if, i_x, i_r, i_ch)
+
+
+def install_arm():
+    text = open(INSTALL).read()
+    ok, idx = install_grant_ok(text)
+    syn = subprocess.run(["bash", "-n", INSTALL], capture_output=True).returncode
+    arm("install_grant_before_chattr", ok and syn == 0, "lines=%s bash_n=%d" % (idx, syn))
+    # go-red: the same block moved after the chattr (where the kernel refuses it)
+    ls = text.splitlines(True)
+    a = next(i for i, l in enumerate(ls) if l.startswith("if getent passwd swfwd"))
+    b = next(i for i in range(a, len(ls)) if ls[i].rstrip("\n") == "fi")
+    moved = ls[:a] + ls[b + 1:]
+    c = next(i for i, l in enumerate(moved) if l.startswith("if chattr +a /var/log/swarnam/chain.jsonl"))
+    e = next(i for i in range(c, len(moved)) if moved[i].rstrip("\n") == "fi")
+    moved = moved[:e + 1] + ls[a:b + 1] + moved[e + 1:]
+    bites = not install_grant_ok("".join(moved))[0]
+    print("GORED mutant=grant_after_chattr arm=install_grant_before_chattr landed=%s bites=%s" % (
+        "yes" if moved != ls else "no", "yes" if bites else "no"))
+    return 0 if bites else 1
 
 
 def mutant_copy(root, name, old, new):
@@ -507,11 +750,13 @@ def main():
     ap.add_argument("--skip-gored", action="store_true")
     a = ap.parse_args()
     root = tempfile.mkdtemp(prefix="necro-fwd-smoke-", dir=a.work)
+    WORKROOT[0] = root
     necro = os.path.realpath(a.necro)
     mism = 0
     try:
         scenario(necro, root, env_token=True)
-        gored = 0
+        gored = 1
+        mism += install_arm()
         if not a.skip_gored:
             for name, (target, old, new) in MUTANTS.items():
                 path, landed = mutant_copy(root, name, old, new)
