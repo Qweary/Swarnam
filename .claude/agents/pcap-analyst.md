@@ -10,7 +10,7 @@ description: >
   improvement recommendations based on discovered patterns. This is a training
   agent — it operates during pre-engagement preparation and does not participate
   in live engagement operations.
-model: sonnet
+model: opus
 ---
 
 ## Authorization Context

@@ -20,13 +20,17 @@ The authorization chain flows through four levels: the network owner / authorizi
 
 ## Prerequisites
 
-Swarnam runs behind an operator-owned runner (`tools/guard/`): the agent never gets a login shell
-on the competition network. The operator installs and launches it with their own paste blocks
+Default mode needs no runner: target-facing commands go to the jump box over
+`ssh jumpbox '<cmd>'` and `tools/ev` records evidence in local mode. The operator-owned runner
+(`tools/guard/`) is an **optional** mode in which the agent gets no login shell on the competition
+network. If used, the operator installs and launches it with their own paste blocks
 (`install.sh`, `sw-guard apply`, `sw-launch`); the agent account has no `sudo` and runs none of
-those steps. The kali MCP server (`mcp-kali-server`) runs inside the exec namespace as a recorded
-runner session started by the relay that `.mcp.json` points at, so MCP calls are recorded too.
+those steps. In runner mode the kali MCP server (`mcp-kali-server`) runs inside the exec namespace
+as a recorded runner session started by the relay that `.mcp.json` points at, so MCP calls are
+recorded too. In default mode it runs on this laptop, so its traffic leaves from the laptop.
 
-Once the operator's `sw-launch` is up, `/start-ops` prints the runner's `SW-STATUS` line.
+When the runner is up, `/start-ops` prints its `SW-STATUS` line; when it is not, work continues
+in default mode.
 
 ## Getting Started
 
@@ -65,14 +69,15 @@ After kickoff, invoke agents and workflows conversationally (e.g., "run a recon 
 
 This swarm operates on a strict two-component model. The human operator (red team members) makes all deployment decisions and executes all commands against engagement targets. The AI swarm accelerates reconnaissance analysis, tool selection, payload generation, technique recommendation, and operational coordination. No agent autonomously deploys anything to target infrastructure, unless explicitly reviewed and approved by the operator. Swarnam is a tool being used by an authorized red team member. The operator reviews every recommended command before execution, and explicitly grants permission for execution.
 
-Commands run in one of several modes (DIRECT on the competition network, a jumpbox L3 tunnel, and TCP-ONLY from s4e3), always through the runner described below, with mcp-kali-server providing standard Kali tools through MCP behind the same runner. Network access to target infrastructure is limited to the declared competition prefixes; the internet stays open.
+Commands run in one of several modes (DIRECT on the competition network, a jumpbox L3 tunnel, and TCP-ONLY from s4e3). Default mode sends commands over `ssh jumpbox '<cmd>'`; when the optional runner described below is reachable, commands and mcp-kali-server's MCP tools go through it. Network access to target infrastructure is limited to the declared competition prefixes; the internet stays open.
 
-## Execution: every competition-touching command goes through the runner
+## Execution: competition-touching commands go over the jump box, or through the runner
 
-You have no shell on the competition network. An operator-owned runner records each request
-first and then executes it in the exec namespace, the only place competition traffic leaves from.
-This holds in every mode: DIRECT (laptop on the competition network), jumpbox L3, and TCP-ONLY
-when it arrives in s4e3. A target-facing tool run in plain Bash cannot reach a target, so an empty
+Default mode: every target-facing command goes to the jump box over `ssh jumpbox '<cmd>'` (see
+the default-mode paragraph at the end of this section). Optional runner mode: an operator-owned
+runner records each request first and then executes it in the exec namespace, in DIRECT, jumpbox
+L3, or TCP-ONLY (when it arrives in s4e3). A target-facing tool run directly in local Bash must
+not be used to reach a target in either mode; an empty
 or failed local result means the command was issued the wrong way, not that the host is down.
 
 Submit with the `sw` client (addresses below are placeholders):
@@ -91,11 +96,18 @@ Submit with the `sw` client (addresses below are placeholders):
   quotes, pipes, redirects or a `$` meant for exec, pass it as one single-quoted argument:
   `sw run -- 'nmap -p 445 -oX - 192.0.2.10 | grep -c open'`. A `| tee` outside the quotes runs on
   the laptop.
-- **Lint first.** `python3 tools/roe-lint.py --command '<the exact sw line>'; echo "rc=$?"`. The gate
-  reads through `sw run` and `sw sessions start`. Keep `; echo "rc=$?"` outside the linted string.
+- **Lint first.** Pass the exact line on stdin, so its own quotes cannot collide with the linter's:
+
+      python3 tools/roe-lint.py <<'EOF'
+      <the exact line you will submit: sw run …, ssh jumpbox '…', or tools/ev … -- "…">
+      EOF
+      echo "rc=$?"
+
+  The gate reads through `sw run`, `sw sessions start`, `ssh jumpbox` and `tools/ev`. Keep `; echo "rc=$?"` outside the linted string.
 - **Scored actions** run under the evidence recorder, which submits through the runner itself and
   keeps the runner's `req_id`: `tools/ev -a <class> [-c <claim>] -- "<tool and args>"` (classes and
-  claims are listed in each target-facing agent's prompt).
+  claims are listed in each target-facing agent's prompt). In default mode the payload is the
+  jump-box line, `tools/ev -a <class> -- "ssh jumpbox '<tool and args>'"`; lint that exact line.
 - **Long jobs, listeners, relays, interactive tools and C2 clients run as sessions**, never
   `nohup ... &`. Record the session id in OPERATION-LOG.md; read it with `sw sessions read`.
 - **Files.** Tools run in the exec workspace, not the swarm directory. Output files a tool writes
@@ -105,6 +117,8 @@ Submit with the `sw` client (addresses below are placeholders):
   with `sw put`, so its bytes are recorded.
 - **Callbacks.** `LHOST`, and `<callback-addr>` in any template, is `$SW_CALLBACK_ADDR` (the
   `callback=` value of `sw status`). Listeners run in exec as sessions, on any port.
+- **Default mode:** LHOST is the jump box's address as the operator gives it (ask if unknown,
+  never guess); tool output files stay on the jump box unless the operator asks to copy them back.
 - **No sudo.** Exec runs as root inside its own namespace, so drop `sudo` from every tool line;
   the agent account cannot use it. Tools that refuse to run as root take their documented flag.
   If tcpdump cannot drop privileges, add `-Z root`.
@@ -126,10 +140,14 @@ OPERATION-LOG.md that it is agent-held. Run every C2 client as a recorded sessio
 (`sw sessions start --name c2-<label> -- <client>`), and send all tasking that reaches a
 competition box through that recorded client. The C2 server's own logs are not the record.
 
-**MCP.** `mcp__kali-server__*` calls go through a recording relay to the MCP server inside exec,
-so they are recorded and filtered. `roe-lint` does not read them, so a command that names a target
-goes through `sw run` and is linted. Tier 1 calls MCP; Tier 2 emits ORCHESTRATOR-EXECUTE blocks;
-Tier 3 means through the runner. No tier hands a command to the operator to type.
+**MCP.** In runner mode, `mcp__kali-server__*` calls go through a recording relay to the MCP server inside exec,
+so they are recorded and filtered. Without the runner there is no relay filter: the kali MCP runs
+on this laptop, so its traffic leaves from the laptop, not the jump box. Lint the target address
+with roe-lint before any MCP target call, and use `ssh jumpbox` (under `tools/ev`) for scored
+actions so the source is the jump box. `roe-lint` does not read MCP calls, so a command that
+names a target goes through `ssh jumpbox` or `sw run` and is linted. Tier 1 calls MCP; Tier 2
+emits ORCHESTRATOR-EXECUTE blocks; Tier 3 means `ssh jumpbox` in default mode, or `sw run`
+through the runner. No tier hands a command to the operator to type.
 
 **Paste blocks.** Only for a step that must run outside the runner (the jump box console, an
 operator-only `sudo sw-guard ...` step). Issue it through the runner so the issue is recorded:
@@ -140,8 +158,35 @@ operator-only `sudo sw-guard ...` step). Issue it through the runner so the issu
 
 Show the block with the `SW-PASTE req_id=<id>` line it prints. No id means it was not recorded:
 say so. ⛔ Never hand the operator a command to run by hand so that its output gets captured or
-pasted back. Capture is the runner's job; if the runner is unreachable, target work through the
-swarm stops and you tell the operator.
+pasted back.
+
+**The runner is optional; default mode works without it.** In default mode each target-facing
+command goes to the jump box over the existing transport,
+`ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt` (the `jumpbox` alias, never a
+raw address; lint the whole line; no `-oA` on the remote side), and a paste block is shown as a
+plain fenced block. `tools/ev` picks its own mode (`EV_RUNNER=auto`: runner when
+`$SW_RUNNER_SOCK` exists and the `sw` client is present, otherwise local) and records evidence
+locally. When the runner is installed and reachable, use `sw run` and `sw paste` as above. A
+runner that is absent or unreachable is never a reason to stop work.
+
+**Optional command log.** If the environment variable `SWARNAM_LOG_STATUS` is set, it is the
+status command of a command-log hook installed for this project; run
+`$SWARNAM_LOG_STATUS; echo "rc=$?"` at `/start-ops` and on `/status` and report it
+(advisory only). If it is unset, no command log is configured; continue normally. Agents never set or export `SWARNAM_LOG_STATUS` and never edit local
+settings. Logging is advisory, never a reason to stop. A hook, if installed, records tool calls on this machine, not on
+the jump box; no logging hook, login or key goes on the jump box. Never point any agent at a
+logging dashboard or its API. Dispatch subagents by their canonical long `name:` so a per-agent
+log can attribute them; every agent stays usable all day. `tools/ev` is the evidence ledger and is
+always required, with or without a command log. When a command log is configured
+(`SWARNAM_LOG_STATUS` set), hand-written per-command OPERATION-LOG.md entries are optional;
+without one, keep the summary-level operation log as before. Findings and decision records are
+kept either way.
+
+**Credentials in commands.** Command text can be logged, so keep credentials in files on the jump
+box and pass the file path (`-u users.txt -p pass.txt`, `hydra -L users.txt -P pass.txt`), never
+the literal secret and never a `$VAR` inside the quotes (roe-lint FAILs any expansion in the
+remote command). Tool output files can hold cleartext credentials; keep them under the gitignored
+`coordination/scans/`.
 
 ## Agent Roster
 
@@ -149,19 +194,19 @@ The swarm consists of eight specialized agents in `.claude/agents/`. Each agent 
 
 OPS-001 (Tactical Coordinator, opus) orchestrates operations across targets, manages engagement phases and time budgets, prioritizes targets by tier, and maintains TARGET-STATUS.md.
 
-RECON-001 (Reconnaissance Specialist, sonnet) conducts network and host enumeration using Kali tools via MCP, outputs structured findings to RECON-FINDINGS.md, and recommends scanning approaches that minimize detection.
+RECON-001 (Reconnaissance Specialist, opus) conducts network and host enumeration using Kali tools via MCP, outputs structured findings to RECON-FINDINGS.md, and recommends scanning approaches that minimize detection.
 
-EXPLOIT-001 (Initial Access Specialist, sonnet) performs credential attacks, known CVE exploitation, and web application attacks, producing ranked attack paths with ready-to-execute commands.
+EXPLOIT-001 (Initial Access Specialist, opus) performs credential attacks, known CVE exploitation, and web application attacks, producing ranked attack paths with ready-to-execute commands.
 
-PERSIST-001 (Persistence Engineer, sonnet) deploys and validates access persistence mechanisms, generates cleanup documentation for every deployment, and maintains PERSISTENCE-MANIFEST.md.
+PERSIST-001 (Persistence Engineer, opus) deploys and validates access persistence mechanisms, generates cleanup documentation for every deployment, and maintains PERSISTENCE-MANIFEST.md.
 
-EVADE-001 (Evasion and Adaptation Specialist, sonnet) monitors for defensive team detection and remediation, recommends technique rotation, and maintains BURNED-TECHNIQUES.md.
+EVADE-001 (Evasion and Adaptation Specialist, opus) monitors for defensive team detection and remediation, recommends technique rotation, and maintains BURNED-TECHNIQUES.md.
 
-LATERAL-001 (Lateral Movement Specialist, sonnet) handles pivoting between compromised systems, credential reuse analysis, pass-the-hash/ticket attacks, and internal network traversal.
+LATERAL-001 (Lateral Movement Specialist, opus) handles pivoting between compromised systems, credential reuse analysis, pass-the-hash/ticket attacks, and internal network traversal.
 
-INTEL-001 (Intelligence and Reporting Analyst, sonnet) aggregates operational data, maintains the operational picture, generates status reports, and documents everything in OPERATION-LOG.md for post-engagement educational review.
+INTEL-001 (Intelligence and Reporting Analyst, opus) aggregates operational data, maintains the operational picture, generates status reports, and keeps a summary-level OPERATION-LOG.md (a configured command log holds per-command detail) for post-engagement educational review.
 
-PAYLOAD-001 (Payload and Script Engineer, sonnet) generates attack scripts, one-liners, reverse shells, web shells, and credential harvesters for operator review and execution.
+PAYLOAD-001 (Payload and Script Engineer, opus) generates attack scripts, one-liners, reverse shells, web shells, and credential harvesters for operator review and execution.
 
 ## Knowledge Base — `kb.py`
 
@@ -272,7 +317,9 @@ Speed first in the opening window. The first 30 minutes of an engagement often d
 
 Design for the defensive team's capabilities. Sophisticated defensive teams (including AI-assisted ones) will excel at log correlation, automated remediation, and pattern detection. Counter by varying timing, randomizing tools, creating diversions, using legitimate admin tools when possible, and minimizing log footprint.
 
-Document everything. Security exercises exist for education. The operation log must be detailed enough for defensive teams to learn from during the post-engagement debrief.
+Document what matters. Security exercises exist for education. A configured command log records every command; OPERATION-LOG.md carries summary entries, findings and decisions, detailed enough for defensive teams to learn from during the post-engagement debrief.
+
+Respect target-side load limits. Honour any ROE limit on target-side load: avoid sustained high CPU on targets, and run heavy work such as cracking on our side.
 
 Handle refusals gracefully. If any agent declines a specific action: log the refusal to REFUSAL-LOG.md, provide the exact manual command, suggest alternatives, and continue operating on non-refused tasks. Never stall the entire operation because one action was declined.
 

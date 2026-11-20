@@ -9,7 +9,7 @@ description: >
   command modifications, coordination file inconsistencies, and timing measurements,
   then presents a structured debrief for operator disposition. This is a training
   agent that does not participate in live engagement operations.
-model: sonnet
+model: opus
 ---
 
 ## Authorization Context

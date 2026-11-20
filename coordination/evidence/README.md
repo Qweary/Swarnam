@@ -55,6 +55,8 @@ tools/ev --backing                                                  # EV-BACKING
   format); `err` is `out/<batch>.stderr`.
 - A claim-bearing record with no `req_id`, or one the runner never recorded, is UNBACKED
   (`sw-verify` FAILs it). Local mode (no runner socket) writes such records by design.
+  `sw-verify` and `ev --backing` apply in runner mode only; in default (local) mode they are
+  not a gate, and an unbacked local record is expected, not a failure.
 - `SW-LOG-REFUSED` means nothing ran: no record, exit 75. `ev` never falls back to running
   the command elsewhere and never asks the operator to run it.
 - `paste_issued` records use the runner's req_id (the `SW-PASTE req_id=` line).

@@ -24,11 +24,11 @@ The kali MCP server runs inside the exec namespace as a recorded runner session,
   ```bash
   echo "MCP_TIER=2" >> /tmp/session-vars.txt
   ```
-- Not answering: record Tier 3 and continue. Tier 3 means **through the runner** (`sw run`), not
-  commands for the operator to type, so no capability is lost.
+- Not answering: record Tier 3 and continue. Tier 3 means `ssh jumpbox` in default mode, or `sw run`
+  through the runner when it is reachable, not commands for the operator to type, so no capability is lost.
   ```bash
   echo "MCP_TIER=3" >> /tmp/session-vars.txt
-  echo "[WARN] MCP not answering: agents use Tier 3 (sw run through the runner)"
+  echo "[WARN] MCP not answering: agents use Tier 3 (ssh jumpbox, or sw run when the runner is up)"
   ```
   Tell the operator the relay did not answer; it is started by `sw-launch`, which is the
   operator's step.
@@ -97,13 +97,16 @@ echo "ROE_LINT=tools/roe-lint.py" >> /tmp/session-vars.txt
 Any agent generating a command against engagement infrastructure runs:
 
 ```bash
-python3 tools/roe-lint.py --command '<the exact command>'; echo "rc=$?"
+python3 tools/roe-lint.py <<'EOF'
+<the exact line you will submit: sw run …, ssh jumpbox '…', or tools/ev … -- "…">
+EOF
+echo "rc=$?"
 ```
 
 and pastes the `ROE-LINT:` verdict line into the plan beside the command. `0` PASS, `1` DENY
 (scope or derived-floor violation), `2` FAIL (profile unfit, or the target cannot be verified:
 a hostname or an `-iL` file). **On anything but 0 the command is not submitted as written.** The
-gate reads through `sw run`, `sw sessions start` and `tools/ev`, so lint the exact line you submit.
+gate reads through `sw run`, `sw sessions start`, `ssh jumpbox` and `tools/ev`, so lint the exact line you submit.
 
 The deny floor is **derived from `scope.target_ranges` at run time**, not read from a list: with
 `off_limits_host_roles.network_gateway: true` it covers the `.1` of every declared prefix, plus
@@ -114,9 +117,12 @@ whole point, because an enumerated list can only exclude what somebody thought t
 
 ### Step 1.75: Runner status (replaces the jump box transport check)
 
-Every competition-touching command goes through the operator-owned runner (`sw run`,
-`sw sessions`, `sw put` / `sw fetch`), which records it and executes it in the exec namespace.
-Print the runner's status line and show it to the operator verbatim:
+The runner is **optional**. Default mode: target-facing commands go to the jump box over the
+existing transport (`ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`, the `jumpbox` alias, never
+a raw address, lint first) and `tools/ev` records evidence in local mode (`EV_RUNNER=auto` picks the mode itself).
+When the operator-owned runner is installed and reachable, commands go through it instead
+(`sw run`, `sw sessions`, `sw put` / `sw fetch`), which records each one and executes it in the
+exec namespace. Print the runner's status line and show it to the operator verbatim:
 
 ```bash
 sw status; echo "rc=$?"
@@ -126,9 +132,9 @@ It prints one line:
 `SW-STATUS mode=<m> callback=<addr|none> raw=<y|n> udp=<y|n> icmp=<y|n> inbound=<...> scan_reliable=<y|n> log=<ok|spooling|degraded> tracer=<...> mcp=<...> internet_routable_targets=<n> ...`
 
 Read it this way:
-- **Runner unreachable** (`sw` exits non-zero and prints `runner unreachable`): target work through
-  the swarm stops. Tell the operator the runner is not up (`sw-launch` is their step) and continue
-  only the local steps below.
+- **Runner absent or unreachable** (`sw` missing, or exits non-zero and prints `runner unreachable`):
+  work continues in default mode over `ssh jumpbox`. Tell the operator which mode is live; this is
+  not a stop.
 - **`mode=`** `DIRECT` (laptop on the competition network) or `L3` (jump box tunnel): both are
   supported in this build; brief the operator on which one is live. `TCP-ONLY` (no jump box
   system change) arrives in s4e3; until then tell the operator this mode is not built yet.
@@ -147,9 +153,14 @@ Read it this way:
 - Any non-zero `spool`, `held`, `gap`, `ended_on_restart`, `limit_hits`, `bodies_dropped` or
   `refused_unwritable`: report it to the operator.
 
-Create the exec workspace output directory once: `sw run -- mkdir -p scans; echo "rc=$?"`.
+**Default mode:** `ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`; no exec
+workspace step.
 
-**Command form for every target-facing command:**
+**Optional command log:** if `SWARNAM_LOG_STATUS` is set, run `$SWARNAM_LOG_STATUS; echo "rc=$?"` and report
+the line (advisory only, never a stop). If it is unset, no command log is configured; continue.
+
+**When the runner is up:** create the exec workspace output directory once:
+`sw run -- mkdir -p scans; echo "rc=$?"`. Command form for every target-facing command:
 `sw run -- <tool and args> | tee coordination/scans/<name>.txt`, long or interactive jobs as
 `sw sessions start --name <label> -- <tool and args>`. Files a tool writes land in the exec
 workspace: `sw fetch scans/<file> -o coordination/scans/<file>`. There is no `sudo` for agents.
