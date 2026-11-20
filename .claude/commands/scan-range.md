@@ -53,7 +53,7 @@ defensive team.
 
 ### Step 2: Execute Discovery Phase
 
-Invoke RECON-001 to generate the discovery commands. Once the operator approves, they are submitted through the runner (`sw run`, or `sw sessions start` for long scans), which records and executes them; RECON-001 then analyzes the output. Never ask the operator to run a scan by hand to capture its output.
+Invoke RECON-001 to generate the discovery commands. Once the operator approves, they go to the jump box over `ssh jumpbox '<cmd>'` in default mode, or through the runner when it is reachable (`sw run`, or `sw sessions start` for long scans, which records and executes them); RECON-001 then analyzes the output. Never ask the operator to run a scan by hand to capture its output.
 
 For the quick profile, the sequence is a ping sweep to identify live hosts, followed by a targeted service scan on discovered hosts. For the full profile, skip the ping sweep and scan all IPs in the range. For the stealth profile, probe specific ports on specific hosts based on intelligence from prior scanning.
 
@@ -77,7 +77,7 @@ Do not pipe the gate — a status read through a pipe is the pipe's status.
 
 #### Background Execution Model
 
-Any scan command expected to take longer than 30 seconds MUST be launched as a recorded runner session so the operator and agents can immediately proceed to other targets or actions. Use this pattern (never `nohup ... &`):
+Any scan command expected to take longer than 30 seconds MUST be launched in the background (a recorded runner session when the runner is reachable) so the operator and agents can immediately proceed to other targets or actions. Use this pattern (never `nohup ... &`):
 
 ```
 sw sessions start --name scan-<target-description> -- <scan-command>

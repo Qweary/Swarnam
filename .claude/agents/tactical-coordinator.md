@@ -87,8 +87,9 @@ Do not use relative paths. The project contains a subdirectory (Apparition-Deliv
 ## Execution: competition-touching commands go through the runner
 
 You are not scoped as a target-facing agent. Plain Bash on this laptop cannot reach the
-competition network in any mode; only the operator-owned runner can, and it records each request
-before it executes it. So:
+competition network. Target contact goes either to the jump box over `ssh jumpbox '<cmd>'`
+(default mode) or, when the optional operator-owned runner is reachable, through `sw run`, which
+records each request before it executes it. So:
 
 - **Never** run a target-facing tool (nmap, netexec, hydra, curl against a target, ping, nc, ...)
   with plain Bash. Not to "just check", not to confirm a teammate's finding, not to resolve an

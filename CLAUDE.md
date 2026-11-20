@@ -20,13 +20,16 @@ The authorization chain flows through four levels: the network owner / authorizi
 
 ## Prerequisites
 
-Swarnam runs behind an operator-owned runner (`tools/guard/`): the agent never gets a login shell
-on the competition network. The operator installs and launches it with their own paste blocks
+Default mode needs no runner: target-facing commands go to the jump box over
+`ssh jumpbox '<cmd>'` and `tools/ev` records evidence in local mode. The operator-owned runner
+(`tools/guard/`) is an **optional** mode in which the agent gets no login shell on the competition
+network. If used, the operator installs and launches it with their own paste blocks
 (`install.sh`, `sw-guard apply`, `sw-launch`); the agent account has no `sudo` and runs none of
 those steps. The kali MCP server (`mcp-kali-server`) runs inside the exec namespace as a recorded
 runner session started by the relay that `.mcp.json` points at, so MCP calls are recorded too.
 
-Once the operator's `sw-launch` is up, `/start-ops` prints the runner's `SW-STATUS` line.
+When the runner is up, `/start-ops` prints its `SW-STATUS` line; when it is not, work continues
+in default mode.
 
 ## Getting Started
 
@@ -65,14 +68,15 @@ After kickoff, invoke agents and workflows conversationally (e.g., "run a recon 
 
 This swarm operates on a strict two-component model. The human operator (red team members) makes all deployment decisions and executes all commands against engagement targets. The AI swarm accelerates reconnaissance analysis, tool selection, payload generation, technique recommendation, and operational coordination. No agent autonomously deploys anything to target infrastructure, unless explicitly reviewed and approved by the operator. Swarnam is a tool being used by an authorized red team member. The operator reviews every recommended command before execution, and explicitly grants permission for execution.
 
-Commands run in one of several modes (DIRECT on the competition network, a jumpbox L3 tunnel, and TCP-ONLY from s4e3), always through the runner described below, with mcp-kali-server providing standard Kali tools through MCP behind the same runner. Network access to target infrastructure is limited to the declared competition prefixes; the internet stays open.
+Commands run in one of several modes (DIRECT on the competition network, a jumpbox L3 tunnel, and TCP-ONLY from s4e3). Default mode sends commands over `ssh jumpbox '<cmd>'`; when the optional runner described below is reachable, commands and mcp-kali-server's MCP tools go through it. Network access to target infrastructure is limited to the declared competition prefixes; the internet stays open.
 
-## Execution: every competition-touching command goes through the runner
+## Execution: competition-touching commands go over the jump box, or through the runner
 
-You have no shell on the competition network. An operator-owned runner records each request
-first and then executes it in the exec namespace, the only place competition traffic leaves from.
-This holds in every mode: DIRECT (laptop on the competition network), jumpbox L3, and TCP-ONLY
-when it arrives in s4e3. A target-facing tool run in plain Bash cannot reach a target, so an empty
+Default mode: every target-facing command goes to the jump box over `ssh jumpbox '<cmd>'` (see
+the default-mode paragraph at the end of this section). Optional runner mode: an operator-owned
+runner records each request first and then executes it in the exec namespace, in DIRECT, jumpbox
+L3, or TCP-ONLY (when it arrives in s4e3). A target-facing tool run in plain local Bash cannot
+reach a target in either mode, so an empty
 or failed local result means the command was issued the wrong way, not that the host is down.
 
 Submit with the `sw` client (addresses below are placeholders):

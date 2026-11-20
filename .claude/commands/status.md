@@ -17,7 +17,7 @@ Read TARGET-STATUS.md, PERSISTENCE-MANIFEST.md, BURNED-TECHNIQUES.md, and OPERAT
 
 Produce a situation report with the following sections.
 
-Runner: the `SW-STATUS` line verbatim. `log=` is the runner's write state (`ok`, `spooling`, `degraded`), never a verify verdict; `tracer=ABSENT` is expected in this build. Report any non-zero `spool`, `held`, `gap`, `ended_on_restart`, `limit_hits`, `bodies_dropped` or `refused_unwritable`, and list open sessions from `sw sessions list`. If the runner is unreachable, say so first: target work through the swarm has stopped.
+Runner: the `SW-STATUS` line verbatim. `log=` is the runner's write state (`ok`, `spooling`, `degraded`), never a verify verdict; `tracer=ABSENT` is expected in this build. Report any non-zero `spool`, `held`, `gap`, `ended_on_restart`, `limit_hits`, `bodies_dropped` or `refused_unwritable`, and list open sessions from `sw sessions list`. If the runner is absent or unreachable, say so first: the swarm is in default mode (`ssh jumpbox` transport, `tools/ev` local); that is not a stop.
 
 Operational Summary: One-line status — "X of Y targets owned, Z persistence mechanisms active, W techniques burned. Phase: [1/2/3]."
 
