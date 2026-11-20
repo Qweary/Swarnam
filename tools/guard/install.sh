@@ -207,6 +207,51 @@ d 755 root root /var/lib/swarnam/swexec; d 700 swexec swexec /var/lib/swarnam/sw
 d 700 swarnam swarnam /var/lib/swarnam/agent
 d 700 swsink swlog /var/log/swarnam
 [ -e /var/log/swarnam/chain.jsonl ] || install -m 640 -o swsink -g swlog /dev/null /var/log/swarnam/chain.jsonl
+# sw-necro-fwd read grant (Shielding F1), only when a dedicated swfwd account
+# already exists. It must come BEFORE the chattr +a below: the kernel refuses
+# an ACL write on an append-only inode (EPERM, root included). It adds no
+# write bit (record_perms is unchanged) and swfwd is never added to swlog,
+# the sink-socket group. The directory grant is re-made on every run because
+# the `install -d -m 700` above resets the ACL mask. On a re-run the chain may
+# already carry +a: a grant already present is left as it is, a missing one
+# is a WARN with the manual sequence (sw-necro-fwd, "Read access"), never a
+# refusal.
+# PT F5 (s4e11): the account is checked FIRST, by the forwarder's own
+# predicate (`sw-necro-fwd grant-check`: what the forwarder refuses to run
+# as, plus a system uid from the local /etc/passwd that the account database
+# agrees with), so the grant and the forwarder cannot drift. A failed check
+# is a WARN and NO grant, and this step returns non-zero (fwd_grant=refused on
+# the verdict line); the other steps go on. The ACL names the uid the check
+# read, so the name is not resolved a second time.
+swfwd_grant() { # -> 0 made or no swfwd, 1 refused, 2 setfacl trouble; sets FWD_GRANT
+  local gc fuid
+  FWD_GRANT=none
+  getent passwd swfwd >/dev/null 2>&1 || return 0
+  gc=$(python3 -I -B "$G/sw-necro-fwd" grant-check --account swfwd 2>&1 | tail -1)
+  case "$gc" in
+    "SW-NECRO-FWD grant-check verdict=PASS uid="*) fuid=${gc##*uid=} ;;
+    *) fuid="" ;;
+  esac
+  case "$fuid" in ""|*[!0-9]*)
+    FWD_GRANT=refused
+    echo "SW-INSTALL WARN swfwd is not a dedicated nologin system account (${gc#SW-NECRO-FWD }): no read grant made; fix it (sw-necro-fwd, WHO RUNS IT) and re-run"
+    return 1 ;;
+  esac
+  if ! command -v setfacl >/dev/null 2>&1; then
+    FWD_GRANT=warn
+    echo "SW-INSTALL WARN swfwd exists but setfacl is missing (package acl): no read grant made"
+    return 2
+  fi
+  FWD_GRANT=made
+  setfacl -m "u:$fuid:x" /var/log/swarnam \
+    || { FWD_GRANT=warn; echo "SW-INSTALL WARN swfwd read grant on /var/log/swarnam failed"; }
+  if ! getfacl -cpn /var/log/swarnam/chain.jsonl 2>/dev/null | grep -qx "user:$fuid:r--"; then
+    setfacl -m "u:$fuid:r" /var/log/swarnam/chain.jsonl \
+      || { FWD_GRANT=warn; echo "SW-INSTALL WARN swfwd read grant on chain.jsonl failed (already append-only?): run the sw-necro-fwd Read access sequence"; }
+  fi
+  [ "$FWD_GRANT" = made ] || return 2
+}
+swfwd_grant || true
 # Append-only chain (GEIGER GF-2). The attempt stays exactly as it was, and is
 # then VERIFIED with lsattr: a chattr that exits 0 without setting the
 # attribute must not be recorded as enabled. Measured: on tmpfs lsattr
@@ -306,4 +351,4 @@ printf '{"commit":"%s","files":%s,"manifest_sha256":"%s","roe_lint_sha256":"%s",
   "$COMMIT" "$NFILES" "$MSHA" "$ROE" "$G" "$AO" > /etc/swarnam/install.json
 chmod 644 /etc/swarnam/install.json
 step
-echo "SW-INSTALL verdict=PASS steps=$STEPS files=$NFILES commit=${COMMIT:0:12} accounts=$NACC append_only=$AO"
+echo "SW-INSTALL verdict=PASS steps=$STEPS files=$NFILES commit=${COMMIT:0:12} accounts=$NACC append_only=$AO fwd_grant=$FWD_GRANT"

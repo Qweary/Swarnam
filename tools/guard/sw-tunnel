@@ -63,7 +63,15 @@ And these after them, before the master is started (only `ssh -G` runs):
                       (step 0), which a config that expands one would cause.
   sshcfg:env_unset:<key> / sshcfg:env_value:<key>
                       an IdentityFile or CertificateFile names a ${VAR}
-                      that is not set, or whose value holds another ${...}.
+                      that is not set, or the path once expanded still
+                      holds a ${...} (W2 finding 4).
+  sshcfg:not_regular:<key>
+                      a path in IdentityFile, CertificateFile,
+                      UserKnownHostsFile or GlobalKnownHostsFile exists
+                      and is not a regular file (a FIFO would hold ssh at
+                      its open; W2 finding 1). /dev/null is allowed.
+  signal_during_start a stop signal (or --stop) arrived before the tunnel
+                      was up; the start ended there (W2 finding 2).
   sshcfg:value:<key>  an algorithm list is not a plain comma list of names.
   sshcfg:defaults:*   `ssh -F none -G` (this ssh's own defaults) failed.
   sshcfg:alias_form / sshcfg:proxyjump_form / sshcfg:proxyjump_depth
@@ -94,9 +102,11 @@ THE SEQUENCE (start):
      ${VAR} in some keys and prints the value raw, so a value holding a
      newline would write a line of its own into the output read here.
      Every variable whose name or value holds a control character is
-     dropped before `ssh -G` runs; the NAMES are warned about on stderr and
-     recorded (env_dropped), never a value. A config that expands a
-     dropped variable does not resolve (sshcfg:resolve:*:env_dropped=<n>).
+     dropped before `ssh -G` runs; the NAMES are recorded (env_dropped),
+     never a value, and are printed as a note on stderr only when the
+     alias fails to resolve (Shielding B-2: on an ordinary desktop some
+     are dropped on every start). A config that expands a dropped
+     variable does not resolve (sshcfg:resolve:*:env_dropped=<n>).
      ${VAR} in IdentityFile and CertificateFile, which `ssh -G` prints
      unexpanded, is expanded here from that same environment (Pentest F-4).
   1. The master is `ssh -F none -M -S <ctl>` (no config file is read, the
@@ -359,6 +369,7 @@ import hmac
 import json
 import math
 import os
+import pwd
 import re
 import select
 import shlex
@@ -385,6 +396,7 @@ REFRESH_S = 10.0
 STATUS_S = 1.0
 HELLO_S = 30.0
 PROBE_S = 8.0
+START_SLICE_S = 0.25                # W2 finding 2: the start's waits look for a stop signal this often
 PONG_MAX_S = 3 * REFRESH_S          # FL-2: no PONG this long -> helper unknown, torn down
 BYE_S = 5.0                         # FL-2: CLOSE -> BYE, then ssh -O exit
 STATUS_MAX = 1 << 16                # FL-2: a larger status document is never written
@@ -431,6 +443,12 @@ ALGO_KEYS = (("hostkeyalgorithms", "HostKeyAlgorithms"), ("kexalgorithms", "KexA
 ALGO_RE = re.compile(r"[A-Za-z0-9@._,-]{1,8192}\Z")
 # the keys `ssh -G` prints with ${VAR} NOT expanded (measured, OpenSSH 10.4): expanded here
 ENV_PATH_KEYS = ("identityfile", "certificatefile")
+# W2 finding 1: the file keys a path in which must not be a FIFO, a device or a directory
+# (a FIFO holds ssh at open). TOKEN_KEYS take ssh's %-tokens; `ssh -G` prints them
+# unexpanded, while it prints userknownhostsfile expanded (OpenSSH 10.4, measured), and
+# GlobalKnownHostsFile takes no token at all (ssh_config(5)), so its paths are literal.
+FILE_KEYS = ("identityfile", "certificatefile", "userknownhostsfile", "globalknownhostsfile")
+TOKEN_KEYS = ("identityfile", "certificatefile")
 ENV_REF = re.compile(r"\$\{([^}]*)\}")
 ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME")      # the environment of every ssh started here
 NAMES_MAX = 16                                      # dropped-variable names kept for the record
@@ -477,9 +495,9 @@ HINTS = (
      "sw-tunnel then reaches each hop itself. A ProxyCommand that is not an ssh jump is refused too."),
     ("sshcfg:env_unset",
      "an IdentityFile or CertificateFile names a ${VARIABLE} that is not set (or was dropped for a "
-     "control character; see the WARN above). Export it, or write the path out."),
+     "control character; see the note above). Export it, or write the path out."),
     ("sshcfg:resolve",
-     "`ssh -G <alias>` failed. Run it yourself to see why. If a WARN above names dropped environment "
+     "`ssh -G <alias>` failed. Run it yourself to see why. If a note above names dropped environment "
      "variables, your config expands one of them."),
     ("hello:ssh_", "ssh did not reach the helper; its own words are in ssh.log beside the status file "
                    "($XDG_RUNTIME_DIR/swarnam-tunnel/ssh.log)."),
@@ -846,18 +864,22 @@ def env_expand(key, v):
     variable. A percent sign in the variable's value is doubled, since the
     master expands %-tokens in the option afterwards and ssh does not expand
     them in a variable's value. An unset variable (or one dropped for a
-    control character) is refused naming the KEY, as is a value that holds
-    another ${...} (ssh has no way to quote one)."""
+    control character) is refused naming the KEY, as is a RESULT that holds
+    a ${...} (ssh has no way to quote one, and the master would expand it
+    from its scrubbed environment). The result is tested, not each value:
+    `${A}${B}` with A=`/c/$` and B=`{HOME}` holds no ${ in either value and
+    makes one in the result (Pentest W2 finding 4)."""
     env = resolve_env()[0]
 
     def sub(m):
         x = env.get(m.group(1))
         if x is None:
             raise Fail("sshcfg:env_unset:%s" % key)
-        if "${" in x:
-            raise Fail("sshcfg:env_value:%s" % key)
         return x.replace("%", "%%")
-    return ENV_REF.sub(sub, v)
+    out = ENV_REF.sub(sub, v)
+    if "${" in out:
+        raise Fail("sshcfg:env_value:%s" % key)
+    return out
 
 
 def ssh_g(ssh, args, env):
@@ -897,6 +919,42 @@ def ssh_defaults(ssh):
     return _DEFAULTS[ssh]
 
 
+def expand_path(ssh, argv, alias, env, v):
+    """A TOKEN_KEYS path as the master will open it, or None when it cannot
+    be told. ssh's own expander does it: `ssh -G` with the path given as a
+    UserKnownHostsFile, which takes the same tokens (%%, %C, %d, %h, %i,
+    %j, %k, %L, %l, %n, %p, %r, %u) and which -G prints expanded, ~
+    included. One call per path, so a path with a space stays one path.
+    Reasoned limit: %j and %C read ProxyJump, which the master is not
+    given (it gets a ProxyCommand built here), so a path using them is
+    checked as -G sees it."""
+    if "%" not in v:
+        if v == "~" or v.startswith("~/"):              # ssh's own ~: the passwd entry's home
+            try:
+                return pwd.getpwuid(os.getuid()).pw_dir + v[1:]
+            except KeyError:
+                return None
+        if not v.startswith("~"):
+            return v
+    try:
+        got = ssh_g(ssh, argv + ["-o", "UserKnownHostsFile=%s" % oq(v), "--", alias], env)
+    except Fail:
+        return None
+    u = got.get("userknownhostsfile") or []
+    return u[0] if len(u) == 1 else None
+
+
+def not_regular(path):
+    """True when `path` exists and is not a regular file (after symlinks).
+    /dev/null is the one exception: it is how a config says "no file"."""
+    if path == "/dev/null":
+        return False
+    try:
+        return not stat.S_ISREG(os.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False                                    # absent or unreadable: ssh's own business
+
+
 def resolve_alias(ssh, alias, user=None, port=None):
     """`ssh -G <alias>` once: {lower-case key: [values]} for the keys this
     program uses, nothing else. The operator's config is read here and
@@ -932,6 +990,16 @@ def resolve_alias(ssh, alias, user=None, port=None):
     for k in ENV_PATH_KEYS:
         if k in out:
             out[k] = [env_expand(k, v) for v in out[k]]
+    # W2 finding 1: a path that exists and is not a regular file (a FIFO, /dev/stdin, a
+    # directory) is refused here, naming the key, instead of holding the start at its open
+    for k in FILE_KEYS:
+        for v in out.get(k, []):
+            if k in TOKEN_KEYS:
+                paths = [expand_path(ssh, argv, alias, env, v)]
+            else:
+                paths = v.split()                       # a list, as -G printed it
+            if any(q is not None and not_regular(q) for q in paths):
+                raise Fail("sshcfg:not_regular:%s" % k)
     dflt = ssh_defaults(ssh)
     for k, _o in ALGO_KEYS:
         v = out.pop(k, [None])[0]
@@ -1225,6 +1293,12 @@ class Tunnel:
         self.obuf += (json.dumps(d, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
         self.flush()
 
+    def starting_stopped(self):
+        """A stop signal arrived while the tunnel is still starting (W2
+        finding 2). Only while STARTING: teardown sets state "down" first,
+        and its own CLOSE/BYE waits must still run after a signal."""
+        return self.stop_sig is not None and self.state == "starting"
+
     def flush(self, block_s=0.0):
         end = time.monotonic() + block_s
         while self.obuf and self.ssh is not None:
@@ -1232,9 +1306,10 @@ class Tunnel:
                 n = os.write(self.ssh.stdin.fileno(), self.obuf)
                 del self.obuf[:n]
             except BlockingIOError:
-                if time.monotonic() >= end:
+                if time.monotonic() >= end or self.starting_stopped():
                     return
-                select.select([], [self.ssh.stdin.fileno()], [], max(0.0, end - time.monotonic()))
+                select.select([], [self.ssh.stdin.fileno()], [],
+                              min(START_SLICE_S, max(0.0, end - time.monotonic())))
             except OSError:
                 self.obuf = bytearray()
                 return
@@ -1275,7 +1350,9 @@ class Tunnel:
     def await_frame(self, pred, timeout):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
-            fs = self.frames(max(0.0, end - time.monotonic()))
+            if self.starting_stopped():
+                raise Fail("signal_during_start")
+            fs = self.frames(min(START_SLICE_S, max(0.0, end - time.monotonic())))
             if fs is None:
                 return None
             for f in fs:
@@ -1382,14 +1459,18 @@ class Tunnel:
             raise Fail("key_refused")
         self.push_scope(force=True)
         self.push_window(force=True)
+        if self.starting_stopped():
+            raise Fail("signal_during_start")
         r = subprocess.run([self.a.ssh, "-F", "none", "-S", self.ctl, "-O", "forward", "-L",
                             "%s:127.0.0.1:%d" % (FWD_SOCK, port), self.a.jumpbox],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=15, env=ssh_env())
         if r.returncode != 0:
             raise Fail("forward:rc_%d" % r.returncode)
-        res = probe(self.key, self.ssh.pid, nb)
+        res = probe(self.key, self.ssh.pid, nb, abort=self.starting_stopped)
         self.forward.update(state="ok" if res == "ok" else "fail", checked_t=round(time.time(), 3))
+        if res == "aborted":
+            raise Fail("signal_during_start")
         if res != "ok":
             raise Fail("forward_probe:%s" % res)
         why = self.listener_check()
@@ -1590,13 +1671,6 @@ def cmd_tcp(a):
         raise Fail("already_running")
     t = Tunnel(a, paths, sdir)
     t.digest, t.payload = digest, payload
-    dropped = env_dropped()
-    if dropped:                               # F-2: the NAMES, never a value
-        sys.stderr.write("sw-tunnel: WARN: %d environment variable(s) hold a control character and are "
-                         "not given to `ssh -G`: %s%s. A config that expands one of them will not "
-                         "resolve.\n" % (len(dropped), ", ".join(dropped[:NAMES_MAX]),
-                                         ", ..." if len(dropped) > NAMES_MAX else ""))
-        sys.stderr.flush()
 
     def _sig(n, _f):
         t.stop_sig = n
@@ -1682,6 +1756,16 @@ def main(argv=None):
             raise Fail("usage:python")
         return cmd_tcp(a)
     except Fail as e:
+        dropped = env_dropped() if str(e).startswith("sshcfg:") else []
+        if dropped:
+            # F-2: the NAMES, never a value. Shielding B-2: only on a resolution failure, which
+            # they may explain, and never with the WARN prefix the dumpable warning (G6) uses;
+            # on this host's own environment some are dropped on every start
+            sys.stderr.write("sw-tunnel: note: %d environment variable(s) hold a control character and "
+                             "were not given to `ssh -G`: %s%s. A config that expands one of them does "
+                             "not resolve.\n" % (len(dropped), ", ".join(dropped[:NAMES_MAX]),
+                                                 ", ..." if len(dropped) > NAMES_MAX else ""))
+            sys.stderr.flush()
         for k, text in HINTS:
             if str(e).startswith(k):
                 sys.stderr.write("sw-tunnel: %s\n" % text)

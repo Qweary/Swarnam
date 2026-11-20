@@ -201,6 +201,33 @@ G7CERTCFG = """Host jb
   LogLevel ERROR
 """
 G7CIPHERCFG = SSH_CONFIG + "  Port 2222\n  Ciphers +aes128-cbc\n"
+# Pentest W2 finding 4: a ${...} split across two variables (A=`/c/$`, B=`{HOME}`); neither
+# value holds a ${, the result does, and the master would expand it from its own environment
+ENVSPLITCFG = SSH_CONFIG + "  CertificateFile ${SWA}${SWB}\n"
+# Pentest W2 finding 1: a path that is a FIFO, in each of the four file keys. ssh opens it and
+# waits for a writer. pct: IdentityFile written with %d (`ssh -G` prints it unexpanded).
+# gkhlit: GlobalKnownHostsFile takes no tokens, so `g%d` is the file's literal name.
+NR = FX + "/nr"
+NONREG = {
+    "id": SSH_CONFIG + "  IdentityFile %s/fifo\n" % NR,
+    "cert": SSH_CONFIG + "  CertificateFile %s/fifo\n" % NR,
+    "ukh": SSH_CONFIG.replace("UserKnownHostsFile /dev/null", "UserKnownHostsFile %s/fifo" % NR),
+    "gkh": SSH_CONFIG + "  GlobalKnownHostsFile %s/fifo\n" % NR,
+    "pct": SSH_CONFIG + "  IdentityFile %d/nr-fifo\n",
+    "gkhlit": SSH_CONFIG + "  GlobalKnownHostsFile %s/g%%d\n" % NR,
+}
+# Pentest W2 finding 2: two starts that hold. slowpy: the jumpbox "python" never runs the
+# helper, so no HELLO comes (the 30 s HELLO wait). slowfwd: the shim moves `-O forward` onto
+# a J port where a listener never answers, so the start's forward probe waits its 8 s, and
+# marks the moment the forward was asked for.
+SLOWPY = "#!/bin/sh\nexec sleep 45\n"
+SILENT_PORT = 7999
+SLOWFWD_PRE = ('case " $* " in *" -O forward "*) : > /run/logs/fwd-called; '
+               'set -- $(printf \'%%s\\n\' "$@" | sed \'s/:127\\.0\\.0\\.1:[0-9]*$/:127.0.0.1:%d/\');; esac\n'
+               % SILENT_PORT)
+# the control: the same keys naming REGULAR files, a %-token path among them
+NONREG_CTL = SSH_CONFIG + "  IdentityFile %d/nr-reg\n  CertificateFile %d/nr-reg\n" + \
+    "  GlobalKnownHostsFile %s/greg\n" % NR
 ALGO_OPTS = ("HostKeyAlgorithms", "KexAlgorithms", "PubkeyAcceptedAlgorithms", "Ciphers", "MACs")
 # the shim: the dev aid --ssh names. It records the master's argv (the one call with "--"
 # that is neither -G nor -W) so the driver can ask ssh itself what that argv resolves to.
@@ -292,7 +319,7 @@ def setup():
     os.chown(FX + "/client2", LOP, LOP)
     os.chmod(FX + "/client2", 0o600)
     for n, text in (("pcmd", PCMDCFG), ("pcmdhop", PCMDHOPCFG), ("envnl", ENVNLCFG), ("g7cert", G7CERTCFG),
-                    ("g7cipher", G7CIPHERCFG)):
+                    ("g7cipher", G7CIPHERCFG), ("envsplit", ENVSPLITCFG)):
         shim(n, text)
     shim("config", SSH_CONFIG)
     os.symlink(FX + "/ssh-config", FX + "/ssh")
@@ -301,6 +328,18 @@ def setup():
     for k, lines in KIND_LINES.items():
         shim("k" + k, SSH_CONFIG + lines)
     shim("jump", JUMPCFG)
+    mkdir(NR, 0o755)
+    for f in (NR + "/fifo", NR + "/g%d", "/run/home/lop/nr-fifo"):
+        os.mkfifo(f, 0o644)
+    for f in (NR + "/greg", "/run/home/lop/nr-reg"):
+        put(f, "")
+    for f in ("/run/home/lop/nr-fifo", "/run/home/lop/nr-reg"):
+        os.chown(f, LOP, LOP)
+    for k, text in NONREG.items():
+        shim("nr" + k, text)
+    shim("nrctl", NONREG_CTL)
+    put(FX + "/slowpy", SLOWPY, 0o755)
+    shim("slowfwd", SSH_CONFIG, SLOWFWD_PRE)
     shim("agentkey", AGENTCFG)
     # `ssh -G` whose answer lacks the user (a missing needed key must fail loudly, naming it)
     shim("nouser", SSH_CONFIG, 'if [ "$1" = -G ]; then /usr/bin/ssh -F /run/fx/ssh_nouser "$@" | grep -v "^user "; exit 0; fi\n')
@@ -1539,7 +1578,11 @@ def g_envnl(prog):
     unrelated: an ordinary config, and a variable with a control character
     that the config does not use (an exported shell function looks like
     this): the tunnel is up, says env_dropped=1, and the status file
-    records the NAME only."""
+    records the NAME only. Shielding B-2: stderr says nothing about it
+    (no name, no line with the `sw-tunnel: WARN:` prefix the dumpable
+    warning uses); the names are printed only on a resolution failure,
+    as forged shows. As first built (go-red env_drop_warn_routine) every
+    such start wrote a WARN line naming the variable."""
     out = {}
     s0 = sessions()
     p = tunnel(prog, ssh=FX + "/ssh-envnl", env_extra={"SWNL": ENVNL_FORGED})
@@ -1564,10 +1607,12 @@ def g_envnl(prog):
             raw = f.read()
     except OSError:
         raw = ""
-    out["unrelated"] = ("%s status_names=%s stderr_name=%s value=%s" % (
+    out["unrelated"] = ("%s status_names=%s stderr_name=%s warn_lines=%d value=%s" % (
         re.sub(r" scope=\S+ window=\S+", "", line_of(p)), ",".join(st.get("env_dropped") or []) or "none",
-        "SWFN" if "SWFN" in err else "none", "LEAKED" if "secret-body" in err + raw else "absent"),
-        "SW-TUNNEL tcp up forward=ok helper=ok env_dropped=1 status_names=SWFN stderr_name=SWFN value=absent")
+        "SWFN" if "SWFN" in err else "none", err.count("sw-tunnel: WARN:"),
+        "LEAKED" if "secret-body" in err + raw else "absent"),
+        "SW-TUNNEL tcp up forward=ok helper=ok env_dropped=1 status_names=SWFN stderr_name=none warn_lines=0 "
+        "value=absent")
     return out
 
 
@@ -1678,6 +1723,163 @@ def g_g7(prog):
     out["cipher"] = ("%s algo_opts=%s" % (re.sub(r" scope=\S+ window=\S+", "", line_of(p)), algo()),
                      "SW-TUNNEL tcp up forward=ok helper=ok algo_opts=Ciphers")
     return out
+
+
+def master_values(opt):
+    """The values the master's argv gives option `opt`, as the shim recorded it."""
+    try:
+        with open(LOGS + "/master.argv", "rb") as f:
+            args = [a.decode(errors="replace") for a in f.read().split(b"\0")[:-1]]
+    except OSError:
+        return None
+    return [args[i + 1].split("=", 1)[1] for i, a in enumerate(args[:-1])
+            if a == "-o" and args[i + 1].split("=", 1)[0] == opt]
+
+
+def held_start(prog, ssh, cap=8.0):
+    """sw-tunnel's first line within `cap` seconds, or `held_<cap>s` (the
+    process is then killed: its master dies by PDEATHSIG)."""
+    p = tunnel(prog, ssh=ssh, wait_line=False)
+    line = readline(p, cap)
+    if line:
+        p.line = line
+        record(prog, line)
+        finish(p, 10)
+        return re.sub(r" scope=\S+ window=\S+", "", line_of(p))
+    p.kill()
+    try:
+        p.wait(5)
+    except subprocess.TimeoutExpired:
+        pass
+    return "held_%ds" % cap
+
+
+def g_nonreg(prog):
+    """Pentest W2 finding 1: a path that exists and is not a regular file
+    (here a FIFO) in IdentityFile, CertificateFile, UserKnownHostsFile or
+    GlobalKnownHostsFile held the start until the HELLO wait ran out
+    (about 60 s, measured by the pentest). It is refused at resolution,
+    naming the key, at once. pct: the IdentityFile is written with %d,
+    which `ssh -G` prints unexpanded; it is checked as ssh's own expander
+    gives it (go-red nonregular_skips_tokens, the pentest's measured cure,
+    which skipped %-paths: held). gkhlit: GlobalKnownHostsFile takes no
+    tokens, so a `%` in it is part of the name and is checked as written.
+    ukh: go-red nonregular_two_keys (only IdentityFile and
+    CertificateFile checked, the plan as first written): held. control:
+    the same keys on regular files, one with a %-token: the tunnel is up.
+    /dev/null is allowed (every other arm's UserKnownHostsFile)."""
+    out = {}
+    for k in NONREG:
+        out[k] = (held_start(prog, FX + "/ssh-nr" + k),
+                  "SW-TUNNEL tcp verdict=FAIL reason=sshcfg:not_regular:%s" % (
+                      {"id": "identityfile", "pct": "identityfile", "cert": "certificatefile",
+                       "ukh": "userknownhostsfile"}.get(k, "globalknownhostsfile")))
+        stop_all()
+    out["control"] = (held_start(prog, FX + "/ssh-nrctl"), "SW-TUNNEL tcp up forward=ok helper=ok")
+    return out
+
+
+def signal_reading(prog, p, cap=8.0):
+    """SIGTERM to a sw-tunnel that is starting: its next line and whether it
+    exited within 5 s of the signal (a process still there at `cap` is killed)."""
+    t0 = time.monotonic()
+    p.send_signal(signal.SIGTERM)
+    line = readline(p, cap)
+    if line:
+        record(prog, line)
+    try:
+        p.wait(max(0.1, cap - (time.monotonic() - t0)))
+    except subprocess.TimeoutExpired:
+        p.kill()
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
+    dt = time.monotonic() - t0 if p.returncode is not None else 99.0
+    return "%s exit_within_5s=%s" % (re.sub(r" (build|pid)=\S+", "", line) or "noline",
+                                     "yes" if dt < 5.0 and p.returncode != -signal.SIGKILL else "no")
+
+
+def g_stopstart(prog):
+    """Pentest W2 finding 2: a stop signal while the tunnel is STARTING was
+    ignored until the start's own wait ran out (61 s on a FIFO key path,
+    measured by the pentest), and `--stop` gives up after 8 s. Every wait
+    of the start now looks for the signal at least every 0.25 s and ends
+    the start: verdict=FAIL reason=signal_during_start, within 5 s (the
+    teardown's own CLOSE/BYE wait included).
+    hello: the jumpbox's python never starts the helper; SIGTERM 2 s in,
+    inside the 30 s HELLO wait (go-red no_start_signal_check: held).
+    probe: `-O forward` is moved onto a J port whose listener never
+    answers; SIGTERM 1 s after the forward was asked for, inside the
+    start's 8 s forward probe (go-red start_probe_no_abort, the probe
+    called without abort as the pentest's cure left it: held).
+    stop_verb: the operator's own path, `sw-tunnel tcp --stop` 2 s into
+    the same held HELLO wait: done=yes (it gives up after 8 s, so the
+    pre-cure start read done=no).
+    after_up: a tunnel that is UP, then SIGTERM: down reason=signal, rc 0.
+    The check is keyed on state "starting" (go-red signal_check_not_up,
+    the pentest's first try `!= "up"`: it fired inside teardown and the
+    line read signal_during_start)."""
+    out = {}
+    p = tunnel(prog, extra=("--python", FX + "/slowpy"), wait_line=False)
+    time.sleep(2.0)
+    out["hello"] = (signal_reading(prog, p),
+                    "SW-TUNNEL tcp verdict=FAIL reason=signal_during_start exit_within_5s=yes")
+    stop_all()
+    p = tunnel(prog, extra=("--python", FX + "/slowpy"), wait_line=False)
+    time.sleep(2.0)
+    sl = re.sub(r" build=\S+", "", verb(prog, "stop"))
+    out["stop_verb"] = ("%s tunnel_gone=%s" % (sl, "yes" if wait_for(lambda: p.poll() is not None, 1.0) else "no"),
+                        "SW-TUNNEL tcp stop done=yes tunnel_gone=yes")
+    stop_all()
+    try:
+        os.unlink(LOGS + "/fwd-called")
+    except OSError:
+        pass
+
+    def mk():
+        ls = socket.socket()
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.bind(("127.0.0.1", SILENT_PORT))
+        ls.listen(16)
+        return ls
+    ls = in_ns(NS_J, mk)
+    try:
+        p = tunnel(prog, ssh=FX + "/ssh-slowfwd", wait_line=False)
+        asked = wait_for(lambda: os.path.exists(LOGS + "/fwd-called"), 20.0)
+        time.sleep(1.0)
+        out["probe"] = ("%s asked=%s" % (signal_reading(prog, p), "yes" if asked else "no"),
+                        "SW-TUNNEL tcp verdict=FAIL reason=signal_during_start exit_within_5s=yes asked=yes")
+    finally:
+        ls.close()
+    stop_all()
+    p = tunnel(prog)
+    first = re.sub(r" scope=\S+ window=\S+", "", line_of(p))
+    nxt = signal_reading(prog, p)
+    out["after_up"] = ("%s then %s rc=%s" % (first, nxt, p.returncode),
+                       "SW-TUNNEL tcp up forward=ok helper=ok then SW-TUNNEL tcp down reason=signal "
+                       "exit_within_5s=yes rc=0")
+    return out
+
+
+def g_envsplit(prog):
+    """Pentest W2 finding 4: `CertificateFile ${SWA}${SWB}` with SWA=`/c/$`
+    and SWB=`{HOME}`. Neither value holds a ${; the expanded result is
+    `/c/${HOME}`, which the master would expand again from its scrubbed
+    environment. The RESULT is tested, so it is refused before any login,
+    naming the key. As first built (go-red env_value_per_variable, the
+    check on each variable's value) the tunnel came up and the master's
+    CertificateFile held `${`. The certificate is not needed to log in
+    (the alias's own key is authorized), which is what lets the go-red
+    come up and SHOW the value the master was given."""
+    s0 = sessions()
+    p = tunnel(prog, ssh=FX + "/ssh-envsplit", env_extra={"SWA": "/c/$", "SWB": "{HOME}"})
+    finish(p, 40)
+    cv = master_values("CertificateFile")
+    return {"split": ("%s sessions=+%d master_cert_ref=%s" % (
+        re.sub(r" scope=\S+ window=\S+", "", line_of(p)), sessions() - s0,
+        "none" if cv is None else ("yes" if any("${" in v for v in cv) else "no")),
+        "SW-TUNNEL tcp verdict=FAIL reason=sshcfg:env_value:certificatefile sessions=+0 master_cert_ref=none")}
 
 
 def g_probe(prog):
@@ -1877,7 +2079,8 @@ GROUPS = {"consts": g_consts, "status": g_status, "contract": g_contract, "refus
           "pdeath": g_pdeath, "closed": g_closed, "closebound": g_closebound, "wedge": g_wedge, "mode": g_mode,
           "stop": g_stop, "hostile": g_hostile, "own": g_own, "lcheck": g_lcheck, "rc": g_rc,
           "dumpable": g_dumpable, "cap": g_cap, "parser": g_parser, "dataprobe": g_dataprobe,
-          "pcmd": g_pcmd, "envnl": g_envnl, "swap": g_swap, "g7": g_g7, "probe": g_probe}
+          "pcmd": g_pcmd, "envnl": g_envnl, "swap": g_swap, "g7": g_g7, "probe": g_probe,
+          "envsplit": g_envsplit, "nonreg": g_nonreg, "stopstart": g_stopstart}
 for _k in KIND_LINES:
     GROUPS["k" + _k] = kind_group(_k)
 
@@ -1928,7 +2131,7 @@ MUTANTS = [
      [('if hashlib.sha256(p).hexdigest()!="@D@":', 'if False:', 1)]),
     # Q6: the measured forward probe removed (start trusts ssh -O forward's rc)
     ("no_forward_probe", "forward.measured",
-     [('        res = probe(self.key, self.ssh.pid, nb)\n', '        res = "ok"\n', 1)]),
+     [('        res = probe(self.key, self.ssh.pid, nb, abort=self.starting_stopped)\n', '        res = "ok"\n', 1)]),
     # B5: an untrusted token read as ABSENT (not expired) instead of MISSING
     ("token_fail_absent", "b5.token_untrusted",
      [("    if not stat.S_ISREG(st.st_mode) or st.st_uid != ROOT_UID or st.st_mode & 0o022:\n        return None\n"
@@ -2079,6 +2282,42 @@ MUTANTS = [
        '            raise Fail("sshcfg:value:%s" % k)\n', 1)]),
     # N-4: the cause not read from ssh's stderr (every connection failure reads hello:none)
     ("cause_unnamed", "cap.no_agent", [(' or self.no_hello_cause()\n', ' or "none"\n', 1)]),
+    # W2 finding 4: each variable's value checked for a ${, not the result (as first built)
+    ("env_value_per_variable", "envsplit.split",
+     [("        return x.replace(\"%\", \"%%\")\n    out = ENV_REF.sub(sub, v)\n    if \"${\" in out:\n",
+       "        if \"${\" in x:\n            raise Fail(\"sshcfg:env_value:%s\" % key)\n"
+       "        return x.replace(\"%\", \"%%\")\n    out = ENV_REF.sub(sub, v)\n    if False:\n", 1)]),
+    # Shielding B-2: the dropped names written as a WARN on every start (as first built)
+    ("env_drop_warn_routine", "envnl.unrelated",
+     [("    t.digest, t.payload = digest, payload\n",
+       "    t.digest, t.payload = digest, payload\n    if env_dropped():\n"
+       "        sys.stderr.write(\"sw-tunnel: WARN: %d environment variable(s) hold a control character: %s\\n\"\n"
+       "                         % (len(env_dropped()), \", \".join(env_dropped())))\n", 1)]),
+    # W2 finding 2: the start's waits no longer look for a stop signal (as first built: the
+    # await, the flush and the check before -O forward; the probe's abort is a separate go-red)
+    ("no_start_signal_check", "stopstart.hello",
+     [("        return self.stop_sig is not None and self.state == \"starting\"\n", "        return False\n", 1),
+      ("        res = probe(self.key, self.ssh.pid, nb, abort=self.starting_stopped)\n",
+       "        res = probe(self.key, self.ssh.pid, nb, abort=lambda: self.stop_sig is not None)\n", 1)]),
+    # ... the start probe called without abort, as the pentest's cure left it
+    ("start_probe_no_abort", "stopstart.probe",
+     [("        res = probe(self.key, self.ssh.pid, nb, abort=self.starting_stopped)\n",
+       "        res = probe(self.key, self.ssh.pid, nb)\n", 1)]),
+    # ... keyed on `!= "up"` (the pentest's first try): it fires inside teardown
+    ("signal_check_not_up", "stopstart.after_up",
+     [("        return self.stop_sig is not None and self.state == \"starting\"\n",
+       "        return self.stop_sig is not None and self.state != \"up\"\n", 1)]),
+    # W2 finding 1: the not-regular refusal removed (a FIFO key path holds the start)
+    ("no_nonregular_check", "nonreg.id",
+     [('            if any(q is not None and not_regular(q) for q in paths):\n', '            if False:\n', 1)]),
+    # ... with %-token paths skipped, as the pentest's measured cure did
+    ("nonregular_skips_tokens", "nonreg.pct",
+     [('                paths = [expand_path(ssh, argv, alias, env, v)]\n',
+       '                paths = [None if "%" in v else expand_path(ssh, argv, alias, env, v)]\n', 1)]),
+    # ... with only IdentityFile and CertificateFile checked, as the plan first named them
+    ("nonregular_two_keys", "nonreg.ukh",
+     [('    for k in FILE_KEYS:\n        for v in out.get(k, []):\n',
+       '    for k in TOKEN_KEYS:\n        for v in out.get(k, []):\n', 1)]),
     # N-1: the probe's timeout applied to each read, not to the probe (as first built)
     ("probe_deadline_per_read", "probe.drip",
      [("        chal = recv_n(s, 4 + 2 * NONCE_LEN, end, abort)\n",

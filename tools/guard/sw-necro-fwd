@@ -1,0 +1,827 @@
+#!/usr/bin/env python3
+"""
+sw-necro-fwd -- forward Swarnam's chain to a NECROMANCER server (slice 5).
+
+It READS <log_dir>/chain.jsonl and POSTs one NECROMANCER event per chain
+record. It never writes the chain, never talks to the sink, the runner or
+any namespace, and adds nothing to what Swarnam can do. Stdlib only.
+
+  sw-necro-fwd run    [--config F] [--state D]   tail and forward until stopped
+  sw-necro-fwd once   [--config F] [--state D]   one pass: read, spool, send
+  sw-necro-fwd status [--config F] [--state D]   what is pending; read-only
+  sw-necro-fwd check  [--config F] [--state D]   config, client, chain, route
+  sw-necro-fwd grant-check --account NAME        may install.sh grant NAME read
+                                                 of the chain? (run by root)
+Last line of each: SW-NECRO-FWD <verb> ... or SW-NECRO-FWD verdict=FAIL
+reason=<why>. Value-free: no address, token or command text is printed.
+
+WHO RUNS IT. Its own dedicated account, created as
+  useradd --system --shell /usr/sbin/nologin swfwd
+and never root, never a guard account (swarnam, swexec, swrun, swrelay,
+swsink, swtcp, swdns-*), never an account with a login shell (pw_shell not
+ending in nologin or false) and never a member of root, sudo, wheel or admin
+(primary or supplementary): each
+is refused at start (guard_account, run_as_root, login_shell, admin_group).
+The test is account_refusal(), the one predicate install.sh also applies
+(through `grant-check`) before it grants read of the chain; the grant adds
+three more: the account must be in the local /etc/passwd with the same uid
+and shell the account database reports (not_local_account, local_mismatch,
+shared_uid: never only a directory-service entry), and its uid must be a
+system uid, 1..SYS_UID_MAX of /etc/login.defs, 999 if unset
+(not_system_uid).
+A system account's home is /nonexistent, so pass --config and --state
+explicitly, e.g. --config /etc/sw-necro-fwd/fwd.conf (owned by swfwd, 0600)
+--state /var/lib/sw-necro-fwd (owned by swfwd, 0700). A guard agent-side or exec account is also in the fence's
+`host_absent_uids` set, whose host-netns output is dropped to every
+destination, so it could not send anyway. The account needs READ access to
+the chain and nothing else of Swarnam's (see "Read access" below).
+
+CONFIG. One file, mode 0600, owned by the account that runs this; default
+~/.config/sw-necro-fwd/fwd.conf. KEY=VALUE lines:
+  server_url    https://<ingest name or address>[:port]  (http only to loopback)
+  handle        this forwarder's NECROMANCER handle (its OWN handle: the
+                server allows one active token per handle, so it cannot share
+                the operator's hook token; enroll e.g. `<you>-sw`)
+  token         nk_... for that handle; read from this file only, never
+                from the environment (NECRO_* variables are cleared)
+  ca_file       optional, the CA the NECROMANCER deploy hands out
+  necro_client  absolute path to NECROMANCER's client/necro_hook.py; its
+                spool, masking, sender, receipts and status handling are used
+                as they are, so the protocol is not forked. Its code runs as
+                this account, so it is opened with O_NOFOLLOW, checked on that
+                same descriptor (owner root or this account, not group- or
+                other-writable), its directory must be owned by root or this
+                account and not group- or other-writable, and its bytes are
+                compiled and run directly (no __pycache__ is ever read).
+                Install it root-owned:
+                  install -d -m 0755 -o root -g root /opt/necromancer/client
+                  install -m 0644 -o root -g root necro_hook.py /opt/necromancer/client/
+  necro_client_sha256  optional: the sha256 of that file; any other bytes
+                are refused (necro_client_pin). Re-pin only after review.
+  secrets       optional, `none_ok`: see feed_argv=full below
+  chain         default /var/log/swarnam/chain.jsonl
+  patterns, label   as in the NECROMANCER client
+The destination comes from this file only. Nothing here names one.
+
+WHAT IS SENT (CONTRACT.md sections 3 and 8, via necro_hook):
+  session = "sw-" + chain_id, seq = lineno. The key is a pure function of the
+  chain line, so a resend after any restart is answered `dup`, never stored
+  twice. minion = the chain's own `minion` (swarm/machine/launch), client =
+  sw-necro-fwd/<v>, tool = swarnam:<writer>, ts = the sink's ts.
+  start -> start: cmd is the feed text when the sink runs feed_argv=full
+           (masked by necro_hook's rule, commitment kept in the local spool),
+           else "[swarnam feed_argv=digest] cmd sha256=<d> bytes=<n>".
+           Masking uses the secrets list beside THIS config (secrets.json),
+           not the operator's: copy the operator's list there, owned by
+           swfwd, mode 0600:
+             install -m 0600 -o swfwd -g swfwd ~OP/.config/necromancer/secrets.json \
+               /etc/sw-necro-fwd/secrets.json
+           Under feed_argv=full with no list there, the text is NOT sent: the
+           digest form is (fail closed), unless the config says
+           secrets=none_ok. `check` and `status` print secrets=absent|<n>.
+  end   -> end: rc, dur_ms.
+  other -> note: the kind and its feed fields, byte fields omitted.
+  Every event's `note` starts "swarnam <writer>/<kind> line=<n> lh=<hash>
+  rh=<hash> sw_necromancer=<id> chain=ok|BROKEN". lh and rh bind the event to
+  the chained line: anyone holding the chain checks it; the server does not.
+  Only the feed projection (`proj`) is read for content. `rest` (where the
+  command text lives under feed_argv=digest) is never sent.
+
+INTEGRITY. Each line is verified before it is forwarded, as sw-verify's
+read_chain does: canonical rendering, ph, rh, line_hash, prev, lineno and
+chain_id. One file is one chain: a line 1 (prev = zeros) is accepted only at
+offset 0 of a newly opened file or of a truncation's new generation;
+anywhere else it is a `link` break, as in verify. A line that fails is NEVER forwarded. Its place is
+reported as a note (`chain=BROKEN reason=<why>`, the byte length and sha256
+of the raw line, never its content), and every later event carries
+chain=BROKEN until the state is reset by hand. A bad line followed by the
+sink's own torn-tail record is reported as `torn`, not a break (as verify).
+Lines already forwarded are not re-read: an edit behind the read offset is
+caught only by the line_hash in the server's copy (and by sw-verify).
+
+TAIL, RESTART, ROTATION. The state file keeps (dev, inode, offset, lineno,
+head). On restart it resumes there. If the path's inode changed, the old
+file is read to its end first, then the new one from 0; if the same inode
+shrank, it is a truncation (a break) and is read from 0. Lines whose seq is
+already in the spool are skipped, so neither a crash nor a re-read
+duplicates.
+
+SENDING. necro_hook.drain: batches of at most 64, oldest first; 401/403
+halts until the config changes; 429 honours Retry-After; anything else keeps
+spooling and retries. The spool and receipts are necro_hook's, under
+--state (default ~/.local/state/sw-necro-fwd), all 0600.
+
+Read access (operator, root, once). The log directory is 0700 swsink and
+the chain is append-only (chattr +a). The kernel refuses an ACL write on an
+append-only inode (EPERM, root included), so the grant is, in this order:
+  sw-necro-fwd grant-check --account swfwd   # want verdict=PASS; else fix the account first
+  setfacl -m u:swfwd:x /var/log/swarnam
+  chattr -a /var/log/swarnam/chain.jsonl && setfacl -m u:swfwd:r /var/log/swarnam/chain.jsonl
+  sw-guard apply ...            # puts +a back AND records a fresh append_only measurement
+  lsattr -d /var/log/swarnam/chain.jsonl   # want an `a` in the flags
+  getfacl -p /var/log/swarnam/chain.jsonl  # want user:swfwd:r-- and mask::r--, nothing else added
+Never stop after `chattr -a`: verify reads append_only from the last apply's
+measurement, so a chain left without +a still grades `enabled`. install.sh
+makes the same grant itself, before its chattr, when a swfwd account exists
+at install time and `grant-check` passes; the ACL names the uid grant-check
+read, so the name is not resolved twice. Any refusal is a WARN, no grant. swfwd is never added to swlog (the sink-socket group).
+The grant adds no write bit, so sw-verify's record_perms grade is unchanged;
+it does widen who can READ the record (all of `rest` included), which is why
+the account must be dedicated and nologin.
+"""
+
+import argparse
+import grp
+import hashlib
+import hmac
+import json
+import os
+import pwd
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+import types
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import swcommon as C  # noqa: E402
+
+VERSION = "0.1"
+CLIENT = "sw-necro-fwd/" + VERSION
+LINE_MAX = 1 << 20                 # a longer "line" is not a chain line
+READ_CHUNK = 1 << 16
+POLL_S = 0.5
+DRAIN_S = 4.0
+GUARD_ACCOUNTS = ("swarnam", "swexec", "swrun", "swrelay", "swsink", "swtcp")
+TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z\Z")
+NECRO_ENV = ("NECRO_CONFIG", "NECRO_STATE_DIR", "NECRO_SERVER_URL", "NECRO_HANDLE",
+             "NECRO_TOKEN", "NECRO_LABEL", "NECRO_SEND")
+STOP = [False]
+
+
+class Fail(Exception):
+    pass
+
+
+def out(line):
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+# ----------------------------------------------------------------- setup
+
+def private_file(path, what):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise Fail("%s_missing" % what)
+    if not stat.S_ISREG(st.st_mode):
+        raise Fail("%s_not_regular" % what)
+    if st.st_uid != os.geteuid():
+        raise Fail("%s_owner" % what)
+    if st.st_mode & 0o077:
+        raise Fail("%s_perms" % what)
+
+
+def read_conf(path):
+    conf = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                conf[k.strip()] = v.strip()
+    return conf
+
+
+# root: a primary or supplementary root group can read and write what root
+# owns group-wise, so it is refused like the sudo groups (s4e11 LOW 2).
+ADMIN_GROUPS = ("root", "sudo", "wheel", "admin")
+NOLOGIN_SHELLS = ("nologin", "false")
+
+
+def account_facts(uid):
+    """-> (name, shell, set of group names) for `uid`, from the account
+    database. The one place the database is read (a test replaces it)."""
+    pw = pwd.getpwuid(uid)
+    groups = set()
+    for g in grp.getgrall():
+        if pw.pw_name in g.gr_mem or g.gr_gid == pw.pw_gid:
+            groups.add(g.gr_name)
+    return pw.pw_name, pw.pw_shell, groups
+
+
+def account_refusal(uid, name, shell, groups):
+    """The account rule, as a reason or None. The forwarder applies it to
+    itself at start and install.sh applies it (grant-check) before granting
+    read of the chain, so the two cannot drift."""
+    if uid == 0:
+        return "run_as_root"
+    if name in GUARD_ACCOUNTS or name.startswith("swdns-"):
+        return "guard_account"
+    if os.path.basename(shell or "") not in NOLOGIN_SHELLS:
+        return "login_shell"
+    if set(groups) & set(ADMIN_GROUPS):
+        return "admin_group"
+    return None
+
+
+def refuse_account():
+    uid = os.geteuid()
+    if uid == 0:
+        raise Fail("run_as_root")
+    try:
+        name, shell, groups = account_facts(uid)
+    except KeyError:
+        raise Fail("account_unknown")
+    why = account_refusal(uid, name, shell, groups)
+    if why:
+        raise Fail(why)
+
+
+def local_entries(path):
+    """-> [(name, uid, shell)] from a passwd-format FILE (never the account
+    database, so a directory-service entry is not in it). NIS compat lines
+    (+/-) and malformed lines are skipped."""
+    rows = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            p = line.rstrip("\n").split(":")
+            if len(p) != 7 or not p[0] or p[0][0] in "+-" or not p[2].isdigit():
+                continue
+            rows.append((p[0], int(p[2]), p[6]))
+    return rows
+
+
+def sys_uid_max(path):
+    """SYS_UID_MAX from login.defs; else UID_MIN - 1; else 999."""
+    vals = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 2 and p[0] in ("SYS_UID_MAX", "UID_MIN") and p[1].isdigit():
+                    vals[p[0]] = int(p[1])
+    except OSError:
+        pass
+    if "SYS_UID_MAX" in vals:
+        return vals["SYS_UID_MAX"]
+    if vals.get("UID_MIN", 0) > 1:
+        return vals["UID_MIN"] - 1
+    return 999
+
+
+def grant_refusal(name, passwd="/etc/passwd", login_defs="/etc/login.defs"):
+    """May install.sh grant `name` read of the chain? -> (reason or None,
+    uid). account_refusal() plus: one entry in the LOCAL passwd file, the
+    account database agreeing with it on uid and shell, no other local
+    entry on that uid, and a system uid."""
+    try:
+        rows = local_entries(passwd)
+    except OSError:
+        return "passwd_unreadable", None
+    mine = [r for r in rows if r[0] == name]
+    if len(mine) != 1:
+        return "not_local_account", None
+    _, uid, shell = mine[0]
+    try:
+        db_name, db_shell, groups = account_facts(uid)
+    except KeyError:
+        return "local_mismatch", uid
+    if db_name != name or db_shell != shell:
+        return "local_mismatch", uid
+    why = account_refusal(uid, name, shell, groups)
+    if why:
+        return why, uid
+    if any(r[1] == uid and r[0] != name for r in rows):
+        return "shared_uid", uid
+    if not 0 < uid <= sys_uid_max(login_defs):
+        return "not_system_uid", uid
+    return None, uid
+
+
+CLIENT_MAX = 4 << 20
+
+
+def _safe_owner_mode(st):
+    return st.st_uid in (0, os.geteuid()) and not st.st_mode & 0o022
+
+
+def read_client(path, pin=None):
+    """The bytes of necro_hook.py, read through one descriptor that was
+    checked: no symlink at the path, a regular file owned by root or this
+    account and writable by nobody else, in a directory likewise."""
+    if not path or not os.path.isabs(path):
+        raise Fail("necro_client_missing")
+    try:
+        dst = os.stat(os.path.dirname(path))
+    except OSError:
+        raise Fail("necro_client_missing")
+    if not _safe_owner_mode(dst):
+        raise Fail("necro_client_dir_unsafe")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise Fail("necro_client_unsafe")       # absent, or a symlink (ELOOP)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or not _safe_owner_mode(st) or st.st_size > CLIENT_MAX:
+            raise Fail("necro_client_unsafe")
+        data = b""
+        while len(data) <= CLIENT_MAX:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(fd)
+    if pin and hashlib.sha256(data).hexdigest() != pin.lower():
+        raise Fail("necro_client_pin")
+    return data
+
+
+def exec_client(path, data):
+    """Compile and run the checked bytes; nothing is read from __pycache__."""
+    mod = types.ModuleType("necro_hook")
+    mod.__file__ = path
+    sys.modules["necro_hook"] = mod
+    exec(compile(data, path, "exec"), mod.__dict__)
+    return mod
+
+
+def load_client(path, pin=None):
+    """necro_hook.py as a library. Its code runs as this account."""
+    data = read_client(path, pin)
+    mod = exec_client(path, data)
+    for name in ("load_config", "load_secrets", "drain", "mask_command", "append_line",
+                 "sp", "Lock", "clean_id", "clean_text", "now_ts", "pending_count",
+                 "read_json", "write_json", "label_of", "secrets_path"):
+        if not hasattr(mod, name):
+            raise Fail("necro_client_api")
+    return mod
+
+
+def setup(a):
+    refuse_account()
+    home = os.path.expanduser("~")
+    cfg_path = a.config or os.path.join(home, ".config", "sw-necro-fwd", "fwd.conf")
+    state = a.state or os.path.join(home, ".local", "state", "sw-necro-fwd")
+    private_file(cfg_path, "config")
+    for k in NECRO_ENV:
+        os.environ.pop(k, None)
+    os.environ["NECRO_CONFIG"] = cfg_path
+    os.environ["NECRO_STATE_DIR"] = state
+    os.environ["NECRO_SEND"] = "off"
+    conf = read_conf(cfg_path)
+    N = load_client(conf.get("necro_client", ""), conf.get("necro_client_sha256") or None)
+    if not os.path.isdir(state):
+        os.makedirs(state, mode=0o700, exist_ok=True)
+    os.chmod(state, 0o700)
+    return N, conf
+
+
+# ----------------------------------------------------------------- state
+
+def fresh_state():
+    return {"v": 1, "dev": None, "ino": None, "gen": 0, "off": 0, "lineno": 0,
+            "head": C.GENESIS, "chain_id": None, "broken": False, "breaks": 0,
+            "torn": 0, "lines": 0, "bad": None, "last_reason": None}
+
+
+def load_state(N):
+    st = N.read_json(N.sp("fwd.json"), None)
+    if not isinstance(st, dict) or st.get("v") != 1:
+        return fresh_state()
+    base = fresh_state()
+    base.update(st)
+    return base
+
+
+LH_RE = re.compile(r" lh=([0-9a-f]{64}) ")
+
+
+def spooled_index(N):
+    """-> ({session: highest seq spooled}, {(session, seq): line_hash}) from
+    the spool, which is the record of what was handed to the sender."""
+    top, lhs = {}, {}
+    try:
+        with open(N.sp("spool.jsonl"), "r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    ev = json.loads(line)["ev"]
+                    s, q = ev["session"], int(ev["seq"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if q > top.get(s, -1):
+                    top[s] = q
+                m = LH_RE.search(ev.get("note", "")) if s.startswith("sw-") else None
+                if m:
+                    lhs[(s, q)] = m.group(1)
+    except OSError:
+        pass
+    return top, lhs
+
+
+# ----------------------------------------------------------------- events
+
+def session_of(chain_id):
+    return "sw-" + (chain_id if isinstance(chain_id, str) and C.EPOCH_RE.match(chain_id)
+                    else "unknown")
+
+
+def note_session(st):
+    h = hashlib.sha256(("%s:%s:%s" % (st["dev"], st["ino"], st["gen"])).encode()).hexdigest()
+    return "swfwd-" + h[:32]
+
+
+def ts_of(v):
+    return v if isinstance(v, str) and TS_RE.match(v) else "1970-01-01T00:00:00Z"
+
+
+def _int(v, lo, hi):
+    return v if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi else None
+
+
+def secrets_count(N):
+    """-> number of items in the secrets list beside the config, or None."""
+    doc = N.read_json(N.secrets_path(), None)
+    if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+        return None
+    return len(doc["items"])
+
+
+def build_event(N, cfg, secrets, proj, rh, lh, broken, text_ok=True):
+    """-> (event, private dict for the spool). Deterministic for a given
+    line except the salt of a masked command, which the spool keeps."""
+    f = proj.get("f") if isinstance(proj.get("f"), dict) else {}
+    writer, kind = str(proj.get("writer")), str(proj.get("kind"))
+    lineno = proj["lineno"]
+    ev = {"v": 1, "ts": ts_of(proj.get("ts")),
+          "minion": N.clean_id(proj.get("minion"), 128, "swarnam/unknown"),
+          "session": session_of(proj.get("chain_id")), "seq": lineno, "client": CLIENT,
+          "tool": N.clean_id("swarnam:" + writer, 128, "swarnam")}
+    meta = "swarnam %s/%s line=%d lh=%s rh=%s sw_necromancer=%s chain=%s" % (
+        N.clean_id(writer, 32, "?"), N.clean_id(kind, 48, "?"), lineno, lh, rh,
+        N.clean_id(proj.get("necromancer"), 48, "?"), "BROKEN" if broken else "ok")
+    if proj.get("altered_dup"):
+        meta += " altered_dup=1"
+    req = proj.get("req_id")
+    req_ok = isinstance(req, str) and C.REQ_ID_RE.match(req) is not None
+    priv = {}
+    sch = C.schema_for(writer, kind) or {}
+    argv = sch.get("argv", set())
+    if kind == "start" and req_ok:
+        ev["kind"], ev["req_id"] = "start", req
+        if isinstance(f.get("cmd"), str) and not text_ok:
+            meta += " masking=no_secrets_list"
+        if isinstance(f.get("cmd"), str) and text_ok:
+            try:
+                orig = C.unb64(f["cmd"]).decode("utf-8", "replace")
+            except ValueError:
+                orig = "[swarnam] cmd not decodable"
+            shown, n = N.mask_command(orig, cfg, secrets)
+            if n > 0:
+                salt = os.urandom(32)
+                ev["cmd_masked"] = n
+                ev["cmd_commit"] = hmac.new(salt, orig.encode("utf-8"),
+                                            hashlib.sha256).hexdigest()
+                priv = {"salt": salt.hex(), "orig": orig}
+            ev["cmd"] = shown
+        else:
+            ev["cmd"] = "[swarnam feed_argv=%s] cmd sha256=%s bytes=%s" % (
+                N.clean_id(proj.get("feed_argv"), 16, "?"),
+                N.clean_id(f.get("cmd_digest"), 64, "?"), _int(f.get("cmd_bytes"), 0, 2 ** 53))
+        extra = {k: f[k] for k in ("mode", "principal", "minion_claim", "session", "run_id",
+                                   "batch_id", "client") if f.get(k) is not None}
+    elif kind == "end" and req_ok:
+        ev["kind"], ev["req_id"] = "end", req
+        ev["rc"] = _int(f.get("rc"), -2 ** 31, 2 ** 31 - 1)
+        ev["dur_ms"] = _int(f.get("dur_ms"), 0, 2 ** 53 - 1)
+        extra = {k: f[k] for k in ("cause", "signal", "stdout_bytes", "stderr_bytes",
+                                   "detached") if f.get(k) is not None}
+    else:
+        ev["kind"] = "note"
+        extra = {k: v for k, v in f.items() if k not in argv}
+        if req is not None:
+            extra["req_id"] = req
+    if extra:
+        meta += " " + json.dumps(extra, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    ev["note"] = N.clean_text(meta, 4096)
+    return ev, priv
+
+
+def break_event(N, cfg, st, off, blen, bsha, reason):
+    ev = {"v": 1, "kind": "note", "ts": N.now_ts(),
+          "minion": N.clean_id("sw-necro-fwd/" + N.label_of(cfg), 128, "sw-necro-fwd"),
+          "session": note_session(st), "seq": off, "client": CLIENT, "tool": "swarnam:fwd",
+          "note": "swarnam forwarder chain=%s reason=%s after_line=%d at_offset=%d "
+                  "line_bytes=%d line_sha256=%s" % (
+                      "torn" if reason == "torn" else "BROKEN", reason, st["lineno"], off,
+                      blen, bsha)}
+    return ev
+
+
+# ----------------------------------------------------------------- tail
+
+class Tail:
+    def __init__(self, N, conf, cfg):
+        self.N, self.cfg = N, cfg
+        self.path = conf.get("chain") or "/var/log/swarnam/chain.jsonl"
+        self.st = load_state(N)
+        self.top, self.lhs = spooled_index(N)
+        self.secrets = N.load_secrets()
+        self.nsecrets = secrets_count(N)
+        # feed_argv=full text goes out only through a secrets list, or by
+        # the operator's explicit secrets=none_ok (fail closed otherwise)
+        self.text_ok = self.nsecrets is not None or conf.get("secrets") == "none_ok"
+        self.fd = None
+        self.buf = b""
+
+    # spool
+    def spool(self, ev, priv, lh=None):
+        if lh is None and ev["seq"] <= self.top.get(ev["session"], -1):
+            return False
+        rec = {"ev": ev, "t": self.N.now_ts()}
+        rec.update(priv)
+        with self.N.Lock("spool.lock", 5.0):
+            self.N.append_line(self.N.sp("spool.jsonl"), rec)
+        self.top[ev["session"]] = max(ev["seq"], self.top.get(ev["session"], -1))
+        if lh is not None:
+            self.lhs[(ev["session"], ev["seq"])] = lh
+        return True
+
+    def save(self):
+        self.N.write_json(self.N.sp("fwd.json"), self.st)
+
+    def brk(self, off, blen, bsha, reason):
+        st = self.st
+        if reason == "torn":
+            st["torn"] += 1
+        else:
+            st["broken"], st["breaks"] = True, st["breaks"] + 1
+        st["last_reason"] = reason
+        self.spool(break_event(self.N, self.cfg, st, off, blen, bsha, reason), {})
+
+    # one line
+    def line(self, off, raw):
+        st = self.st
+        try:
+            if len(raw) > LINE_MAX:
+                raise ValueError("long")
+            rec = json.loads(raw.decode("ascii"))
+            proj, rest = rec["proj"], rec["rest"]
+            ph, rh, lh = C.line_hash_of(proj, rest)
+            ok = (isinstance(proj, dict) and ph == rec["ph"] and rh == rec["rh"]
+                  and lh == rec["line_hash"] and C.render_line(proj, rest)[0] == raw
+                  and isinstance(proj.get("lineno"), int) and not isinstance(proj["lineno"], bool)
+                  and proj["lineno"] >= 1)
+        except (ValueError, KeyError, TypeError, UnicodeDecodeError, AttributeError):
+            ok = False
+        if not ok:
+            # Never forwarded. Judged at the next good line: the sink's own
+            # torn-tail record after it makes it `torn`, anything else a break.
+            if st["bad"] is None:
+                st["bad"] = [off, len(raw), hashlib.sha256(raw).hexdigest()]
+            return
+        if st["bad"] is not None:
+            boff, blen, bsha = st["bad"]
+            st["bad"] = None
+            f = proj.get("f") if isinstance(proj.get("f"), dict) else {}
+            torn = ((proj.get("kind") == "sink_start" and f.get("torn_tail") is True)
+                    or (proj.get("kind") == "sink_torn" and proj.get("writer") == "sink"))
+            self.brk(boff, blen, bsha, "torn" if torn else "unverifiable_line")
+        L, P, X = proj["lineno"], proj.get("prev"), proj.get("chain_id")
+        genesis = L == 1 and P == C.GENESIS
+        if genesis and st["lineno"] > 0 and off == 0:
+            # Line 1 at the start of a newly opened file or truncation
+            # generation: the same chain read anew (every line is checked
+            # below against what was forwarded), or a new chain (a new
+            # session). Anywhere else a line 1 is a `link` break, as verify.
+            st["head"], st["lineno"] = C.GENESIS, 0
+        if st["chain_id"] is not None and X != st["chain_id"] and not genesis:
+            self.brk(off, len(raw), hashlib.sha256(raw).hexdigest(), "chain_id")
+        elif P != st["head"] or L != st["lineno"] + 1:
+            self.brk(off, len(raw), hashlib.sha256(raw).hexdigest(), "link")
+        st["chain_id"], st["head"], st["lineno"] = X, lh, L
+        known = self.lhs.get((session_of(X), L))
+        if known == lh:
+            return                            # already forwarded, the same line
+        if known is not None:
+            # The same (chain, lineno) as a line already forwarded, different
+            # bytes. Sent anyway: the server stores it as altered_dup, flagged.
+            self.brk(off, len(raw), hashlib.sha256(raw).hexdigest(), "rewritten")
+        st["lines"] += 1
+        ev, priv = build_event(self.N, self.cfg, self.secrets, proj, rh, lh, st["broken"],
+                               self.text_ok)
+        self.spool(ev, priv, lh)
+
+    # the file
+    def _open(self):
+        try:
+            return os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return None
+
+    def _read_to_eof(self):
+        """Every complete line from the offset to the end; a partial last
+        line waits for its newline."""
+        st = self.st
+        os.lseek(self.fd, st["off"] + len(self.buf), os.SEEK_SET)
+        n = 0
+        while True:
+            chunk = os.read(self.fd, READ_CHUNK)
+            if not chunk:
+                return n
+            self.buf += chunk
+            while True:
+                i = self.buf.find(b"\n")
+                if i < 0:
+                    if len(self.buf) > LINE_MAX:         # no newline in sight: not a line
+                        off, raw = st["off"], self.buf
+                        st["off"] += len(raw)
+                        self.buf = b""
+                        self.line(off, raw)
+                    break
+                raw, self.buf = self.buf[:i], self.buf[i + 1:]
+                off = st["off"]
+                st["off"] += i + 1
+                if raw:
+                    self.line(off, raw)
+                    n += 1
+
+    def pass_(self):
+        st = self.st
+        if self.fd is None:
+            self.fd = self._open()
+            if self.fd is None:
+                return 0
+            s = os.fstat(self.fd)
+            if (s.st_dev, s.st_ino) != (st["dev"], st["ino"]):
+                st["dev"], st["ino"], st["off"], st["gen"] = s.st_dev, s.st_ino, 0, 0
+                self.buf = b""
+            elif s.st_size < st["off"]:
+                self._truncated()
+        n = self._read_to_eof()
+        try:
+            p = os.stat(self.path)
+            s = os.fstat(self.fd)
+            moved = (p.st_dev, p.st_ino) != (s.st_dev, s.st_ino)
+        except OSError:
+            p, moved = None, False
+        if moved:
+            n += self._read_to_eof()                    # anything written before the move
+            os.close(self.fd)
+            self.fd, self.buf = None, b""
+            st["dev"] = st["ino"] = None
+        elif p is not None and p.st_size < st["off"]:
+            self._truncated()
+            n += self._read_to_eof()
+        self.save()
+        return n
+
+    def _truncated(self):
+        st = self.st
+        self.brk(st["off"], 0, hashlib.sha256(b"").hexdigest(), "truncated")
+        st["gen"] += 1
+        st["off"], self.buf = 0, b""
+        st["head"], st["lineno"] = C.GENESIS, 0
+
+
+# ----------------------------------------------------------------- verbs
+
+def send(N, deadline_s=DRAIN_S):
+    cfg, problem = N.load_config()
+    return cfg, N.drain(cfg, problem, time.monotonic() + deadline_s)
+
+
+def summary(N, tail, res):
+    cur = N.read_json(N.sp("cursor.json"), {}) or {}
+    pend = N.pending_count(int(cur.get("offset", 0) or 0)) if isinstance(cur, dict) else -1
+    st = tail.st
+    return ("chain=%s lines=%d lineno=%d breaks=%d torn=%d pending=%d send=%s" % (
+        "BROKEN" if st["broken"] else "ok", st["lines"], st["lineno"], st["breaks"],
+        st["torn"], pend, N.clean_id((res or {}).get("state", "none"), 48, "?")))
+
+
+def cmd_once(a):
+    N, conf = setup(a)
+    cfg, _ = N.load_config()
+    tail = Tail(N, conf, cfg)
+    tail.pass_()
+    while tail.pass_():
+        pass
+    _, res = send(N, a.drain_s)
+    out("SW-NECRO-FWD once " + summary(N, tail, res))
+    return 0
+
+
+def cmd_run(a):
+    N, conf = setup(a)
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, lambda *_: STOP.__setitem__(0, True))
+    cfg, _ = N.load_config()
+    tail = Tail(N, conf, cfg)
+    res = None
+    last_send = 0.0
+    while not STOP[0]:
+        try:
+            n = tail.pass_()
+            if n or time.monotonic() - last_send > 2.0:
+                cfg, res = send(N)
+                tail.cfg = cfg
+                last_send = time.monotonic()
+        except Exception as e:                  # never die on one bad pass
+            N.log_err("fwd: %s: %s" % (type(e).__name__, e))
+        if not STOP[0]:
+            time.sleep(a.poll_s)
+    out("SW-NECRO-FWD run stopped " + summary(N, tail, res))
+    return 0
+
+
+def secrets_word(N, conf):
+    n = secrets_count(N)
+    if n is None:
+        return "absent_none_ok" if conf.get("secrets") == "none_ok" else "absent"
+    return str(n)
+
+
+def cmd_status(a):
+    N, conf = setup(a)
+    cfg, problem = N.load_config()
+    tail = Tail(N, conf, cfg)
+    cur = N.read_json(N.sp("cursor.json"), {}) or {}
+    halted = "yes" if isinstance(cur, dict) and cur.get("halt") else "no"
+    out("SW-NECRO-FWD status %s config=%s halted=%s secrets=%s" % (
+        summary(N, tail, {"state": "status"}), problem or "ok", halted, secrets_word(N, conf)))
+    return 0
+
+
+def cmd_check(a):
+    N, conf = setup(a)
+    cfg, problem = N.load_config()
+    path = conf.get("chain") or "/var/log/swarnam/chain.jsonl"
+    try:
+        os.close(os.open(path, os.O_RDONLY | os.O_NOFOLLOW))
+        chain = "readable"
+    except OSError as e:
+        chain = "unreadable:%s" % (e.errno,)
+    route = "unknown"
+    try:
+        from urllib.parse import urlsplit
+        import socket
+        host = urlsplit(cfg.get("server_url", "")).hostname
+        if host:
+            addr = socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
+            r = subprocess.run(["ip", "-j", "route", "get", addr], capture_output=True,
+                               text=True, timeout=5)
+            dev = json.loads(r.stdout)[0].get("dev", "?")
+            route = N.clean_id(dev, 32, "?")
+    except Exception:
+        route = "unresolved"
+    # The guard's L3 tunnel carries the target ranges only: a server routed
+    # into it is a server inside a declared target range, which is wrong.
+    verdict = "PASS" if (problem is None and chain == "readable"
+                         and route not in ("swwg0", "unknown", "unresolved")) else "FAIL"
+    out("SW-NECRO-FWD check verdict=%s config=%s chain=%s route_dev=%s uid=%d secrets=%s" % (
+        verdict, problem or "ok", chain, route, os.geteuid(), secrets_word(N, conf)))
+    return 0 if verdict == "PASS" else 1
+
+
+def cmd_grant_check(a):
+    """install.sh, as root, before its setfacl. Reads no config and no
+    chain; prints the uid to grant, so the name is not resolved again."""
+    if not a.account:
+        raise Fail("usage_account")
+    why, uid = grant_refusal(a.account, a.passwd or "/etc/passwd",
+                             a.login_defs or "/etc/login.defs")
+    if why:
+        out("SW-NECRO-FWD grant-check verdict=FAIL reason=%s" % why)
+        return 1
+    out("SW-NECRO-FWD grant-check verdict=PASS uid=%d" % uid)
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="sw-necro-fwd")
+    p.add_argument("verb", choices=("run", "once", "status", "check", "grant-check"))
+    p.add_argument("--config")
+    p.add_argument("--state")
+    p.add_argument("--poll-s", type=float, default=POLL_S)
+    p.add_argument("--drain-s", type=float, default=DRAIN_S)
+    p.add_argument("--account")
+    p.add_argument("--passwd", help=argparse.SUPPRESS)       # tests: a passwd-format file
+    p.add_argument("--login-defs", help=argparse.SUPPRESS)   # tests: a login.defs file
+    a = p.parse_args(argv)
+    try:
+        return {"run": cmd_run, "once": cmd_once, "status": cmd_status,
+                "check": cmd_check, "grant-check": cmd_grant_check}[a.verb](a)
+    except Fail as e:
+        out("SW-NECRO-FWD verdict=FAIL reason=%s" % e)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
