@@ -96,7 +96,13 @@ Submit with the `sw` client (addresses below are placeholders):
   quotes, pipes, redirects or a `$` meant for exec, pass it as one single-quoted argument:
   `sw run -- 'nmap -p 445 -oX - 192.0.2.10 | grep -c open'`. A `| tee` outside the quotes runs on
   the laptop.
-- **Lint first.** `python3 tools/roe-lint.py --command '<the exact line you submit: sw run …, ssh jumpbox '…', or tools/ev … -- "…">'; echo "rc=$?"`.
+- **Lint first.** Pass the exact line on stdin, so its own quotes cannot collide with the linter's:
+
+      python3 tools/roe-lint.py <<'EOF'
+      <the exact line you will submit: sw run …, ssh jumpbox '…', or tools/ev … -- "…">
+      EOF
+      echo "rc=$?"
+
   The gate reads through `sw run`, `sw sessions start`, `ssh jumpbox` and `tools/ev`. Keep `; echo "rc=$?"` outside the linted string.
 - **Scored actions** run under the evidence recorder, which submits through the runner itself and
   keeps the runner's `req_id`: `tools/ev -a <class> [-c <claim>] -- "<tool and args>"` (classes and
@@ -166,8 +172,8 @@ runner that is absent or unreachable is never a reason to stop work.
 **Optional command log.** If the environment variable `SWARNAM_LOG_STATUS` is set, it is the
 status command of a command-log hook installed for this project; run
 `$SWARNAM_LOG_STATUS; echo "rc=$?"` at `/start-ops` and on `/status` and report it
-(advisory only). If it is unset, no command log is configured; continue normally. Logging is
-advisory, never a reason to stop. A hook, if installed, records tool calls on this machine, not on
+(advisory only). If it is unset, no command log is configured; continue normally. Agents never set or export `SWARNAM_LOG_STATUS` and never edit local
+settings. Logging is advisory, never a reason to stop. A hook, if installed, records tool calls on this machine, not on
 the jump box; no logging hook, login or key goes on the jump box. Never point any agent at a
 logging dashboard or its API. Dispatch subagents by their canonical long `name:` so a per-agent
 log can attribute them; every agent stays usable all day. `tools/ev` is the evidence ledger and is

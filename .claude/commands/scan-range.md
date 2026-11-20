@@ -62,7 +62,10 @@ For the quick profile, the sequence is a ping sweep to identify live hosts, foll
 Lint every generated scan command and paste the verdict beside it:
 
 ```bash
-python3 tools/roe-lint.py --command '<the exact line you submit: sw run …, ssh jumpbox '…', or tools/ev … -- "…">'; echo "rc=$?"
+python3 tools/roe-lint.py <<'EOF'
+<the exact line you will submit: sw run …, ssh jumpbox '…', or tools/ev … -- "…">
+EOF
+echo "rc=$?"
 ```
 
 `0` PASS · `1` DENY (out of scope, or it reaches the derived deny floor — the `.1` gateway,

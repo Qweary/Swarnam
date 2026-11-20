@@ -63,7 +63,7 @@ records each request before it executes it. So:
   with plain Bash. Not to "just check", not to confirm a teammate's finding, not to resolve an
   ambiguity in a report you are writing.
 - If you genuinely need target contact, lint the exact line you submit (`sw run …`,
-  `ssh jumpbox '…'`, or `tools/ev … -- "…"`) with `roe-lint --command`. Default mode uses
+  `ssh jumpbox '…'`, or `tools/ev … -- "…"`) on stdin to `python3 tools/roe-lint.py <<'EOF'` … `EOF`. Default mode uses
   `ssh jumpbox '<tool and args>'` (the `jumpbox` alias, never a raw address); with the runner
   reachable, the standard form is (placeholder address):
 

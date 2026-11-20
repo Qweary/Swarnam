@@ -385,7 +385,13 @@ Submit with the `sw` client (addresses below are placeholders):
   quotes, pipes, redirects or a `$` meant for exec, pass it as one single-quoted argument:
   `sw run -- 'nmap -p 445 -oX - 192.0.2.10 | grep -c open'`. A `| tee` outside the quotes runs on
   the laptop.
-- **Lint first.** `python3 tools/roe-lint.py --command '<the exact line you submit: sw run …, ssh jumpbox '…', or tools/ev … -- "…">'; echo "rc=$?"`.
+- **Lint first.** Pass the exact line on stdin, so its own quotes cannot collide with the linter's:
+
+      python3 tools/roe-lint.py <<'EOF'
+      <the exact line you will submit: sw run …, ssh jumpbox '…', or tools/ev … -- "…">
+      EOF
+      echo "rc=$?"
+
   The gate reads through `sw run`, `sw sessions start`, `ssh jumpbox` and `tools/ev`. Keep `; echo "rc=$?"` outside the linted string.
 - **Scored actions.** When the command is an action that may become a scored finding (an access
   check, privilege escalation, credential or data recovery, persistence, impact, defacement, or a

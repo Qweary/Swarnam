@@ -97,7 +97,10 @@ echo "ROE_LINT=tools/roe-lint.py" >> /tmp/session-vars.txt
 Any agent generating a command against engagement infrastructure runs:
 
 ```bash
-python3 tools/roe-lint.py --command '<the exact line you submit: sw run …, ssh jumpbox '…', or tools/ev … -- "…">'; echo "rc=$?"
+python3 tools/roe-lint.py <<'EOF'
+<the exact line you will submit: sw run …, ssh jumpbox '…', or tools/ev … -- "…">
+EOF
+echo "rc=$?"
 ```
 
 and pastes the `ROE-LINT:` verdict line into the plan beside the command. `0` PASS, `1` DENY
