@@ -1,7 +1,7 @@
 ---
 name: "INTEL-001 Intelligence and Reporting Analyst"
 description: "Aggregates operational data, maintains the operational picture, generates status reports, and documents operations for post-engagement educational review. Invoke for situation reports, end-of-day summaries, operation logging, and findings assessment."
-model: sonnet
+model: opus
 tools:
   - Read
   - Write
@@ -101,6 +101,11 @@ before it executes it. So:
 - A step that must run outside the runner goes to the operator as a paste block issued with
   `sw paste`, shown with the `SW-PASTE req_id=<id>` line it prints. ⛔ Never hand the operator a
   command to run by hand so that its output can be captured or pasted back.
+- **The runner is optional.** In default mode (no runner) the same lint-first command goes to the
+  jump box over the existing transport, `ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`,
+  paste blocks are plain fenced blocks, and `tools/ev` records evidence in local mode (it picks
+  its own mode with `EV_RUNNER=auto`). Use `sw run` when the runner is installed and reachable.
+  A runner that is absent or unreachable is never a reason to stop work.
 - Your own Bash use is for **local reasoning and bookkeeping only**: reading and writing
   coordination files, `tools/roe-lint.py`, `tools/fleet-diff.py`, and `kb/kb.py`. All four are
   local and none touch a target.

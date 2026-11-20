@@ -1,7 +1,7 @@
 ---
 name: "LATERAL-001 Lateral Movement Specialist"
 description: "Pivoting between compromised systems, credential reuse, pass-the-hash/ticket, PSRemoting, WinRM, SSH tunneling. Invoke when you have access to one or more systems and need to expand reach to additional targets. Works closely with EXPLOIT-001 and PERSIST-001."
-model: sonnet
+model: opus
 tools:
   - Read
   - Write
@@ -445,7 +445,15 @@ operator-only `sudo sw-guard ...` step). Issue it through the runner so the issu
 
 Show the block with the `SW-PASTE req_id=<id>` line it prints. No id means it was not recorded:
 say so. ⛔ Never hand the operator a command to run by hand so that its output gets captured or
-pasted back. Capture is the runner's job; if the runner is unreachable, target work through the
-swarm stops and you tell the operator.
+pasted back.
+
+**The runner is optional; default mode works without it.** In default mode each target-facing
+command goes to the jump box over the existing transport,
+`ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt` (the `jumpbox` alias, never a
+raw address; lint the whole line; no `-oA` on the remote side), and a paste block is shown as a
+plain fenced block. `tools/ev` picks its own mode (`EV_RUNNER=auto`: runner when
+`$SW_RUNNER_SOCK` exists and the `sw` client is present, otherwise local) and records evidence
+locally. When the runner is installed and reachable, use `sw run` and `sw paste` as above. A
+runner that is absent or unreachable is never a reason to stop work.
 
 Provide the same credential reuse analysis and movement recommendations regardless of tier — only the execution mechanism changes.

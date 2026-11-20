@@ -114,21 +114,27 @@ whole point, because an enumerated list can only exclude what somebody thought t
 
 ### Step 1.75: Runner status (replaces the jump box transport check)
 
-Every competition-touching command goes through the operator-owned runner (`sw run`,
-`sw sessions`, `sw put` / `sw fetch`), which records it and executes it in the exec namespace.
-Print the runner's status line and show it to the operator verbatim:
+The runner is **optional**. Default mode: target-facing commands go to the jump box over the
+existing transport (`ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`, lint
+first) and `tools/ev` records evidence in local mode (`EV_RUNNER=auto` picks the mode itself).
+When the operator-owned runner is installed and reachable, commands go through it instead
+(`sw run`, `sw sessions`, `sw put` / `sw fetch`), which records each one and executes it in the
+exec namespace. Print the runner's status line and show it to the operator verbatim:
 
 ```bash
 sw status; echo "rc=$?"
 ```
 
+Then run the command log check and report its line; it is advisory only, never a stop:
+`~/.local/share/necromancer/client/necro-log status; echo "rc=$?"`
+
 It prints one line:
 `SW-STATUS mode=<m> callback=<addr|none> raw=<y|n> udp=<y|n> icmp=<y|n> inbound=<...> scan_reliable=<y|n> log=<ok|spooling|degraded> tracer=<...> mcp=<...> internet_routable_targets=<n> ...`
 
 Read it this way:
-- **Runner unreachable** (`sw` exits non-zero and prints `runner unreachable`): target work through
-  the swarm stops. Tell the operator the runner is not up (`sw-launch` is their step) and continue
-  only the local steps below.
+- **Runner absent or unreachable** (`sw` missing, or exits non-zero and prints `runner unreachable`):
+  work continues in default mode over `ssh jumpbox`. Tell the operator which mode is live; this is
+  not a stop.
 - **`mode=`** `DIRECT` (laptop on the competition network) or `L3` (jump box tunnel): both are
   supported in this build; brief the operator on which one is live. `TCP-ONLY` (no jump box
   system change) arrives in s4e3; until then tell the operator this mode is not built yet.

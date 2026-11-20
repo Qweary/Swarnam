@@ -1,5 +1,7 @@
 # FLEET DISPATCH GUIDE — in-session fan-out
 
+> **The runner (`sw run`) is optional.** Default mode sends commands over `ssh jumpbox` with `tools/ev` in local mode; a missing runner never stops work.
+
 **For the operator. Written 2026-10-02.** This is how you drive fleet-style orchestration
 tomorrow, in the model you selected: **one Claude Code session, agents fanned out in parallel.**
 
