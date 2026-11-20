@@ -564,8 +564,8 @@ Submit with the `sw` client (addresses below are placeholders):
   quotes, pipes, redirects or a `$` meant for exec, pass it as one single-quoted argument:
   `sw run -- 'nmap -p 445 -oX - 192.0.2.10 | grep -c open'`. A `| tee` outside the quotes runs on
   the laptop.
-- **Lint first.** `python3 tools/roe-lint.py --command '<the exact sw line>'; echo "rc=$?"`. The gate
-  reads through `sw run` and `sw sessions start`. Keep `; echo "rc=$?"` outside the linted string.
+- **Lint first.** `python3 tools/roe-lint.py --command '<the exact line you submit: sw run …, ssh jumpbox '…', or tools/ev … -- "…">'; echo "rc=$?"`.
+  The gate reads through `sw run`, `sw sessions start`, `ssh jumpbox` and `tools/ev`. Keep `; echo "rc=$?"` outside the linted string.
 - **Long jobs, listeners, relays, interactive tools and C2 clients run as sessions**, never
   `nohup ... &`. Record the session id in OPERATION-LOG.md; read it with `sw sessions read`.
 - **Files.** Tools run in the exec workspace, not the swarm directory. Output files a tool writes
@@ -575,6 +575,8 @@ Submit with the `sw` client (addresses below are placeholders):
   with `sw put`, so its bytes are recorded.
 - **Callbacks.** `LHOST`, and `<callback-addr>` in any template, is `$SW_CALLBACK_ADDR` (the
   `callback=` value of `sw status`). Listeners run in exec as sessions, on any port.
+- **Default mode:** LHOST is the jump box's address as the operator gives it (ask if unknown,
+  never guess); tool output files stay on the jump box unless the operator asks to copy them back.
 - **No sudo.** Exec runs as root inside its own namespace, so drop `sudo` from every tool line;
   the agent account cannot use it. Tools that refuse to run as root take their documented flag.
   If tcpdump cannot drop privileges, add `-Z root`.
@@ -596,10 +598,14 @@ OPERATION-LOG.md that it is agent-held. Run every C2 client as a recorded sessio
 (`sw sessions start --name c2-<label> -- <client>`), and send all tasking that reaches a
 competition box through that recorded client. The C2 server's own logs are not the record.
 
-**MCP.** `mcp__kali-server__*` calls go through a recording relay to the MCP server inside exec,
-so they are recorded and filtered. `roe-lint` does not read them, so a command that names a target
-goes through `sw run` and is linted. Tier 1 calls MCP; Tier 2 emits ORCHESTRATOR-EXECUTE blocks;
-Tier 3 means through the runner. No tier hands a command to the operator to type.
+**MCP.** In runner mode, `mcp__kali-server__*` calls go through a recording relay to the MCP server inside exec,
+so they are recorded and filtered. Without the runner there is no relay filter: the kali MCP runs
+on this laptop, so its traffic leaves from the laptop, not the jump box. Lint the target address
+with roe-lint before any MCP target call, and use `ssh jumpbox` (under `tools/ev`) for scored
+actions so the source is the jump box. `roe-lint` does not read MCP calls, so a command that
+names a target goes through `ssh jumpbox` or `sw run` and is linted. Tier 1 calls MCP; Tier 2
+emits ORCHESTRATOR-EXECUTE blocks; Tier 3 means `ssh jumpbox` in default mode, or `sw run`
+through the runner. No tier hands a command to the operator to type.
 
 **Paste blocks.** Only for a step that must run outside the runner (the jump box console, an
 operator-only `sudo sw-guard ...` step). Issue it through the runner so the issue is recorded:

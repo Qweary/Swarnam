@@ -97,13 +97,13 @@ echo "ROE_LINT=tools/roe-lint.py" >> /tmp/session-vars.txt
 Any agent generating a command against engagement infrastructure runs:
 
 ```bash
-python3 tools/roe-lint.py --command '<the exact command>'; echo "rc=$?"
+python3 tools/roe-lint.py --command '<the exact line you submit: sw run …, ssh jumpbox '…', or tools/ev … -- "…">'; echo "rc=$?"
 ```
 
 and pastes the `ROE-LINT:` verdict line into the plan beside the command. `0` PASS, `1` DENY
 (scope or derived-floor violation), `2` FAIL (profile unfit, or the target cannot be verified:
 a hostname or an `-iL` file). **On anything but 0 the command is not submitted as written.** The
-gate reads through `sw run`, `sw sessions start` and `tools/ev`, so lint the exact line you submit.
+gate reads through `sw run`, `sw sessions start`, `ssh jumpbox` and `tools/ev`, so lint the exact line you submit.
 
 The deny floor is **derived from `scope.target_ranges` at run time**, not read from a list: with
 `off_limits_host_roles.network_gateway: true` it covers the `.1` of every declared prefix, plus
@@ -115,8 +115,8 @@ whole point, because an enumerated list can only exclude what somebody thought t
 ### Step 1.75: Runner status (replaces the jump box transport check)
 
 The runner is **optional**. Default mode: target-facing commands go to the jump box over the
-existing transport (`ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`, lint
-first) and `tools/ev` records evidence in local mode (`EV_RUNNER=auto` picks the mode itself).
+existing transport (`ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`, the `jumpbox` alias, never
+a raw address, lint first) and `tools/ev` records evidence in local mode (`EV_RUNNER=auto` picks the mode itself).
 When the operator-owned runner is installed and reachable, commands go through it instead
 (`sw run`, `sw sessions`, `sw put` / `sw fetch`), which records each one and executes it in the
 exec namespace. Print the runner's status line and show it to the operator verbatim:
@@ -153,9 +153,11 @@ Read it this way:
 - Any non-zero `spool`, `held`, `gap`, `ended_on_restart`, `limit_hits`, `bodies_dropped` or
   `refused_unwritable`: report it to the operator.
 
-Create the exec workspace output directory once: `sw run -- mkdir -p scans; echo "rc=$?"`.
+**Default mode:** `ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`; no exec
+workspace step.
 
-**Command form for every target-facing command:**
+**When the runner is up:** create the exec workspace output directory once:
+`sw run -- mkdir -p scans; echo "rc=$?"`. Command form for every target-facing command:
 `sw run -- <tool and args> | tee coordination/scans/<name>.txt`, long or interactive jobs as
 `sw sessions start --name <label> -- <tool and args>`. Files a tool writes land in the exec
 workspace: `sw fetch scans/<file> -o coordination/scans/<file>`. There is no `sudo` for agents.

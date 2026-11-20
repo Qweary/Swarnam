@@ -62,8 +62,10 @@ records each request before it executes it. So:
 - **Never** run a target-facing tool (nmap, netexec, hydra, curl against a target, ping, nc, ...)
   with plain Bash. Not to "just check", not to confirm a teammate's finding, not to resolve an
   ambiguity in a report you are writing.
-- If you genuinely need target contact, lint it with `roe-lint --command` and submit it through
-  the runner in the standard form (placeholder address):
+- If you genuinely need target contact, lint the exact line you submit (`sw run …`,
+  `ssh jumpbox '…'`, or `tools/ev … -- "…"`) with `roe-lint --command`. Default mode uses
+  `ssh jumpbox '<tool and args>'` (the `jumpbox` alias, never a raw address); with the runner
+  reachable, the standard form is (placeholder address):
 
       sw run -- nmap -sV -p 445 192.0.2.10 | tee coordination/scans/<name>.txt
 
@@ -73,7 +75,7 @@ records each request before it executes it. So:
   `sw paste`, shown with the `SW-PASTE req_id=<id>` line it prints. ⛔ Never hand the operator a
   command to run by hand so that its output can be captured or pasted back.
 - **The runner is optional.** In default mode (no runner) the same lint-first command goes to the
-  jump box over the existing transport, `ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`,
+  jump box over the existing transport (the `jumpbox` alias, never a raw address), `ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`,
   paste blocks are plain fenced blocks, and `tools/ev` records evidence in local mode (it picks
   its own mode with `EV_RUNNER=auto`). Use `sw run` when the runner is installed and reachable.
   A runner that is absent or unreachable is never a reason to stop work.

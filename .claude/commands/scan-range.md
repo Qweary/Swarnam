@@ -62,7 +62,7 @@ For the quick profile, the sequence is a ping sweep to identify live hosts, foll
 Lint every generated scan command and paste the verdict beside it:
 
 ```bash
-python3 tools/roe-lint.py --command '<the exact sw run line>'; echo "rc=$?"
+python3 tools/roe-lint.py --command '<the exact line you submit: sw run …, ssh jumpbox '…', or tools/ev … -- "…">'; echo "rc=$?"
 ```
 
 `0` PASS · `1` DENY (out of scope, or it reaches the derived deny floor — the `.1` gateway,
@@ -77,7 +77,13 @@ Do not pipe the gate — a status read through a pipe is the pipe's status.
 
 #### Background Execution Model
 
-Any scan command expected to take longer than 30 seconds MUST be launched in the background (a recorded runner session when the runner is reachable) so the operator and agents can immediately proceed to other targets or actions. Use this pattern (never `nohup ... &`):
+Any scan command expected to take longer than 30 seconds MUST be launched in the background (a recorded runner session when the runner is reachable) so the operator and agents can immediately proceed to other targets or actions.
+
+Default mode: a backgrounded Bash call on the laptop, always with a timeout bound:
+`ssh jumpbox 'timeout <N>m <scan-command>' | tee coordination/scans/<name>.txt`. Never detach on
+the jump box (no `nohup`, `tmux`, `screen`, `setsid` or `&` inside the quotes).
+
+When the runner is reachable, use this pattern (never `nohup ... &`):
 
 ```
 sw sessions start --name scan-<target-description> -- <scan-command>
@@ -86,7 +92,9 @@ sw sessions read <id> --text --timeout 30
 
 Record the session id in OPERATION-LOG with status RUNNING. When pivoting back to this target later, read the session for results.
 
-**Resource gate:** Before launching a new background scan, check active sessions with `sw sessions list`. If more than 3 scan/brute-force sessions are running, or any single process is consuming >60% CPU (check with `sw run -- 'ps aux --sort=-%cpu | head -5'`), add the new task to OPERATION-LOG with status QUEUED and revisit after an existing task completes. Oversubscribing the exec namespace during a time-critical engagement window risks destabilizing all concurrent operations.
+**Resource gate:** Before launching a new background scan, check load: default mode
+`ssh jumpbox 'pgrep -c -f "nmap|hydra|netexec"; ps aux --sort=-%cpu | head -5'`; with the runner,
+active sessions with `sw sessions list`. If more than 3 scan/brute-force sessions are running, or any single process is consuming >60% CPU (check with `sw run -- 'ps aux --sort=-%cpu | head -5'`), add the new task to OPERATION-LOG with status QUEUED and revisit after an existing task completes. Oversubscribing the exec namespace during a time-critical engagement window risks destabilizing all concurrent operations.
 
 Do NOT wait for scan completion before recommending next actions. After launching a background scan, immediately proceed to Step 3 for any already-available results and recommend the operator's next action (e.g., /attack-plan on a target with existing recon, or /scan-range on the next target range).
 
