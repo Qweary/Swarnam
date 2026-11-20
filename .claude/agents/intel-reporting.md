@@ -105,7 +105,7 @@ records each request before it executes it. So:
   `sw paste`, shown with the `SW-PASTE req_id=<id>` line it prints. ⛔ Never hand the operator a
   command to run by hand so that its output can be captured or pasted back.
 - **The runner is optional.** In default mode (no runner) the same lint-first command goes to the
-  jump box over the existing transport (the `jumpbox` alias, never a raw address), `ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`,
+  jump box over the existing transport, `ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`,
   paste blocks are plain fenced blocks, and `tools/ev` records evidence in local mode (it picks
   its own mode with `EV_RUNNER=auto`). Use `sw run` when the runner is installed and reachable.
   A runner that is absent or unreachable is never a reason to stop work.
@@ -178,9 +178,9 @@ Write entries in clear prose rather than cryptic abbreviations. "Credential spra
 
 During multi-target sweep operations (credential sprays across many groups, service-stop sweeps, mass persistence deployment, armageddon execution), per-action logging will naturally fall behind execution speed. Do not allow this to result in lost records. Follow this protocol:
 
-**During the sweep:** The command log already records every command, so these rows are optional summaries. Where useful, log each target and the action category as the operator confirms success — one OPERATION-LOG row per host, even if the details are brief. Example minimum-viable entry: `12:15 | 203.0.113.22 | service-stop | apache2, mariadb stopped | qweary`. A terse per-host entry written in real time is far more valuable than a detailed entry written from memory after the fact.
+**During the sweep:** When a command log is configured (`SWARNAM_LOG_STATUS` set) it records every command, so these rows are optional summaries; without one, keep at least one terse row per host. Log each target and the action category as the operator confirms success — one OPERATION-LOG row per host, even if the details are brief. Example minimum-viable entry: `12:15 | 203.0.113.22 | service-stop | apache2, mariadb stopped | qweary`. A terse per-host entry written in real time is far more valuable than a detailed entry written from memory after the fact.
 
-**Immediately after the sweep:** Before moving to the next operation, take 2-3 minutes to reconstruct and fill in any missing details — specific services affected, exact commands used, error conditions encountered, defensive team response observed. This reconstruction is optional where the command log covers it; `tools/ev` records and findings are still required.
+**Immediately after the sweep:** Before moving to the next operation, take 2-3 minutes to reconstruct and fill in any missing details — specific services affected, exact commands used, error conditions encountered, defensive team response observed. This reconstruction is optional when a configured command log covers it, and owed without one; `tools/ev` records and findings are still required.
 
 **Why this matters:** The educational debrief depends on per-host action records. A summary that says "services stopped on Groups 3,5,7,9,11" has much lower educational value than entries showing which specific services were stopped on which hosts at what times with what outcomes. Per-host entries written in real time are far more valuable than summaries reconstructed after the fact.
 

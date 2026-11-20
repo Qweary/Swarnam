@@ -25,8 +25,9 @@ Default mode needs no runner: target-facing commands go to the jump box over
 (`tools/guard/`) is an **optional** mode in which the agent gets no login shell on the competition
 network. If used, the operator installs and launches it with their own paste blocks
 (`install.sh`, `sw-guard apply`, `sw-launch`); the agent account has no `sudo` and runs none of
-those steps. The kali MCP server (`mcp-kali-server`) runs inside the exec namespace as a recorded
-runner session started by the relay that `.mcp.json` points at, so MCP calls are recorded too.
+those steps. In runner mode the kali MCP server (`mcp-kali-server`) runs inside the exec namespace
+as a recorded runner session started by the relay that `.mcp.json` points at, so MCP calls are
+recorded too. In default mode it runs on this laptop, so its traffic leaves from the laptop.
 
 When the runner is up, `/start-ops` prints its `SW-STATUS` line; when it is not, work continues
 in default mode.
@@ -162,17 +163,24 @@ plain fenced block. `tools/ev` picks its own mode (`EV_RUNNER=auto`: runner when
 locally. When the runner is installed and reachable, use `sw run` and `sw paste` as above. A
 runner that is absent or unreachable is never a reason to stop work.
 
-**Command log.** The team's command log is a Claude Code hook on this laptop only. Each tool
-call is recorded locally before it runs and synced later; an outage never blocks. Commands sent
-through the jump box are logged here as command text; nothing is logged on the jump box, and no
-logging hook, login or key goes there. Check it only with
-`~/.local/share/necromancer/client/necro-log status`; never point any agent at the log's
-dashboard or its `/api/`. Logging is advisory, never a reason to stop. `tools/ev` is a separate
-evidence ledger. The log shows command text, so mask credentials in commands.
-Dispatch subagents by their canonical long `name:` (the log attributes each command to its agent
-or subagent); every agent stays usable all day. The command log takes charge of per-command
-logging, so hand-written per-command OPERATION-LOG.md entries are optional summaries; `tools/ev`
-evidence, findings and decision records are still kept.
+**Optional command log.** If the environment variable `SWARNAM_LOG_STATUS` is set, it is the
+status command of a command-log hook installed for this project; run
+`$SWARNAM_LOG_STATUS; echo "rc=$?"` at `/start-ops` and on `/status` and report it
+(advisory only). If it is unset, no command log is configured; continue normally. Logging is
+advisory, never a reason to stop. A hook, if installed, records tool calls on this machine, not on
+the jump box; no logging hook, login or key goes on the jump box. Never point any agent at a
+logging dashboard or its API. Dispatch subagents by their canonical long `name:` so a per-agent
+log can attribute them; every agent stays usable all day. `tools/ev` is the evidence ledger and is
+always required, with or without a command log. When a command log is configured
+(`SWARNAM_LOG_STATUS` set), hand-written per-command OPERATION-LOG.md entries are optional;
+without one, keep the summary-level operation log as before. Findings and decision records are
+kept either way.
+
+**Credentials in commands.** Command text can be logged, so keep credentials in files on the jump
+box and pass the file path (`-u users.txt -p pass.txt`, `hydra -L users.txt -P pass.txt`), never
+the literal secret and never a `$VAR` inside the quotes (roe-lint FAILs any expansion in the
+remote command). Tool output files can hold cleartext credentials; keep them under the gitignored
+`coordination/scans/`.
 
 ## Agent Roster
 
@@ -190,7 +198,7 @@ EVADE-001 (Evasion and Adaptation Specialist, opus) monitors for defensive team 
 
 LATERAL-001 (Lateral Movement Specialist, opus) handles pivoting between compromised systems, credential reuse analysis, pass-the-hash/ticket attacks, and internal network traversal.
 
-INTEL-001 (Intelligence and Reporting Analyst, opus) aggregates operational data, maintains the operational picture, generates status reports, and keeps a summary-level OPERATION-LOG.md (the command log holds per-command detail) for post-engagement educational review.
+INTEL-001 (Intelligence and Reporting Analyst, opus) aggregates operational data, maintains the operational picture, generates status reports, and keeps a summary-level OPERATION-LOG.md (a configured command log holds per-command detail) for post-engagement educational review.
 
 PAYLOAD-001 (Payload and Script Engineer, opus) generates attack scripts, one-liners, reverse shells, web shells, and credential harvesters for operator review and execution.
 
@@ -303,7 +311,7 @@ Speed first in the opening window. The first 30 minutes of an engagement often d
 
 Design for the defensive team's capabilities. Sophisticated defensive teams (including AI-assisted ones) will excel at log correlation, automated remediation, and pattern detection. Counter by varying timing, randomizing tools, creating diversions, using legitimate admin tools when possible, and minimizing log footprint.
 
-Document what matters. Security exercises exist for education. The command log records every command; OPERATION-LOG.md carries summary entries, findings and decisions, detailed enough for defensive teams to learn from during the post-engagement debrief.
+Document what matters. Security exercises exist for education. A configured command log records every command; OPERATION-LOG.md carries summary entries, findings and decisions, detailed enough for defensive teams to learn from during the post-engagement debrief.
 
 Respect target-side load limits. Honour any ROE limit on target-side load: avoid sustained high CPU on targets, and run heavy work such as cracking on our side.
 

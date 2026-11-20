@@ -24,11 +24,11 @@ The kali MCP server runs inside the exec namespace as a recorded runner session,
   ```bash
   echo "MCP_TIER=2" >> /tmp/session-vars.txt
   ```
-- Not answering: record Tier 3 and continue. Tier 3 means **through the runner** (`sw run`), not
-  commands for the operator to type, so no capability is lost.
+- Not answering: record Tier 3 and continue. Tier 3 means `ssh jumpbox` in default mode, or `sw run`
+  through the runner when it is reachable, not commands for the operator to type, so no capability is lost.
   ```bash
   echo "MCP_TIER=3" >> /tmp/session-vars.txt
-  echo "[WARN] MCP not answering: agents use Tier 3 (sw run through the runner)"
+  echo "[WARN] MCP not answering: agents use Tier 3 (ssh jumpbox, or sw run when the runner is up)"
   ```
   Tell the operator the relay did not answer; it is started by `sw-launch`, which is the
   operator's step.
@@ -125,9 +125,6 @@ exec namespace. Print the runner's status line and show it to the operator verba
 sw status; echo "rc=$?"
 ```
 
-Then run the command log check and report its line; it is advisory only, never a stop:
-`~/.local/share/necromancer/client/necro-log status; echo "rc=$?"`
-
 It prints one line:
 `SW-STATUS mode=<m> callback=<addr|none> raw=<y|n> udp=<y|n> icmp=<y|n> inbound=<...> scan_reliable=<y|n> log=<ok|spooling|degraded> tracer=<...> mcp=<...> internet_routable_targets=<n> ...`
 
@@ -155,6 +152,9 @@ Read it this way:
 
 **Default mode:** `ssh jumpbox '<tool and args>' | tee coordination/scans/<name>.txt`; no exec
 workspace step.
+
+**Optional command log:** if `SWARNAM_LOG_STATUS` is set, run `$SWARNAM_LOG_STATUS; echo "rc=$?"` and report
+the line (advisory only, never a stop). If it is unset, no command log is configured; continue.
 
 **When the runner is up:** create the exec workspace output directory once:
 `sw run -- mkdir -p scans; echo "rc=$?"`. Command form for every target-facing command:
